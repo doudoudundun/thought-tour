@@ -1,14 +1,18 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Code2, ExternalLink, Eye, Lightbulb, RotateCcw } from "lucide-react";
-import type { FileContentResponse, TourStep } from "@thought-tour/shared";
+import { Code2, ExternalLink, Eye, Lightbulb, RotateCcw, X } from "lucide-react";
+import type { FileContentResponse, TourSession, TourStep } from "@thought-tour/shared";
 
-interface CodeFocusViewProps {
+interface CodeDrawerProps {
+  open: boolean;
+  session: TourSession | null;
   activeStep: TourStep | null;
   fileContent: FileContentResponse | null;
   loadingFile: boolean;
   inspectedFilePath: string | null;
   inspectedLine: number | null;
+  onClose: () => void;
   onResetToStepFile: () => void;
+  onSelectStep: (index: number) => void;
 }
 
 const KEYWORDS = new Set([
@@ -88,14 +92,18 @@ function highlightLine(line: string): ReactNode {
   });
 }
 
-export function CodeFocusView({
+export function CodeDrawer({
+  open,
+  session,
   activeStep,
   fileContent,
   loadingFile,
   inspectedFilePath,
   inspectedLine,
-  onResetToStepFile
-}: CodeFocusViewProps) {
+  onClose,
+  onResetToStepFile,
+  onSelectStep
+}: CodeDrawerProps) {
   const [focusMode, setFocusMode] = useState(true);
   const focusLineRef = useRef<HTMLDivElement | null>(null);
 
@@ -124,13 +132,28 @@ export function CodeFocusView({
   }, [activeStep?.searchHits, fileContent]);
 
   useEffect(() => {
+    if (!open) return;
     focusLineRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
-  }, [fileContent?.relPath, targetRange?.startLine, activeStep?.id]);
+  }, [open, fileContent?.relPath, targetRange?.startLine, activeStep?.id]);
 
   const lines = useMemo(() => {
     if (!fileContent) return [];
     return fileContent.content.split(/\r?\n/);
   }, [fileContent]);
+
+  const displayedRelPath = fileContent?.relPath ?? inspectedFilePath ?? activeStep?.primaryFile;
+
+  const touchingSteps = useMemo(() => {
+    if (!displayedRelPath || !session) return [];
+    return session.steps
+      .map((s, idx) => ({ s, idx }))
+      .filter(
+        ({ s }) =>
+          s.primaryFile === displayedRelPath || s.targetFiles.includes(displayedRelPath)
+      );
+  }, [displayedRelPath, session]);
+
+  if (!open) return null;
 
   const vscodeHref = fileContent
     ? `vscode://file${fileContent.absPath.startsWith("/") ? "" : "/"}${encodeURI(
@@ -141,10 +164,10 @@ export function CodeFocusView({
   const anchorLine = targetRange?.startLine ?? 1;
 
   return (
-    <section className="panel column-panel" aria-label="聚焦代码视图">
-      <div className="column-header">
-        <div className="column-title" style={{ minWidth: 0, flex: 1 }}>
-          <Code2 size={15} style={{ color: "var(--accent)", flexShrink: 0 }} />
+    <aside className="code-drawer" aria-label="聚焦代码抽屉">
+      <div className="code-drawer-header">
+        <div className="code-drawer-title">
+          <Code2 size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
           <span
             className="input-mono"
             style={{
@@ -152,13 +175,18 @@ export function CodeFocusView({
               textOverflow: "ellipsis",
               whiteSpace: "nowrap"
             }}
-            title={fileContent?.relPath}
+            title={displayedRelPath}
           >
-            {fileContent?.relPath ?? "未选择代码文件"}
+            {displayedRelPath ?? "未选择代码文件"}
           </span>
+          {targetRange && (
+            <span className="badge badge-accent">
+              L{targetRange.startLine}–{targetRange.endLine}
+            </span>
+          )}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <div className="code-drawer-actions">
           {!isViewingStepPrimary && activeStep?.primaryFile && (
             <button
               type="button"
@@ -167,24 +195,18 @@ export function CodeFocusView({
               title="回到当前步骤聚焦文件"
             >
               <RotateCcw size={12} />
-              回到步骤文件
+              回步骤文件
             </button>
-          )}
-
-          {targetRange && (
-            <span className="badge badge-accent">
-              第 {targetRange.startLine}–{targetRange.endLine} 行
-            </span>
           )}
 
           <button
             type="button"
             className={`btn btn-sm ${focusMode ? "btn-primary" : ""}`}
             onClick={() => setFocusMode((v) => !v)}
-            title="开启时仅突出聚焦行，弱化其余上下文代码"
+            title="开启时弱化非聚焦上下文行"
           >
             <Eye size={12} />
-            {focusMode ? "聚焦中" : "全景"}
+            {focusMode ? "聚焦" : "全景"}
           </button>
 
           {vscodeHref && (
@@ -192,22 +214,29 @@ export function CodeFocusView({
               className="btn btn-sm"
               href={vscodeHref}
               style={{ textDecoration: "none" }}
-              title="通过 vscode:// 协议跳转到本地 VS Code 对应行"
+              title="在 VS Code 中打开对应行"
             >
               <ExternalLink size={12} />
-              VS Code 打开
+              VS Code
             </a>
           )}
+
+          <button
+            type="button"
+            className="btn-icon"
+            onClick={onClose}
+            title="收起代码抽屉 (Esc)"
+            aria-label="收起代码抽屉"
+          >
+            <X size={15} />
+          </button>
         </div>
       </div>
 
       {isViewingStepPrimary && activeStep?.narrator?.focusHint && (
         <div className="code-callout">
-          <Lightbulb size={15} style={{ color: "var(--amber)", flexShrink: 0, marginTop: 1 }} />
-          <div>
-            <strong>重点阅读提示：</strong>
-            {activeStep.narrator.focusHint}
-          </div>
+          <Lightbulb size={14} style={{ color: "var(--amber)", flexShrink: 0, marginTop: 2 }} />
+          <div>{activeStep.narrator.focusHint}</div>
         </div>
       )}
 
@@ -215,8 +244,8 @@ export function CodeFocusView({
         <div className="empty-state">正在读取源码…</div>
       ) : !fileContent ? (
         <div className="empty-state">
-          <Code2 size={28} style={{ color: "var(--text-dim)" }} />
-          <div>点击结构图节点或执行导读步骤，代码将自动定位到这里并高亮核心行。</div>
+          <Code2 size={26} style={{ color: "var(--text-dim)" }} />
+          <div>点击结构图节点或推进步骤即可在此高亮查看源码。</div>
         </div>
       ) : (
         <div className="code-scroll">
@@ -250,6 +279,24 @@ export function CodeFocusView({
           })}
         </div>
       )}
-    </section>
+
+      {touchingSteps.length > 0 && (
+        <div className="code-drawer-footer">
+          <span>触及此文件的步骤：</span>
+          {touchingSteps.slice(0, 6).map(({ s, idx }) => (
+            <button
+              key={s.id}
+              type="button"
+              className={`btn btn-sm ${
+                session && idx === session.activeStepIndex ? "btn-primary" : ""
+              }`}
+              onClick={() => onSelectStep(idx)}
+            >
+              #{idx + 1}
+            </button>
+          ))}
+        </div>
+      )}
+    </aside>
   );
 }

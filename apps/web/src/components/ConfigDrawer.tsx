@@ -11,6 +11,8 @@ interface ConfigDrawerProps {
   open: boolean;
   config: DualModelConfigSummary | null;
   dshProviders: DshProviderPreset[];
+  runMode?: "auto" | "open-cot-api" | "local-guided";
+  onChangeRunMode?: (mode: "auto" | "open-cot-api" | "local-guided") => void;
   onClose: () => void;
   onSave: (payload: ConfigUpdatePayload) => Promise<void>;
 }
@@ -28,6 +30,8 @@ export function ConfigDrawer({
   open,
   config,
   dshProviders,
+  runMode = "auto",
+  onChangeRunMode,
   onClose,
   onSave
 }: ConfigDrawerProps) {
@@ -196,6 +200,28 @@ export function ConfigDrawer({
               </div>
             )}
           </div>
+
+          {onChangeRunMode && (
+            <div className="info-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div className="info-card-title">
+                <span>任务执行模式</span>
+              </div>
+              <div className="field-group">
+                <label className="field-label">回车运行任务时优先采用</label>
+                <select
+                  className="select"
+                  value={runMode}
+                  onChange={(e) =>
+                    onChangeRunMode(e.target.value as "auto" | "open-cot-api" | "local-guided")
+                  }
+                >
+                  <option value="auto">自动（优先复用 DSH 凭证运行开放思维链）</option>
+                  <option value="open-cot-api">强制使用开放思维链 API</option>
+                  <option value="local-guided">本地图谱快速演练（零 Key）</option>
+                </select>
+              </div>
+            </div>
+          )}
 
           {/* Actor Model Config */}
           <div className="info-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>

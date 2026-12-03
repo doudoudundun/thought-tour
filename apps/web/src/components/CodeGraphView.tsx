@@ -4,10 +4,11 @@ import {
   useMemo,
   useRef,
   useState,
+  type FormEvent,
   type MouseEvent,
   type WheelEvent
 } from "react";
-import { Crosshair, Flame, Maximize2, Network, ZoomIn, ZoomOut } from "lucide-react";
+import { Crosshair, FolderGit2, Maximize2, Network, Search, ZoomIn, ZoomOut } from "lucide-react";
 import type { CodeGraph, CodeNode, TourSession, TourStep } from "@thought-tour/shared";
 
 interface CodeGraphViewProps {
@@ -15,25 +16,33 @@ interface CodeGraphViewProps {
   session: TourSession | null;
   activeStep: TourStep | null;
   inspectedFilePath: string | null;
+  showBlast: boolean;
+  codeDrawerOpen: boolean;
+  scanning: boolean;
   onSelectFile: (relPath: string) => void;
-  onSelectStep: (stepIndex: number) => void;
+  onScanRepo: (repoRoot: string) => Promise<void>;
 }
 
-const NODE_W = 188;
-const NODE_H = 54;
+const NODE_W = 168;
+const NODE_H = 38;
 
 export function CodeGraphView({
   graph,
   session,
   activeStep,
   inspectedFilePath,
+  showBlast,
+  codeDrawerOpen,
+  scanning,
   onSelectFile,
-  onSelectStep
+  onScanRepo
 }: CodeGraphViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const [transform, setTransform] = useState({ x: 20, y: 20, scale: 0.72 });
-  const [showBlast, setShowBlast] = useState(true);
+  const [transform, setTransform] = useState({ x: 20, y: 80, scale: 0.78 });
+  const [filterOpen, setFilterOpen] = useState(false);
   const [filterText, setFilterText] = useState("");
+  const [hoveredNode, setHoveredNode] = useState<CodeNode | null>(null);
+  const [emptyRepoInput, setEmptyRepoInput] = useState("");
   const draggingRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(
     null
   );
@@ -53,10 +62,10 @@ export function CodeGraphView({
       maxY = Math.max(maxY, m.y + m.height);
     }
     return {
-      minX: minX - 24,
-      minY: minY - 24,
-      width: Math.max(400, maxX - minX + 48),
-      height: Math.max(300, maxY - minY + 48)
+      minX: minX - 28,
+      minY: minY - 28,
+      width: Math.max(400, maxX - minX + 56),
+      height: Math.max(300, maxY - minY + 56)
     };
   }, [graph]);
 
@@ -65,13 +74,23 @@ export function CodeGraphView({
     if (!el || !graph) return;
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
-    const scaleX = (rect.width - 24) / bounds.width;
-    const scaleY = (rect.height - 24) / bounds.height;
-    const scale = Math.max(0.28, Math.min(1.1, Math.min(scaleX, scaleY)));
-    const x = (rect.width - bounds.width * scale) / 2 - bounds.minX * scale;
-    const y = (rect.height - bounds.height * scale) / 2 - bounds.minY * scale;
+
+    const topPad = 74;
+    const bottomPad = 144;
+    const leftPad = 20;
+    const rightPad =
+      codeDrawerOpen && rect.width >= 1080 ? Math.min(540, rect.width * 0.46) + 32 : 20;
+
+    const availW = Math.max(240, rect.width - leftPad - rightPad);
+    const availH = Math.max(200, rect.height - topPad - bottomPad);
+
+    const scaleX = availW / bounds.width;
+    const scaleY = availH / bounds.height;
+    const scale = Math.max(0.26, Math.min(1.08, Math.min(scaleX, scaleY)));
+    const x = leftPad + (availW - bounds.width * scale) / 2 - bounds.minX * scale;
+    const y = topPad + (availH - bounds.height * scale) / 2 - bounds.minY * scale;
     setTransform({ x, y, scale });
-  }, [bounds, graph]);
+  }, [bounds, codeDrawerOpen, graph]);
 
   const centerOnNode = useCallback(
     (nodeId: string) => {
@@ -80,22 +99,31 @@ export function CodeGraphView({
       const node = graph.nodes.find((n) => n.id === nodeId);
       if (!node) return;
       const rect = el.getBoundingClientRect();
+      const targetX =
+        codeDrawerOpen && rect.width >= 1080
+          ? (rect.width - Math.min(540, rect.width * 0.46)) / 2
+          : rect.width / 2;
+      const targetY = rect.height * 0.43;
+
       setTransform((prev) => {
-        const scale = Math.max(prev.scale, 0.78);
+        const scale = Math.max(prev.scale, 0.82);
         return {
           scale,
-          x: rect.width / 2 - node.x * scale,
-          y: rect.height / 2 - node.y * scale
+          x: targetX - node.x * scale,
+          y: targetY - node.y * scale
         };
       });
     },
-    [graph]
+    [codeDrawerOpen, graph]
   );
 
+  // Initial fit on repo change
   useEffect(() => {
     fitView();
-  }, [fitView]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [graph?.repoRoot, graph?.scannedAt]);
 
+  // Center on active step primary file
   useEffect(() => {
     if (activeStep?.primaryFile) {
       centerOnNode(activeStep.primaryFile);
@@ -110,7 +138,14 @@ export function CodeGraphView({
     return m;
   }, [graph]);
 
-  const { visitedStepByFile, trailSegments, hitSet, blastSet, activeFile } = useMemo(() => {
+  const {
+    visitedStepByFile,
+    trailSegments,
+    hitSet,
+    blastSet,
+    activeFile,
+    litModules
+  } = useMemo(() => {
     const steps = session?.steps ?? [];
     const activeIdx = session?.activeStepIndex ?? 0;
     const visited = new Map<string, number>();
@@ -143,14 +178,34 @@ export function CodeGraphView({
       }
     }
 
+    const litMods = new Set<string>();
+    const addMod = (fileId?: string | null) => {
+      if (!fileId) return;
+      const n = nodeMap.get(fileId);
+      if (n) litMods.add(n.moduleId);
+    };
+    addMod(activeStep?.primaryFile);
+    addMod(inspectedFilePath);
+    for (const f of visited.keys()) addMod(f);
+    for (const f of hits) addMod(f);
+    for (const f of blast) addMod(f);
+
     return {
       visitedStepByFile: visited,
       trailSegments: segments,
       hitSet: hits,
       blastSet: blast,
-      activeFile: activeStep?.primaryFile
+      activeFile: activeStep?.primaryFile,
+      litModules: litMods
     };
-  }, [activeStep, nodeMap, session?.activeStepIndex, session?.steps, showBlast]);
+  }, [
+    activeStep,
+    inspectedFilePath,
+    nodeMap,
+    session?.activeStepIndex,
+    session?.steps,
+    showBlast
+  ]);
 
   const filterLower = filterText.trim().toLowerCase();
 
@@ -198,141 +253,139 @@ export function CodeGraphView({
     });
   };
 
-  const inspectedSteps = useMemo(() => {
-    if (!inspectedFilePath || !session) return [];
-    return session.steps
-      .map((s, idx) => ({ s, idx }))
-      .filter(({ s }) => s.primaryFile === inspectedFilePath || s.targetFiles.includes(inspectedFilePath));
-  }, [inspectedFilePath, session]);
+  const handleEmptyScan = (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = emptyRepoInput.trim();
+    if (!trimmed || scanning) return;
+    void onScanRepo(trimmed);
+  };
+
+  const hasActiveStep = activeStep !== null;
 
   return (
-    <section className="panel column-panel" aria-label="代码结构图">
-      <div className="column-header">
-        <div className="column-title">
-          <Network size={15} style={{ color: "var(--accent)" }} />
-          <span>代码结构图 · 思考轨迹</span>
-        </div>
-
-        <div className="graph-legend">
-          <span className="legend-item">
-            <span className="legend-dot" style={{ background: "var(--accent)" }} />
-            当前焦点
-          </span>
-          <span className="legend-item">
-            <span className="legend-dot" style={{ background: "var(--teal)" }} />
-            搜索命中
-          </span>
-          <span className="legend-item">
-            <span className="legend-dot" style={{ background: "var(--amber)" }} />
-            影响面
-          </span>
-        </div>
-      </div>
-
+    <main className="graph-stage" aria-label="代码结构图画布">
       {!graph ? (
-        <div className="empty-state">
-          <Network size={28} style={{ color: "var(--text-dim)" }} />
-          <div>输入本地代码库路径并点击「生成代码结构图」，即可在此查看模块结构、PageRank 核心入口与 AI 思维路线。</div>
+        <div className="graph-empty">
+          <Network size={30} style={{ color: "var(--accent)", opacity: 0.85 }} />
+          <div style={{ fontSize: 14, fontWeight: 600, color: "var(--text-strong)" }}>
+            扫描本地仓库生成代码结构图
+          </div>
+          <form className="graph-empty-form" onSubmit={handleEmptyScan}>
+            <input
+              className="input input-mono"
+              value={emptyRepoInput}
+              onChange={(e) => setEmptyRepoInput(e.target.value)}
+              placeholder="输入本地代码库绝对路径…"
+              aria-label="代码库路径"
+            />
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={scanning || !emptyRepoInput.trim()}
+            >
+              <FolderGit2 size={14} />
+              {scanning ? "扫描中…" : "生成代码结构图"}
+            </button>
+          </form>
         </div>
       ) : (
         <div
           ref={containerRef}
-          className="graph-canvas-wrap"
+          style={{ width: "100%", height: "100%", position: "relative" }}
           onMouseDown={handleMouseDown}
           onMouseMove={handleMouseMove}
           onMouseUp={handleMouseUp}
-          onMouseLeave={handleMouseUp}
+          onMouseLeave={() => {
+            handleMouseUp();
+            setHoveredNode(null);
+          }}
           onWheel={handleWheel}
         >
-          <div className="graph-filter-bar">
-            <input
-              className="input input-mono"
-              style={{ padding: "4px 8px", fontSize: 11.5 }}
-              value={filterText}
-              onChange={(e) => setFilterText(e.target.value)}
-              placeholder="过滤文件节点…"
-            />
-          </div>
+          {/* Subtle Hover Tooltip (bottom-left, visible only on hover) */}
+          {hoveredNode && (
+            <div className="glass-pill graph-hover-pill">
+              {hoveredNode.id} · {hoveredNode.lineCount} 行
+            </div>
+          )}
 
-          <div className="graph-toolbar">
+          {/* Minimal Bottom-Right Canvas Controls */}
+          <div className="glass-pill graph-controls">
+            {filterOpen && (
+              <input
+                className="graph-filter-inline"
+                value={filterText}
+                onChange={(e) => setFilterText(e.target.value)}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === "Escape") {
+                    setFilterText("");
+                    setFilterOpen(false);
+                  }
+                }}
+                placeholder="筛选文件…"
+                autoFocus
+                aria-label="过滤节点"
+              />
+            )}
             <button
               type="button"
-              className={`btn btn-sm ${showBlast ? "btn-primary" : ""}`}
-              onClick={() => setShowBlast((v) => !v)}
-              title="切换下游影响面（Blast Radius）高亮"
+              className={`btn-icon ${filterOpen || filterText ? "active" : ""}`}
+              onClick={() => {
+                if (filterOpen) {
+                  setFilterText("");
+                  setFilterOpen(false);
+                } else {
+                  setFilterOpen(true);
+                }
+              }}
+              title="搜索文件节点"
+              aria-label="搜索文件节点"
             >
-              <Flame size={13} />
-              影响面
+              <Search size={14} />
             </button>
             {activeFile && (
               <button
                 type="button"
-                className="btn btn-sm"
+                className="btn-icon"
                 onClick={() => centerOnNode(activeFile)}
-                title="居中定位当前焦点文件"
+                title="居中定位当前焦点"
+                aria-label="居中定位当前焦点"
               >
-                <Crosshair size={13} />
+                <Crosshair size={14} />
               </button>
             )}
             <button
               type="button"
-              className="btn btn-sm"
+              className="btn-icon"
               onClick={() =>
                 setTransform((p) => ({ ...p, scale: Math.min(2.2, p.scale * 1.18) }))
               }
               title="放大"
+              aria-label="放大"
             >
-              <ZoomIn size={13} />
+              <ZoomIn size={14} />
             </button>
             <button
               type="button"
-              className="btn btn-sm"
+              className="btn-icon"
               onClick={() =>
                 setTransform((p) => ({ ...p, scale: Math.max(0.22, p.scale * 0.85) }))
               }
               title="缩小"
+              aria-label="缩小"
             >
-              <ZoomOut size={13} />
+              <ZoomOut size={14} />
             </button>
-            <button type="button" className="btn btn-sm" onClick={fitView} title="适应全图">
-              <Maximize2 size={13} />
+            <button
+              type="button"
+              className="btn-icon"
+              onClick={fitView}
+              title="适应全图"
+              aria-label="适应全图"
+            >
+              <Maximize2 size={14} />
             </button>
           </div>
-
-          {inspectedFilePath && inspectedSteps.length > 0 && (
-            <div
-              style={{
-                position: "absolute",
-                bottom: 10,
-                left: 10,
-                right: 10,
-                zIndex: 5,
-                display: "flex",
-                alignItems: "center",
-                gap: 6,
-                flexWrap: "wrap",
-                padding: "6px 10px",
-                borderRadius: 8,
-                background: "var(--bg-panel)",
-                border: "1px solid var(--border-strong)",
-                fontSize: 11.5
-              }}
-            >
-              <span style={{ color: "var(--text-muted)" }}>
-                触及 <strong className="input-mono">{inspectedFilePath}</strong> 的步骤：
-              </span>
-              {inspectedSteps.slice(0, 6).map(({ s, idx }) => (
-                <button
-                  key={s.id}
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => onSelectStep(idx)}
-                >
-                  跳到步骤 #{idx + 1}
-                </button>
-              ))}
-            </div>
-          )}
 
           <svg width="100%" height="100%" style={{ display: "block", cursor: "grab" }}>
             <defs>
@@ -345,7 +398,7 @@ export function CodeGraphView({
                 markerHeight="5"
                 orient="auto"
               >
-                <path d="M0,1 L7,4 L0,7 z" fill="rgba(148,163,184,0.45)" />
+                <path d="M0,1 L7,4 L0,7 z" fill="var(--graph-edge)" fillOpacity="0.48" />
               </marker>
               <marker
                 id="tt-arrow-trail"
@@ -356,35 +409,46 @@ export function CodeGraphView({
                 markerHeight="6"
                 orient="auto"
               >
-                <path d="M0,1 L7,4 L0,7 z" fill="#38bdf8" />
+                <path d="M0,1 L7,4 L0,7 z" fill="var(--accent)" />
               </marker>
             </defs>
 
             <g transform={`translate(${transform.x}, ${transform.y}) scale(${transform.scale})`}>
-              {/* Module Zones */}
-              {graph.modules.map((mod) => (
-                <g key={mod.id}>
-                  <rect
-                    x={mod.x}
-                    y={mod.y}
-                    width={mod.width}
-                    height={mod.height}
-                    rx={12}
-                    fill={`${mod.color}11`}
-                    stroke={`${mod.color}44`}
-                    strokeWidth={1.2}
-                  />
-                  <text
-                    x={mod.x + 14}
-                    y={mod.y + 24}
-                    fill={mod.color}
-                    fontSize={13}
-                    fontWeight={700}
+              {/* Quiet Module Zones */}
+              {graph.modules.map((mod) => {
+                const modOpacity = hasActiveStep
+                  ? litModules.has(mod.id)
+                    ? 1
+                    : 0.45
+                  : 0.9;
+                return (
+                  <g
+                    key={mod.id}
+                    style={{ opacity: modOpacity, transition: "opacity 0.2s ease" }}
                   >
-                    {mod.name} ({mod.fileCount})
-                  </text>
-                </g>
-              ))}
+                    <rect
+                      x={mod.x}
+                      y={mod.y}
+                      width={mod.width}
+                      height={mod.height}
+                      rx={14}
+                      fill={`${mod.color}0a`}
+                      stroke={`${mod.color}2e`}
+                      strokeWidth={1}
+                    />
+                    <text
+                      x={mod.x + 14}
+                      y={mod.y + 21}
+                      fill={mod.color}
+                      fillOpacity={0.78}
+                      fontSize={11}
+                      fontWeight={600}
+                    >
+                      {mod.name}
+                    </text>
+                  </g>
+                );
+              })}
 
               {/* Static Dependency Edges */}
               {graph.edges.map((edge) => {
@@ -404,19 +468,28 @@ export function CodeGraphView({
                 const dx = (tgt.x - src.x) * 0.35;
                 const d = `M ${src.x} ${src.y} C ${src.x + dx} ${src.y}, ${tgt.x - dx} ${tgt.y}, ${tgt.x} ${tgt.y}`;
 
+                const stroke = isBlastEdge
+                  ? "var(--amber)"
+                  : isDirectEdge
+                    ? "var(--accent)"
+                    : "var(--graph-edge)";
+
+                const strokeOpacity = hasActiveStep
+                  ? isBlastEdge
+                    ? 0.85
+                    : isDirectEdge
+                      ? 0.5
+                      : 0.08
+                  : 0.22;
+
                 return (
                   <path
                     key={edge.id}
                     d={d}
                     fill="none"
-                    stroke={
-                      isBlastEdge
-                        ? "#fbbf24"
-                        : isDirectEdge
-                          ? "rgba(56, 189, 248, 0.55)"
-                          : "rgba(148, 163, 184, 0.22)"
-                    }
-                    strokeWidth={isBlastEdge ? 2.1 : isDirectEdge ? 1.6 : 1}
+                    stroke={stroke}
+                    strokeOpacity={strokeOpacity}
+                    strokeWidth={isBlastEdge ? 2 : isDirectEdge ? 1.5 : 1}
                     markerEnd="url(#tt-arrow)"
                   />
                 );
@@ -428,7 +501,7 @@ export function CodeGraphView({
                 const b = nodeMap.get(seg.to);
                 if (!a || !b) return null;
                 const mx = (a.x + b.x) / 2;
-                const my = (a.y + b.y) / 2 - 28;
+                const my = (a.y + b.y) / 2 - 26;
                 const d = `M ${a.x} ${a.y} Q ${mx} ${my} ${b.x} ${b.y}`;
                 return (
                   <path
@@ -436,8 +509,8 @@ export function CodeGraphView({
                     d={d}
                     className="trail-edge-anim"
                     fill="none"
-                    stroke="#38bdf8"
-                    strokeWidth={2.5}
+                    stroke="var(--accent)"
+                    strokeWidth={2.4}
                     strokeDasharray="7 7"
                     markerEnd="url(#tt-arrow-trail)"
                     opacity={0.92}
@@ -445,46 +518,52 @@ export function CodeGraphView({
                 );
               })}
 
-              {/* Code File Nodes */}
+              {/* Clean Single-Line File Nodes */}
               {graph.nodes.map((node) => {
                 const isActive = node.id === activeFile;
-                const isInspected = node.id === inspectedFilePath;
+                const isInspected = !isActive && node.id === inspectedFilePath;
                 const isHit = !isActive && hitSet.has(node.id);
                 const isBlast = !isActive && blastSet.has(node.id);
                 const trailNo = visitedStepByFile.get(node.id);
+                const isRelated =
+                  isActive ||
+                  isInspected ||
+                  isHit ||
+                  isBlast ||
+                  trailNo !== undefined;
+
                 const matchesFilter =
                   !filterLower || node.id.toLowerCase().includes(filterLower);
+
+                let opacity = hasActiveStep ? (isRelated ? 0.92 : 0.24) : 0.9;
+                if (isActive) opacity = 1;
+                if (isInspected) opacity = 0.95;
+                if (filterLower) {
+                  opacity = matchesFilter ? 1 : 0.12;
+                }
 
                 const x = node.x - NODE_W / 2;
                 const y = node.y - NODE_H / 2;
 
                 const stroke = isActive
-                  ? "#38bdf8"
+                  ? "var(--accent)"
                   : isHit
-                    ? "#2dd4bf"
+                    ? "var(--teal)"
                     : isBlast
-                      ? "#fbbf24"
+                      ? "var(--amber)"
                       : isInspected
-                        ? "#a78bfa"
-                        : "rgba(148, 163, 184, 0.28)";
+                        ? "var(--violet)"
+                        : trailNo !== undefined || (!hasActiveStep && node.isEntryPoint)
+                          ? "var(--accent-border)"
+                          : "var(--graph-node-border)";
 
-                const fill = isActive
-                  ? "rgba(56, 189, 248, 0.2)"
+                const tintFill = isActive
+                  ? "var(--accent-soft)"
                   : isHit
-                    ? "rgba(45, 212, 191, 0.14)"
+                    ? "var(--teal-soft)"
                     : isBlast
-                      ? "rgba(251, 191, 36, 0.14)"
-                      : "rgba(19, 23, 34, 0.94)";
-
-                const subtitle = isActive
-                  ? "● 当前聚焦"
-                  : isHit
-                    ? "🔍 搜索命中"
-                    : isBlast
-                      ? "▲ 下游影响面"
-                      : node.isEntryPoint
-                        ? `★ 入口 · PR ${(node.pageRank * 100).toFixed(0)}%`
-                        : `${node.lineCount} 行 · 被引 ${node.inDegree}`;
+                      ? "var(--amber-soft)"
+                      : null;
 
                 const clippedLabel =
                   node.label.length > 20 ? `${node.label.slice(0, 19)}…` : node.label;
@@ -492,14 +571,15 @@ export function CodeGraphView({
                 return (
                   <g
                     key={node.id}
+                    className="graph-node"
                     data-node-id={node.id}
-                    style={{
-                      cursor: "pointer",
-                      opacity: matchesFilter ? 1 : 0.2
-                    }}
+                    style={{ opacity }}
+                    onMouseEnter={() => setHoveredNode(node)}
+                    onMouseLeave={() =>
+                      setHoveredNode((cur) => (cur?.id === node.id ? null : cur))
+                    }
                     onClick={() => onSelectFile(node.id)}
                   >
-                    <title>{`${node.id} (${node.lineCount} lines, in=${node.inDegree}, out=${node.outDegree})`}</title>
                     {isActive && (
                       <rect
                         x={x - 5}
@@ -508,7 +588,7 @@ export function CodeGraphView({
                         height={NODE_H + 10}
                         rx={12}
                         fill="none"
-                        stroke="#38bdf8"
+                        stroke="var(--accent)"
                         className="active-pulse-ring"
                       />
                     )}
@@ -518,48 +598,44 @@ export function CodeGraphView({
                       width={NODE_W}
                       height={NODE_H}
                       rx={9}
-                      fill={fill}
+                      fill="var(--graph-node-bg)"
                       stroke={stroke}
-                      strokeWidth={isActive ? 2.2 : isHit || isBlast ? 1.8 : 1.1}
+                      strokeWidth={isActive ? 2 : isHit || isBlast || isInspected ? 1.6 : 1}
                     />
+                    {tintFill && (
+                      <rect
+                        x={x}
+                        y={y}
+                        width={NODE_W}
+                        height={NODE_H}
+                        rx={9}
+                        fill={tintFill}
+                        pointerEvents="none"
+                      />
+                    )}
                     <text
                       x={node.x}
-                      y={node.y - 4}
+                      y={node.y}
+                      dy="0.35em"
                       textAnchor="middle"
-                      fill="#f8fafc"
+                      fill="var(--graph-node-text)"
                       fontFamily="var(--font-mono)"
-                      fontSize={12.5}
-                      fontWeight={isActive || node.isEntryPoint ? 700 : 500}
+                      fontSize={12}
+                      fontWeight={isActive || node.isEntryPoint ? 600 : 500}
                     >
                       {clippedLabel}
                     </text>
-                    <text
-                      x={node.x}
-                      y={node.y + 14}
-                      textAnchor="middle"
-                      fill={
-                        isActive
-                          ? "#7dd3fc"
-                          : isHit
-                            ? "#5eead4"
-                            : isBlast
-                              ? "#fcd34d"
-                              : "#94a3b8"
-                      }
-                      fontSize={10.5}
-                    >
-                      {subtitle}
-                    </text>
                     {trailNo !== undefined && (
                       <g>
-                        <circle cx={x + NODE_W - 4} cy={y + 4} r={10} fill="#38bdf8" />
+                        <circle cx={x + NODE_W - 4} cy={y + 4} r={9} fill="var(--accent)" />
                         <text
                           x={x + NODE_W - 4}
-                          y={y + 8}
+                          y={y + 4}
+                          dy="0.35em"
                           textAnchor="middle"
-                          fill="#081220"
+                          fill="var(--accent-fg)"
                           fontFamily="var(--font-mono)"
-                          fontSize={10.5}
+                          fontSize={10}
                           fontWeight={700}
                         >
                           {trailNo}
@@ -573,6 +649,6 @@ export function CodeGraphView({
           </svg>
         </div>
       )}
-    </section>
+    </main>
   );
 }

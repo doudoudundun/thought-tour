@@ -1,30 +1,23 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
-  Cpu,
+  ChevronDown,
   FolderGit2,
   History,
   Moon,
   Play,
-  PlugZap,
   SlidersHorizontal,
   Square,
   Sun
 } from "lucide-react";
-import type {
-  ClientsStatus,
-  CodeGraph,
-  DualModelConfigSummary,
-  TourSession
-} from "@thought-tour/shared";
+import type { ClientsStatus, CodeGraph, TourSession } from "@thought-tour/shared";
 
 interface TopBarProps {
   graph: CodeGraph | null;
   session: TourSession | null;
-  config: DualModelConfigSummary | null;
   clients: ClientsStatus;
-  wsConnected: boolean;
   scanning: boolean;
   runningTask: boolean;
+  runMode: "auto" | "open-cot-api" | "local-guided";
   theme: "dark" | "light";
   onToggleTheme: () => void;
   onScanRepo: (repoRoot: string) => Promise<void>;
@@ -37,11 +30,10 @@ interface TopBarProps {
 export function TopBar({
   graph,
   session,
-  config,
   clients,
-  wsConnected,
   scanning,
   runningTask,
+  runMode,
   theme,
   onToggleTheme,
   onScanRepo,
@@ -50,9 +42,10 @@ export function TopBar({
   onOpenDshDrawer,
   onOpenConfigDrawer
 }: TopBarProps) {
+  const [repoOpen, setRepoOpen] = useState(false);
   const [repoInput, setRepoInput] = useState(graph?.repoRoot ?? "");
   const [taskInput, setTaskInput] = useState("");
-  const [runMode, setRunMode] = useState<"auto" | "open-cot-api" | "local-guided">("auto");
+  const repoWrapRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (graph?.repoRoot) {
@@ -60,11 +53,32 @@ export function TopBar({
     }
   }, [graph?.repoRoot]);
 
+  useEffect(() => {
+    if (!repoOpen) return;
+    function onPointerDown(e: MouseEvent) {
+      if (!repoWrapRef.current?.contains(e.target as Node)) {
+        setRepoOpen(false);
+      }
+    }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        setRepoOpen(false);
+      }
+    }
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [repoOpen]);
+
   const handleScanSubmit = (e: FormEvent) => {
     e.preventDefault();
     const trimmed = repoInput.trim();
     if (!trimmed || scanning) return;
     void onScanRepo(trimmed);
+    setRepoOpen(false);
   };
 
   const handleTaskSubmit = (e: FormEvent) => {
@@ -77,132 +91,122 @@ export function TopBar({
   const isActiveSessionRunning =
     runningTask || session?.status === "running" || session?.status === "watching";
 
-  const actorSummary = config?.actor;
-  const narratorSummary = config?.narrator;
-
   return (
-    <header className="panel topbar">
-      <div className="topbar-row">
-        <div className="brand-group">
-          <div className="brand-mark">
-            <span className="brand-pulse" />
-            <span>ThoughtTour</span>
+    <header className="topbar-float">
+      {/* Left: Repo selector pill + anchored popover */}
+      <div className="repo-pill-wrap" ref={repoWrapRef}>
+        <button
+          type="button"
+          className="glass-pill repo-pill"
+          onClick={() => setRepoOpen((v) => !v)}
+          title={graph ? `${graph.repoRoot}（点击切换代码库）` : "选择本地代码库"}
+        >
+          <span className="repo-dot" />
+          <span className="repo-name-text">{graph?.repoName ?? "选择代码库"}</span>
+          <ChevronDown size={13} style={{ color: "var(--text-dim)" }} />
+        </button>
+
+        {repoOpen && (
+          <div className="repo-popover" role="dialog" aria-label="切换本地代码库">
+            <form className="repo-popover-form" onSubmit={handleScanSubmit}>
+              <input
+                className="input input-mono"
+                value={repoInput}
+                onChange={(e) => setRepoInput(e.target.value)}
+                placeholder="输入本地代码库绝对路径…"
+                autoFocus
+                aria-label="代码库路径"
+              />
+              <button
+                type="submit"
+                className="btn btn-primary btn-sm"
+                disabled={scanning || !repoInput.trim()}
+              >
+                <FolderGit2 size={13} />
+                {scanning ? "扫描…" : "扫描"}
+              </button>
+            </form>
+            {graph && (
+              <div className="repo-popover-meta">
+                {graph.nodes.length} 文件 · {graph.edges.length} 依赖边 ·{" "}
+                {graph.modules.length} 模块
+              </div>
+            )}
           </div>
-          {graph && (
-            <span className="badge" title={graph.repoRoot}>
-              {graph.repoName} · {graph.nodes.length} 文件 / {graph.edges.length} 依赖边
-            </span>
-          )}
-        </div>
-
-        <form className="repo-form" onSubmit={handleScanSubmit}>
-          <input
-            className="input input-mono"
-            value={repoInput}
-            onChange={(e) => setRepoInput(e.target.value)}
-            placeholder="输入本地代码库绝对路径…"
-            aria-label="代码库路径"
-          />
-          <button
-            type="submit"
-            className="btn"
-            disabled={scanning || !repoInput.trim()}
-          >
-            <FolderGit2 size={14} />
-            {scanning ? "扫描中…" : "生成代码结构图"}
-          </button>
-        </form>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          <button type="button" className="btn btn-sm" onClick={onOpenDshDrawer}>
-            <History size={14} />
-            导入 DSH 会话
-          </button>
-
-          <button type="button" className="btn btn-sm" onClick={onOpenConfigDrawer}>
-            <SlidersHorizontal size={14} />
-            模型与 DSH 凭证
-          </button>
-
-          {actorSummary && (
-            <span
-              className={`badge ${actorSummary.hasApiKey ? "badge-accent" : "badge-amber"}`}
-              title={`主模型: ${actorSummary.model} | 解说插件: ${
-                narratorSummary?.enabled ? narratorSummary.model : "已关闭"
-              }`}
-            >
-              <Cpu size={12} />
-              {actorSummary.source === "dsh" ? "DSH" : "API"} ·{" "}
-              {actorSummary.model || "未选模型"}
-            </span>
-          )}
-
-          <span
-            className={`badge ${clients.vscode > 0 ? "badge-ok" : ""}`}
-            title={
-              wsConnected
-                ? "WebSocket 已连接本地守护进程 ws://127.0.0.1:4318/ws"
-                : "WebSocket 重连中…"
-            }
-          >
-            <PlugZap size={12} />
-            {clients.vscode > 0
-              ? `VS Code 已联动 (${clients.vscode})`
-              : "等待 VS Code 连接"}
-          </span>
-
-          <button
-            type="button"
-            className="btn btn-sm btn-ghost"
-            onClick={onToggleTheme}
-            title="切换深/浅色主题"
-            aria-label="切换深浅色主题"
-          >
-            {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
-          </button>
-        </div>
+        )}
       </div>
 
-      <form className="task-form" onSubmit={handleTaskSubmit}>
-        <div className="task-input-wrap">
-          <input
-            className="input"
-            value={taskInput}
-            onChange={(e) => setTaskInput(e.target.value)}
-            placeholder="输入想让开源模型梳理或推演修改的任务（例：梳理请求入口到代码结构图生成的调用链路，并分析加缓存的影响面）…"
-            aria-label="任务描述"
-          />
-        </div>
-
-        <select
-          className="select"
-          value={runMode}
-          onChange={(e) =>
-            setRunMode(e.target.value as "auto" | "open-cot-api" | "local-guided")
-          }
-          aria-label="执行模式"
-        >
-          <option value="auto">自动（优先 DSH 凭证开放思维链）</option>
-          <option value="open-cot-api">强制使用开放思维链 API</option>
-          <option value="local-guided">本地图谱快速演练（零 Key）</option>
-        </select>
-
+      {/* Center: Single clean task prompt pill */}
+      <form className="glass-pill task-pill" onSubmit={handleTaskSubmit}>
+        <input
+          className="task-input"
+          value={taskInput}
+          onChange={(e) => setTaskInput(e.target.value)}
+          placeholder="输入任务，回车开始思维导读…"
+          aria-label="导读任务"
+        />
         {isActiveSessionRunning ? (
-          <button type="button" className="btn btn-danger" onClick={() => void onStopTask()}>
-            <Square size={13} />
-            停止执行
+          <button
+            type="button"
+            className="btn btn-danger task-submit-btn"
+            onClick={() => void onStopTask()}
+            title="停止当前执行"
+            aria-label="停止执行"
+          >
+            <Square size={11} />
           </button>
         ) : (
           <button
             type="submit"
-            className="btn btn-primary"
+            className="btn btn-primary task-submit-btn"
             disabled={!taskInput.trim() || !graph}
+            title={!graph ? "请先选择代码库" : "开始思维导读 (Enter)"}
+            aria-label="开始思维导读"
           >
-            <Play size={13} />
-            开始思维导读
+            <Play size={11} />
           </button>
         )}
       </form>
+
+      {/* Right: Minimal icon group (+ VS Code dot only when connected) */}
+      <div className="glass-pill topbar-actions">
+        {clients.vscode > 0 && (
+          <span
+            className="vscode-dot-badge"
+            title={`VS Code 已联动 (${clients.vscode})`}
+          >
+            <span className="emerald-dot" />
+            VS Code
+          </span>
+        )}
+        <button
+          type="button"
+          className="btn-icon"
+          onClick={onOpenDshDrawer}
+          title="导入 DSH 会话"
+          aria-label="导入 DSH 会话"
+        >
+          <History size={15} />
+        </button>
+        <button
+          type="button"
+          className="btn-icon"
+          onClick={onOpenConfigDrawer}
+          title="模型与设置"
+          aria-label="模型与设置"
+        >
+          <SlidersHorizontal size={15} />
+        </button>
+        <button
+          type="button"
+          className="btn-icon"
+          onClick={onToggleTheme}
+          title="切换深/浅色主题"
+          aria-label="切换深浅主题"
+        >
+          {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+        </button>
+      </div>
     </header>
   );
 }
