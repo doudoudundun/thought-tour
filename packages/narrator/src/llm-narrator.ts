@@ -56,7 +56,10 @@ export function parseNarratorJson(
     const val = obj[key];
     return typeof val === "string" && val.trim().length > 0 ? val.trim() : undefined;
   };
-  if (!["title", "why", "whatFound", "focusHint", "architectureNote", "discardedHypothesis",
+  const label = pick("transitionLabel");
+  const labelLength = label ? Array.from(label).length : 0;
+  const transitionLabel = labelLength >= 2 && labelLength <= 6 ? label : undefined;
+  if (!transitionLabel && !["title", "why", "whatFound", "focusHint", "architectureNote", "discardedHypothesis",
     "socraticQuestion", "socraticHint"].some((key) => pick(key))) return fallback;
 
   return {
@@ -64,6 +67,7 @@ export function parseNarratorJson(
     status: "ready",
     model: model || fallback.model,
     title: pick("title") ?? fallback.title,
+    transitionLabel: transitionLabel ?? fallback.transitionLabel,
     why: pick("why") ?? fallback.why,
     whatFound: pick("whatFound") ?? fallback.whatFound,
     focusHint: pick("focusHint") ?? fallback.focusHint,
@@ -103,11 +107,13 @@ export async function generateLlmNarratorNote(
   const langLabel = config.language === "en" ? "English" : "简体中文";
   const systemPrompt = [
     "你是 ThoughtTour 的「插件解说模型（Narrator Plugin）」，专门像资深架构师导师一样伴随开发者阅读开源/推理模型的思考步骤。",
+    "在 v3 工作台中，左侧代码视图展示当前文件与行号，右侧探索图按模型实际走过的步骤逐步展示发现的文件。目录扫描可以没有探索节点。",
     `请用${langLabel}输出严格的 JSON 对象（不要输出额外 Markdown 或解释），字段如下：`,
     "- title: 12~24字，总结这一步在干什么",
-    "- why: 1~3句清晰解释「模型为什么要这么做 / 背后的工程直觉与假设」",
+    "- transitionLabel: 可选，2~6字，概括模型为何走到当前节点，例如「定位入口」「追踪调用」「核对依赖」",
+    "- why: 用1~2句简洁说明为什么采用这一步，以及它要验证的假设",
     "- whatFound: 1~2句说明这一步具体查到了什么关键证据或结论",
-    "- focusHint: 告诉用户在代码面板或 VS Code 中具体看哪几行、可暂时忽略什么",
+    "- focusHint: 指明左侧代码视图或 VS Code 中值得查看的代码行。根据实际发现提示右侧探索图中的线索",
     "- architectureNote: 结合静态依赖与影响面说明当前文件在架构中的位置",
     "- discardedHypothesis: 如果思维链中出现了否定/换路，用1句说明排除了什么；否则省略或留空",
     "- socraticQuestion: 抛给开发者1个轻量的架构预测/反问思考题（借鉴 Repo Learning Kit）",
@@ -119,10 +125,13 @@ export async function generateLlmNarratorNote(
     stepIndex: input.stepIndex + 1,
     phase: input.phase,
     actionKind: input.actionKind,
+    toolName: input.toolName,
     toolSummary: input.toolSummary,
     primaryFile: input.primaryFile,
     focusRange: input.focusRange,
     targetFiles: input.targetFiles.slice(0, 6),
+    discoveredFiles: input.discoveredFiles?.slice(0, 7),
+    transitionLabel: input.transitionLabel,
     priorSteps: (input.priorStepSummaries ?? []).slice(-4),
     rawReasoning: input.rawReasoning.slice(0, 2600),
     assistantText: input.assistantText?.slice(0, 800),

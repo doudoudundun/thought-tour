@@ -14,7 +14,7 @@
     "build:vscode": "pnpm --filter @thought-tour/shared build && pnpm --filter thought-tour-vscode build",
     "dev": "pnpm build:packages && pnpm --parallel --filter @thought-tour/server --filter @thought-tour/web dev",
     "start": "node apps/server/dist/cli.js open . --no-browser",
-    "test": "pnpm build:packages && pnpm --filter @thought-tour/code-graph test && pnpm --filter @thought-tour/narrator test && pnpm --filter @thought-tour/trace-ingest test && pnpm --filter @thought-tour/server test",
+    "test": "pnpm build:packages && pnpm --filter @thought-tour/code-graph test && pnpm --filter @thought-tour/narrator test && pnpm --filter @thought-tour/trace-ingest test && pnpm --filter @thought-tour/server test && vitest run --root apps/web",
     "typecheck": "pnpm --filter @thought-tour/shared typecheck && pnpm --filter @thought-tour/code-graph typecheck && pnpm --filter @thought-tour/narrator typecheck && pnpm --filter @thought-tour/trace-ingest typecheck && pnpm --filter @thought-tour/server typecheck && pnpm --filter @thought-tour/web typecheck && pnpm --filter thought-tour-vscode typecheck"
   },
   "devDependencies": {

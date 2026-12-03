@@ -1,21 +1,22 @@
-import { useEffect, useState } from "react";
-import { X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { Waypoints, X } from "lucide-react";
 import { useWorkbench } from "./hooks/useWorkbench.js";
 import { TopBar } from "./components/TopBar.js";
 import { CodeGraphView } from "./components/CodeGraphView.js";
-import { GuideDock } from "./components/GuideDock.js";
-import { CodeDrawer } from "./components/CodeDrawer.js";
+import { GuideDock, type GuidePopover } from "./components/GuideDock.js";
+import { CodeViewer, type FileDiscoveryState } from "./components/CodeViewer.js";
 import { DshDrawer } from "./components/DshDrawer.js";
 import { ConfigDrawer } from "./components/ConfigDrawer.js";
+import { buildExplorationGraph } from "./lib/explorationGraph.js";
 
 export function App() {
   const wb = useWorkbench();
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [runMode, setRunMode] = useState<"auto" | "open-cot-api" | "local-guided">("auto");
-  const [codeDrawerOpen, setCodeDrawerOpen] = useState(false);
-  const [showBlast, setShowBlast] = useState(false);
+  const [split, setSplit] = useState(48);
   const [dshOpen, setDshOpen] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
+  const codePane = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -28,40 +29,33 @@ export function App() {
         setConfigOpen(false);
       } else if (dshOpen) {
         setDshOpen(false);
-      } else if (codeDrawerOpen) {
-        setCodeDrawerOpen(false);
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [codeDrawerOpen, configOpen, dshOpen]);
+  }, [configOpen, dshOpen]);
 
-  const handleSelectFileFromGraph = (relPath: string) => {
-    wb.inspectFile(relPath);
-    setCodeDrawerOpen(true);
-  };
+  const discoveredRoles = useMemo(() => {
+    const map = new Map<string, FileDiscoveryState>();
+    const { nodes } = buildExplorationGraph(wb.graph, wb.session, false);
+    for (const node of nodes) {
+      map.set(node.file, node.active ? "active" : node.kind);
+    }
+    return map;
+  }, [wb.graph, wb.session]);
 
   const handleInspectFile = (relPath: string, line?: number) => {
     wb.inspectFile(relPath, line);
-    setCodeDrawerOpen(true);
+    if (window.matchMedia("(max-width: 760px)").matches) {
+      codePane.current?.scrollIntoView({ block: "start" });
+    }
   };
 
   return (
-    <div className={`app-stage ${codeDrawerOpen ? "code-open" : ""}`}>
-      <CodeGraphView
-        graph={wb.graph}
-        session={wb.session}
-        activeStep={wb.activeStep}
-        inspectedFilePath={wb.inspectedFilePath}
-        showBlast={showBlast}
-        codeDrawerOpen={codeDrawerOpen}
-        scanning={wb.scanning}
-        onSelectFile={handleSelectFileFromGraph}
-        onScanRepo={wb.scanRepo}
-      />
-
+    <div className="app-stage">
       <TopBar
         graph={wb.graph}
+        workspaceFileCount={wb.workspaceFiles.length}
         session={wb.session}
         clients={wb.clients}
         scanning={wb.scanning}
@@ -90,37 +84,61 @@ export function App() {
         </div>
       )}
 
-      <GuideDock
-        session={wb.session}
-        activeStep={wb.activeStep}
-        codeDrawerOpen={codeDrawerOpen}
-        showBlast={showBlast}
-        onPrev={wb.prevStep}
-        onNext={wb.nextStep}
-        onSelect={(idx) => void wb.selectStep(idx)}
-        onToggleLiveFollow={wb.toggleLiveFollow}
-        onToggleCodeDrawer={() => setCodeDrawerOpen((v) => !v)}
-        onSetShowBlast={setShowBlast}
-        onRenarrate={wb.renarrateStep}
-        onInspectFile={handleInspectFile}
-      />
-
-      <CodeDrawer
-        open={codeDrawerOpen}
-        session={wb.session}
-        activeStep={wb.activeStep}
-        fileContent={wb.fileContent}
-        loadingFile={wb.loadingFile}
-        inspectedFilePath={wb.inspectedFilePath}
-        inspectedLine={wb.inspectedLine}
-        onClose={() => setCodeDrawerOpen(false)}
-        onResetToStepFile={() => {
-          if (wb.activeStep?.primaryFile) {
-            wb.inspectFile(wb.activeStep.primaryFile);
-          }
-        }}
-        onSelectStep={(idx) => void wb.selectStep(idx)}
-      />
+      <main className="workbench-split" style={{ "--code-width": `${split}%` } as CSSProperties}>
+        <div className="code-pane" ref={codePane}>
+          <CodeViewer
+            graph={wb.graph}
+            workspaceFiles={wb.workspaceFiles}
+            discoveredRoles={discoveredRoles}
+            session={wb.session}
+            activeStep={wb.activeStep}
+            fileContent={wb.fileContent}
+            loadingFile={wb.loadingFile}
+            displayedFile={wb.activeFileToDisplay}
+            inspectedLine={wb.inspectedLine}
+            onSelectFile={wb.inspectFile}
+            onResetToStepFile={wb.resetInspectedFile}
+            onSelectStep={(index) => void wb.selectStep(index, wb.activeFileToDisplay ?? undefined)}
+          />
+        </div>
+        <div
+          className="pane-splitter"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整代码窗宽度"
+          aria-valuemin={30}
+          aria-valuemax={70}
+          aria-valuenow={Math.round(split)}
+          tabIndex={0}
+          onPointerDown={(event) => {
+            if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId);
+          }}
+          onPointerMove={(event) => {
+            if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+            const bounds = event.currentTarget.parentElement?.getBoundingClientRect();
+            if (bounds) {
+              setSplit(
+                Math.min(70, Math.max(30, ((event.clientX - bounds.left) / bounds.width) * 100))
+              );
+            }
+          }}
+          onKeyDown={(event) => {
+            if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+            event.preventDefault();
+            setSplit((width) =>
+              Math.min(70, Math.max(30, width + (event.key === "ArrowRight" ? 3 : -3)))
+            );
+          }}
+          onDoubleClick={() => setSplit(48)}
+        />
+        <ExplorationPane
+          key={wb.session?.id ?? "idle"}
+          wb={wb}
+          onInspectFile={handleInspectFile}
+          onQuickTask={(task) => void wb.runTask(task, runMode)}
+          onClearSession={() => void wb.clearSession()}
+        />
+      </main>
 
       <DshDrawer
         open={dshOpen}
@@ -141,5 +159,60 @@ export function App() {
         onSave={wb.updateConfig}
       />
     </div>
+  );
+}
+
+function ExplorationPane({
+  wb,
+  onInspectFile,
+  onQuickTask,
+  onClearSession
+}: {
+  wb: ReturnType<typeof useWorkbench>;
+  onInspectFile: (path: string, line?: number) => void;
+  onQuickTask: (task: string) => void;
+  onClearSession: () => void;
+}) {
+  const [popover, setPopover] = useState<GuidePopover>("none");
+  const [pinBlast, setPinBlast] = useState(false);
+
+  return (
+    <section className="exploration-pane" aria-label="模型探索路径">
+      <div className="pane-header exploration-header">
+        <div className="exploration-title-group">
+          <Waypoints size={16} />
+          <h1>探索路径</h1>
+        </div>
+        {wb.session && (
+          <span className="exploration-session-task" title={wb.session.task}>
+            {wb.session.task}
+          </span>
+        )}
+      </div>
+      <CodeGraphView
+        graph={wb.graph}
+        session={wb.session}
+        displayedFile={wb.activeFileToDisplay}
+        lastStepFile={wb.lastStepFile}
+        showBlast={pinBlast || popover === "context"}
+        onSelectFile={onInspectFile}
+        onQuickTask={onQuickTask}
+        onClearSession={onClearSession}
+      />
+      <GuideDock
+        session={wb.session}
+        activeStep={wb.activeStep}
+        popover={popover}
+        pinBlast={pinBlast}
+        onPrev={wb.prevStep}
+        onNext={wb.nextStep}
+        onSelect={(index) => void wb.selectStep(index)}
+        onToggleLiveFollow={wb.toggleLiveFollow}
+        onSetPopover={setPopover}
+        onTogglePin={() => setPinBlast((value) => !value)}
+        onRenarrate={wb.renarrateStep}
+        onInspectFile={onInspectFile}
+      />
+    </section>
   );
 }

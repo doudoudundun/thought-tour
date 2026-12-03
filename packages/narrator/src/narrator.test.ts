@@ -21,8 +21,19 @@ describe("narrator", () => {
     });
     expect(grep.title).toContain("store");
     expect(grep.whatFound).toContain("store.ts:3");
+    expect(grep).toMatchObject({ transitionLabel: "搜索线索", focusHint: expect.stringContaining("右侧探索图") });
     expect(generateHeuristicNarratorNote(input).focusHint).toContain("2–5");
     expect(generateHeuristicNarratorNote({ ...input, phase: "edit", actionKind: "edit" }).title).toContain("store.ts");
+  });
+
+  it("uses the v3 panels and concise transition labels in heuristic notes", () => {
+    const notes = (["glob", "grep", "read", "deps", "edit", "write", "bash", "summary", "thought"] as const)
+      .map((actionKind) => generateHeuristicNarratorNote({ ...input, actionKind, primaryFile: undefined }));
+    for (const note of notes) expect(note.transitionLabel).toMatch(/^.{2,6}$/u);
+    const copy = JSON.stringify(notes);
+    expect(copy).toContain("左侧代码视图");
+    expect(copy).toContain("右侧探索图");
+    expect(copy).not.toMatch(/左侧(?:代码)?结构图|右侧原始开放思维链/u);
   });
 
   it("strips thinking and fences, and falls back for unusable JSON", () => {
@@ -32,12 +43,20 @@ describe("narrator", () => {
       .toMatchObject({ source: "llm", title: "Store contract", why: fallback.why });
     expect(parseNarratorJson("{}", fallback)).toBe(fallback);
     expect(parseNarratorJson("<think>interrupted", fallback)).toBe(fallback);
+    expect(parseNarratorJson('{"transitionLabel":"  核对依赖  "}', fallback)).toMatchObject({
+      source: "llm", transitionLabel: "核对依赖"
+    });
+    expect(parseNarratorJson('{"title":"Store","transitionLabel":"这是一个过长的转折说明"}', fallback).transitionLabel)
+      .toBe(fallback.transitionLabel);
   });
 
   it("forwards provider headers and effort and falls back on cancellation", async () => {
     const fetchMock = vi.fn(async (_url: URL, init: RequestInit) => {
       expect(new Headers(init.headers).get("x-provider")).toBe("fixture");
-      expect(JSON.parse(String(init.body)).reasoning_effort).toBe("medium");
+      const request = JSON.parse(String(init.body));
+      expect(request.reasoning_effort).toBe("medium");
+      expect(request.messages[0].content).toMatch(/左侧代码视图.*右侧探索图/u);
+      expect(request.messages[0].content).toContain("transitionLabel");
       init.signal?.throwIfAborted();
       return new Response(JSON.stringify({ choices: [{ message: { content: '{"title":"Verified"}' } }] }));
     });

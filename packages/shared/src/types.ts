@@ -3,6 +3,9 @@ export type LanguageKind =
   | "javascript"
   | "python"
   | "go"
+  | "css"
+  | "html"
+  | "yaml"
   | "json"
   | "markdown"
   | "other";
@@ -101,11 +104,26 @@ export interface SearchHit {
   preview?: string;
 }
 
+export type DiscoveredFileRole =
+  | "focus"
+  | "visited"
+  | "candidate"
+  | "dependency"
+  | "edited";
+
+export interface DiscoveredFileSignal {
+  file: string;
+  role: DiscoveredFileRole;
+  reason?: string;
+  line?: number;
+}
+
 export interface NarratorNote {
   source: "llm" | "heuristic";
   status: "pending" | "ready" | "error";
   model?: string;
   title: string;
+  transitionLabel?: string;
   why: string;
   whatFound: string;
   focusHint?: string;
@@ -131,6 +149,8 @@ export interface TourStep {
   primaryFile?: string;
   focusRange?: FocusRange;
   searchHits?: SearchHit[];
+  discoveredFiles?: DiscoveredFileSignal[];
+  transitionLabel?: string;
   blastRadiusFiles: string[];
   narrator: NarratorNote;
 }
@@ -261,6 +281,23 @@ export interface FileContentResponse {
   language: LanguageKind;
   totalLines: number;
   content: string;
+}
+
+export interface WorkspaceFileEntry {
+  relPath: string;
+  name: string;
+  dir: string;
+  language: LanguageKind;
+  size: number;
+  inGraph: boolean;
+  lineCount?: number;
+  isEntryPoint?: boolean;
+}
+
+export interface WorkspaceFilesResponse {
+  repoRoot: string;
+  files: WorkspaceFileEntry[];
+  truncated: boolean;
 }
 
 export type ServerWsEvent =

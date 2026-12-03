@@ -347,6 +347,12 @@ export class WorkbenchState {
     if (this.session && ["running", "watching"].includes(this.session.status)) this.setStatus(this.session, "stopped");
   }
 
+  clearSession(): void {
+    this.cancel();
+    this.session = null;
+    this.broadcast(this.sessionEvent());
+  }
+
   setStatus(session: TourSession, status: TourSession["status"], error?: string): void {
     if (this.session !== session) return;
     session.status = status;

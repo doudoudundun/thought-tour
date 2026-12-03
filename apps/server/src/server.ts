@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { detectLanguage, scanCodeGraph } from "@thought-tour/code-graph";
 import {
-  discoverDshSessions, DSH_LOG_NAME, DshSessionWatcher, parseDshSessionFile, readRepositoryText,
+  discoverDshSessions, DSH_LOG_NAME, DshSessionWatcher, listWorkspaceFiles, parseDshSessionFile, readRepositoryText,
   RepositoryPathError, runLocalGuidedTask, runOpenCotTask
 } from "@thought-tour/trace-ingest";
 import type { CodeGraph, FileContentResponse } from "@thought-tour/shared";
@@ -161,6 +161,18 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       else throw new InputError("Method not allowed", 405);
       return json(200, state.configResponse());
     }
+    if (method === "GET" && path === "/api/files") {
+      const graph = state.graph;
+      if (!graph) throw new InputError("Select a workspace first", 409);
+      const { searchParams } = url;
+      if (searchParams.has("path") || searchParams.has("relPath")) {
+        throw new InputError("The file list covers the selected workspace");
+      }
+      const response = await listWorkspaceFiles(graph).catch(() => {
+        throw new InputError("Workspace directory is unavailable", 404);
+      });
+      return json(200, response);
+    }
     if (method === "GET" && path === "/api/file") {
       const graph = state.graph;
       if (!graph) throw new InputError("Select a workspace first", 409);
@@ -291,6 +303,11 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       ++taskTicket;
       state.stop();
       return json(200, { session: state.session });
+    }
+    if (method === "POST" && path === "/api/session/clear") {
+      if (workspaceBusy || startingTask) throw new InputError("An operation is already in progress", 409);
+      state.clearSession();
+      return json(200, { ok: true, session: null });
     }
     const step = /^\/api\/steps\/(\d+)\/(select|narrate)$/.exec(path);
     if (method === "POST" && step) {

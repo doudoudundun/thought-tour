@@ -25,14 +25,13 @@ const IGNORED_DIRS = new Set([
   "target"
 ]);
 
-const BINARY_OR_SKIPPED_EXTS = new Set([
+const BINARY_EXTENSIONS = new Set([
   ".png",
   ".jpg",
   ".jpeg",
   ".gif",
   ".webp",
   ".ico",
-  ".svg",
   ".woff",
   ".woff2",
   ".ttf",
@@ -50,11 +49,13 @@ const BINARY_OR_SKIPPED_EXTS = new Set([
   ".dll",
   ".so",
   ".dylib",
-  ".map",
-  ".lock",
   ".vsix",
-  ".pyc"
+  ".pyc",
+  ".wasm", ".o", ".a", ".class", ".jar", ".7z", ".rar", ".bz2", ".xz",
+  ".avif", ".bmp", ".heic", ".tif", ".tiff", ".mp3", ".wav", ".ogg", ".flac",
+  ".mp4", ".webm", ".mov", ".avi", ".m4a"
 ]);
+const SCANNER_SKIPPED_EXTENSIONS = new Set([".svg", ".map", ".lock"]);
 
 const MAX_FILE_BYTES = 512 * 1024;
 const DEFAULT_MAX_FILES = 300;
@@ -101,9 +102,25 @@ export function detectLanguage(relPath: string): LanguageKind {
     case ".md":
     case ".mdx":
       return "markdown";
+    case ".css":
+      return "css";
+    case ".html":
+    case ".htm":
+      return "html";
+    case ".yml":
+    case ".yaml":
+      return "yaml";
     default:
       return "other";
   }
+}
+
+export function isIgnoredDirectory(name: string): boolean {
+  return IGNORED_DIRS.has(name.toLowerCase());
+}
+
+export function hasBinaryFileExtension(path: string): boolean {
+  return BINARY_EXTENSIONS.has(extname(path).toLowerCase());
 }
 
 function toPosixPath(value: string): string {
@@ -167,7 +184,7 @@ export async function scanRepositoryFiles(
         continue;
       }
       if (entry.isDirectory()) {
-        if (IGNORED_DIRS.has(entry.name) || entry.name.startsWith(".git")) {
+        if (isIgnoredDirectory(entry.name) || entry.name.startsWith(".git")) {
           continue;
         }
         await walk(join(dir, entry.name), depth + 1);
@@ -178,8 +195,7 @@ export async function scanRepositoryFiles(
       }
 
       const absPath = join(dir, entry.name);
-      const ext = extname(entry.name).toLowerCase();
-      if (BINARY_OR_SKIPPED_EXTS.has(ext)) {
+      if (hasBinaryFileExtension(entry.name) || SCANNER_SKIPPED_EXTENSIONS.has(extname(entry.name).toLowerCase())) {
         continue;
       }
 

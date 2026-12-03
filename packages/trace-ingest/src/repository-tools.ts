@@ -1,10 +1,14 @@
 import { constants } from "node:fs";
-import { open, realpath, stat } from "node:fs/promises";
+import { open, readdir, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
-import type { CodeGraph, FocusRange, SearchHit, StepActionKind, StepPhase, TourStep } from "@thought-tour/shared";
-import { computeBlastRadius, scanCodeGraph } from "@thought-tour/code-graph";
+import type {
+  CodeGraph, DiscoveredFileSignal, FocusRange, SearchHit, StepActionKind, StepPhase, TourStep, WorkspaceFilesResponse
+} from "@thought-tour/shared";
+import { computeBlastRadius, detectLanguage, hasBinaryFileExtension, isIgnoredDirectory, scanCodeGraph } from "@thought-tour/code-graph";
 
 const MAX_FILE_BYTES = 512 * 1024;
+const MAX_WORKSPACE_FILES = 2000;
+export const MAX_DISCOVERED_CANDIDATES = 6;
 const SECRET_COMPONENT = /^(?:\.git|\.dsh|\.thought-tour|\.ssh|\.aws|\.gnupg|\.env(?:\..*)?|\.credentials(?:\..*)?|\.npmrc|\.netrc|id_(?:rsa|ed25519)|.*\.(?:pem|key|p12|pfx))$/i;
 
 export class RepositoryPathError extends Error {}
@@ -27,6 +31,10 @@ function resolveRelative(root: string, path: string): string {
 
 export async function readRepositoryText(root: string, path: string): Promise<{ absPath: string; relPath: string; content: string }> {
   const realRoot = await realpath(root);
+  return readTextInRepository(realRoot, path);
+}
+
+async function readTextInRepository(realRoot: string, path: string): Promise<{ absPath: string; relPath: string; content: string }> {
   const requested = resolveRelative(realRoot, path);
   const relPath = relativeRepositoryPath(realRoot, requested);
   const absPath = await realpath(requested);
@@ -40,7 +48,7 @@ export async function readRepositoryText(root: string, path: string): Promise<{ 
     relativeRepositoryPath(realRoot, verifiedPath);
     const verified = await stat(verifiedPath);
     if (verified.ino !== info.ino || verified.dev !== info.dev) throw new RepositoryPathError("File path changed");
-    const bytes = Buffer.alloc(MAX_FILE_BYTES + 1);
+    const bytes = Buffer.allocUnsafe(MAX_FILE_BYTES + 1);
     let offset = 0;
     while (offset < bytes.length) {
       const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
@@ -53,6 +61,56 @@ export async function readRepositoryText(root: string, path: string): Promise<{ 
   } finally {
     await file.close();
   }
+}
+
+export async function listWorkspaceFiles(graph: CodeGraph): Promise<WorkspaceFilesResponse> {
+  const repoRoot = graph.repoRoot;
+  if (await realpath(repoRoot) !== repoRoot || repoRoot.split(sep).some((component) => SECRET_COMPONENT.test(component))) {
+    throw new RepositoryPathError("Workspace path is no longer allowed");
+  }
+  const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
+  const files: WorkspaceFilesResponse["files"] = [];
+
+  async function walk(dir: string): Promise<boolean> {
+    let entries;
+    try {
+      if (await realpath(dir) !== dir) throw new RepositoryPathError("Directory path changed");
+      entries = await readdir(dir, { withFileTypes: true });
+      if (await realpath(dir) !== dir) throw new RepositoryPathError("Directory path changed");
+    } catch (error) {
+      if (dir === repoRoot) throw error;
+      return false;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+
+    for (const entry of entries) {
+      const name = entry.name;
+      if (SECRET_COMPONENT.test(name) || name === ".DS_Store") continue;
+      const absPath = resolve(dir, name);
+      if (entry.isDirectory()) {
+        if (!name.startsWith(".") && !isIgnoredDirectory(name) && await walk(absPath)) return true;
+        continue;
+      }
+      if (!entry.isFile() || hasBinaryFileExtension(name)) continue;
+
+      const relPath = relativeRepositoryPath(repoRoot, absPath);
+      const file = await readTextInRepository(repoRoot, relPath).catch(() => null);
+      if (!file || file.absPath !== absPath) continue;
+      if (files.length === MAX_WORKSPACE_FILES) return true;
+      const node = nodes.get(relPath);
+      files.push({
+        relPath, name, dir: relPath.slice(0, Math.max(0, relPath.lastIndexOf("/"))), size: Buffer.byteLength(file.content),
+        language: detectLanguage(relPath), inGraph: node !== undefined,
+        lineCount: node?.lineCount ?? (file.content ? file.content.split(/\r?\n/).length : 0),
+        isEntryPoint: node?.isEntryPoint ?? false
+      });
+    }
+    return false;
+  }
+
+  const truncated = await walk(repoRoot);
+  files.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  return { repoRoot, files, truncated };
 }
 
 async function validateProposedPath(root: string, path: string): Promise<string> {
@@ -98,6 +156,11 @@ function field(args: Record<string, unknown>, key: string): string {
   return typeof args[key] === "string" ? args[key].trim() : "";
 }
 
+function repositoryPrefix(root: string, path: string): string {
+  const requested = path ? resolveRelative(root, path) : root;
+  return requested === root ? "" : relativeRepositoryPath(root, requested);
+}
+
 export async function taskGraph(input: TaskBase): Promise<CodeGraph> {
   input.signal?.throwIfAborted();
   const root = await realpath(input.repoRoot);
@@ -140,25 +203,24 @@ export async function observeTool(
   const path = field(args, "path");
   switch (name) {
     case "list_files": {
-      const prefix = path && path !== "." ? relativeRepositoryPath(root, resolveRelative(root, path)) : "";
+      const prefix = repositoryPrefix(root, path);
       const matching = paths.filter((file) => !prefix || file === prefix || file.startsWith(prefix + "/"));
       return {
         phase: "search", actionKind: "glob", summary: "List workspace files",
-        output: matchedFiles(matching), files: matching.slice(0, 40)
+        output: matching.join("\n") || "No files in the scanned graph",
+        files: prefix ? matching.slice(0, MAX_DISCOVERED_CANDIDATES) : []
       };
     }
     case "search_code": {
       const query = field(args, "query").slice(0, 200);
       if (!query) throw new Error("A search query is required");
-      const prefix = path && path !== "." ? relativeRepositoryPath(root, resolveRelative(root, path)) : "";
+      const prefix = repositoryPrefix(root, path);
       const candidates = prefix ? paths.filter((file) => file === prefix || file.startsWith(prefix + "/")) : paths;
       const searchHits = await searchRepository(root, candidates, [query], integer(args.limit, 30, 1, 50), signal);
-      const first = searchHits[0];
       return {
         phase: "search", actionKind: "grep", summary: "Search for " + query,
         output: searchHits.map((hit) => hit.file + ":" + hit.line + ": " + hit.preview).join("\n") || "No matches",
-        files: [...new Set(searchHits.map((hit) => hit.file))], searchHits,
-        focusRange: first?.line ? { startLine: first.line, endLine: first.line } : undefined
+        files: [], searchHits
       };
     }
     case "read_file": {
@@ -185,7 +247,7 @@ export async function observeTool(
           "Dependencies: " + (blast.upstream.join(", ") || "none in graph"),
           "Direct importers: " + (blast.directDownstream.join(", ") || "none in graph"),
           "Affected importers: " + (blast.downstream.join(", ") || "none in graph")
-        ].join("\n"), files: [path, ...blast.directDownstream.slice(0, 16)]
+        ].join("\n"), files: [path]
       };
     }
     case "propose_edit": {
@@ -202,8 +264,77 @@ export async function observeTool(
   }
 }
 
-function matchedFiles(files: string[]): string {
-  return files.slice(0, 80).join("\n") || "No files in the scanned graph";
+function searchCandidates(hits: SearchHit[]): DiscoveredFileSignal[] {
+  const matches = new Map<string, { count: number; line?: number }>();
+  for (const hit of hits) {
+    const match = matches.get(hit.file);
+    if (match) {
+      match.count++;
+      match.line ??= hit.line;
+    } else {
+      matches.set(hit.file, { count: 1, line: hit.line });
+    }
+  }
+  return [...matches].sort((a, b) => b[1].count - a[1].count).slice(0, MAX_DISCOVERED_CANDIDATES)
+    .map(([file, match]) => ({ file, role: "candidate", line: match.line, reason: `命中 ${match.count} 处` }));
+}
+
+function dependencySignals(graph: CodeGraph | null | undefined, file: string): DiscoveredFileSignal[] {
+  const signals: DiscoveredFileSignal[] = [{ file, role: "focus", reason: "依赖分析" }];
+  if (!graph) return signals;
+
+  const { upstream, directDownstream } = computeBlastRadius(graph, file, 1);
+  const seen = new Set([file]);
+  for (let i = 0; i < Math.max(upstream.length, directDownstream.length); i++) {
+    // Interleave imports and importers so both directions can appear in the graph.
+    for (const [dependency, reason] of [[upstream[i], "直接依赖"], [directDownstream[i], "直接引用"]]) {
+      if (!dependency || seen.has(dependency)) continue;
+      try {
+        if (relativeRepositoryPath(graph.repoRoot, resolve(graph.repoRoot, dependency)) !== dependency) continue;
+      } catch { continue; }
+      signals.push({ file: dependency, role: "dependency", reason });
+      seen.add(dependency);
+      if (signals.length === MAX_DISCOVERED_CANDIDATES + 1) return signals;
+    }
+  }
+  return signals;
+}
+
+export function describeExploration(
+  graph: CodeGraph | null | undefined, actionKind: StepActionKind, files: string[],
+  { toolName, focusRange, searchHits, readLine = 1 }: {
+    toolName?: string; focusRange?: FocusRange; searchHits?: SearchHit[]; readLine?: number
+  } = {}
+): { discoveredFiles: DiscoveredFileSignal[]; transitionLabel?: string } {
+  const [file] = files;
+  if (toolName === "propose_edit" || actionKind === "edit" || actionKind === "write") {
+    return {
+      discoveredFiles: [...new Set(files)].map((path) => ({
+        file: path, role: "edited", line: path === file ? focusRange?.startLine : undefined
+      })),
+      transitionLabel: toolName === "propose_edit" ? "拟定改动" : "修改代码"
+    };
+  }
+  switch (actionKind) {
+    case "glob":
+      return {
+        discoveredFiles: [...new Set(files)].slice(0, MAX_DISCOVERED_CANDIDATES).map((path) => ({ file: path, role: "candidate" })),
+        transitionLabel: "定位入口"
+      };
+    case "grep":
+      return { discoveredFiles: searchCandidates(searchHits ?? []), transitionLabel: "搜索线索" };
+    case "read": {
+      const symbolName = focusRange?.symbolName;
+      return {
+        discoveredFiles: file ? [{ file, role: "focus", line: focusRange?.startLine ?? readLine, reason: symbolName || "精读实现" }] : [],
+        transitionLabel: symbolName ? "精读 " + symbolName : "精读实现"
+      };
+    }
+    case "deps":
+      return { discoveredFiles: file ? dependencySignals(graph, file) : [], transitionLabel: "追踪依赖" };
+    default:
+      return { discoveredFiles: [] };
+  }
 }
 
 export function makeStep(
@@ -211,13 +342,20 @@ export function makeStep(
   context: { name?: string; args?: Record<string, unknown>; reasoning?: string; assistant?: string } = {}
 ): TourStep {
   const { phase, actionKind, summary, output, files, focusRange, searchHits } = observation;
-  const primaryFile = files[0];
+  const exploration = describeExploration(graph, actionKind, files, {
+    toolName: context.name, focusRange, searchHits, readLine: integer(context.args?.startLine, 1, 1, Number.MAX_SAFE_INTEGER)
+  });
+  const targetFiles = exploration.discoveredFiles.map((signal) => signal.file);
+  const primaryFile = targetFiles[0];
+  const searchLine = actionKind === "grep" ? exploration.discoveredFiles[0]?.line : undefined;
   return {
     id: "step:" + index, index, timestamp: new Date().toISOString(), phase, actionKind,
     toolName: context.name, toolArgs: context.args, toolSummary: summary,
-    toolOutputPreview: output.slice(0, 4000), rawReasoning: context.reasoning?.slice(0, 16_000) ?? "",
-    assistantText: context.assistant?.slice(0, 16_000), targetFiles: files, primaryFile,
-    focusRange, searchHits, blastRadiusFiles: primaryFile ? computeBlastRadius(graph, primaryFile).downstream : [],
+    toolOutputPreview: actionKind === "glob" ? output : output.slice(0, 4000),
+    rawReasoning: context.reasoning?.slice(0, 16_000) ?? "",
+    assistantText: context.assistant?.slice(0, 16_000), targetFiles, primaryFile, ...exploration,
+    focusRange: searchLine ? { startLine: searchLine, endLine: searchLine } : focusRange,
+    searchHits, blastRadiusFiles: primaryFile ? computeBlastRadius(graph, primaryFile).downstream : [],
     narrator: { source: "heuristic", status: "pending", title: summary, why: "", whatFound: "" }
   };
 }

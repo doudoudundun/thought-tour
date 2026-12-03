@@ -1,654 +1,616 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
-  type FormEvent,
-  type MouseEvent,
-  type WheelEvent
+  type PointerEvent
 } from "react";
-import { Crosshair, FolderGit2, Maximize2, Network, Search, ZoomIn, ZoomOut } from "lucide-react";
-import type { CodeGraph, CodeNode, TourSession, TourStep } from "@thought-tour/shared";
+import { Crosshair, HelpCircle, Maximize, Minus, Plus, RotateCcw } from "lucide-react";
+import type { CodeGraph, TourSession } from "@thought-tour/shared";
+import {
+  buildExplorationGraph,
+  explorationNodeHeight as nodeHeight,
+  explorationNodeWidth as nodeWidth,
+  type ExplorationEdge,
+  type ExplorationNode,
+  type ExplorationNodeKind
+} from "../lib/explorationGraph.js";
 
 interface CodeGraphViewProps {
   graph: CodeGraph | null;
   session: TourSession | null;
-  activeStep: TourStep | null;
-  inspectedFilePath: string | null;
+  displayedFile: string | null;
+  lastStepFile: string | null;
   showBlast: boolean;
-  codeDrawerOpen: boolean;
-  scanning: boolean;
   onSelectFile: (relPath: string) => void;
-  onScanRepo: (repoRoot: string) => Promise<void>;
+  onQuickTask?: (task: string) => void;
+  onClearSession?: () => void;
 }
 
-const NODE_W = 168;
-const NODE_H = 38;
+interface Size {
+  width: number;
+  height: number;
+}
+
+interface Camera {
+  x: number;
+  y: number;
+  scale: number;
+}
+
+const STARTER_TASKS = [
+  "梳理项目入口与主调用链",
+  "追踪 API 路由与核心状态流转",
+  "分析核心模块间的依赖边界"
+];
+
+const KIND_LABELS: Record<ExplorationNodeKind, string> = {
+  visited: "已访问",
+  edited: "编辑 / 改动目标",
+  candidate: "搜索线索",
+  dependency: "关联依赖",
+  blast: "影响范围"
+};
+
+function fit(nodes: ExplorationNode[], { width, height }: Size): Camera {
+  if (!nodes.length || width <= 0 || height <= 0) {
+    return { x: 24, y: 56, scale: 1 };
+  }
+  let left = Infinity;
+  let right = -Infinity;
+  let top = Infinity;
+  let bottom = -Infinity;
+  for (const node of nodes) {
+    left = Math.min(left, node.x);
+    right = Math.max(right, node.x + nodeWidth);
+    top = Math.min(top, node.y);
+    bottom = Math.max(bottom, node.y + nodeHeight);
+  }
+  const padX = 72;
+  const padY = 104;
+  const scale = Math.min(
+    1,
+    Math.max(0.28, Math.min(Math.max(1, width - padX) / (right - left), Math.max(1, height - padY) / (bottom - top)))
+  );
+  return {
+    x: (width - (left + right) * scale) / 2,
+    y: (height - (top + bottom) * scale) / 2,
+    scale
+  };
+}
+
+function center(node: ExplorationNode, size: Size, scale = 0.96): Camera {
+  return {
+    x: size.width / 2 - (node.x + nodeWidth / 2) * scale,
+    y: size.height / 2 - (node.y + nodeHeight / 2) * scale,
+    scale
+  };
+}
+
+function edgeGeometry(
+  from: ExplorationNode,
+  to: ExplorationNode,
+  kind: ExplorationEdge["kind"]
+): { d: string; midX: number; midY: number } {
+  const offset =
+    kind === "dependency" ? 10 : kind === "clue" ? -10 : kind === "blast" ? -14 : 0;
+
+  if (from === to) {
+    return {
+      d: `M ${from.x + nodeWidth - 24} ${from.y} c 30 -35 43 -23 24 9`,
+      midX: from.x + nodeWidth + 8,
+      midY: from.y - 16
+    };
+  }
+
+  if (Math.abs(from.x - to.x) < 1) {
+    const direction = Math.sign(to.y - from.y) || 1;
+    const x = from.x + nodeWidth / 2 + (offset + 6) * direction;
+    const y1 = from.y + (direction > 0 ? nodeHeight : 0);
+    const y2 = to.y + (direction < 0 ? nodeHeight : 0);
+    const bend = (y2 - y1) / 2;
+    const bow = direction * (20 + Math.abs(offset));
+    return {
+      d: `M ${x} ${y1} C ${x + bow} ${y1 + bend}, ${x + bow} ${y2 - bend}, ${x} ${y2}`,
+      midX: x + bow * 0.75,
+      midY: (y1 + y2) / 2
+    };
+  }
+
+  const direction = Math.sign(to.x - from.x);
+  const x1 = from.x + (direction > 0 ? nodeWidth : 0);
+  const x2 = to.x + (direction < 0 ? nodeWidth : 0);
+  const y1 = from.y + nodeHeight / 2 + offset * 0.65;
+  const y2 = to.y + nodeHeight / 2 + offset * 0.65;
+  const bend = (x2 - x1) * 0.48;
+  const lift = kind === "trail" && Math.abs(y1 - y2) < 6 ? -12 : 0;
+  return {
+    d: `M ${x1} ${y1} C ${x1 + bend} ${y1 + lift}, ${x2 - bend} ${y2 + lift}, ${x2} ${y2}`,
+    midX: (x1 + x2) / 2,
+    midY: (y1 + y2) / 2 + lift * 0.75
+  };
+}
+
+const basename = (path: string) => path.split("/").at(-1) ?? path;
+
+function clipText(text: string, width: number, charPx = 6.9) {
+  const chars = Array.from(text);
+  const max = Math.max(8, Math.floor(width / charPx));
+  return chars.length > max
+    ? `${chars.slice(0, max - 7).join("")}…${chars.slice(-6).join("")}`
+    : chars.join("");
+}
+
+function shortName(file: string, width: number) {
+  return clipText(basename(file), width, 6.9);
+}
 
 export function CodeGraphView({
   graph,
   session,
-  activeStep,
-  inspectedFilePath,
+  displayedFile,
+  lastStepFile,
   showBlast,
-  codeDrawerOpen,
-  scanning,
   onSelectFile,
-  onScanRepo
+  onQuickTask,
+  onClearSession
 }: CodeGraphViewProps) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const [transform, setTransform] = useState({ x: 20, y: 80, scale: 0.78 });
-  const [filterOpen, setFilterOpen] = useState(false);
-  const [filterText, setFilterText] = useState("");
-  const [hoveredNode, setHoveredNode] = useState<CodeNode | null>(null);
-  const [emptyRepoInput, setEmptyRepoInput] = useState("");
-  const draggingRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(
-    null
+  const markerPrefix = useId();
+  const canvas = useRef<HTMLDivElement>(null);
+  const [size, setSize] = useState<Size>({ width: 0, height: 0 });
+  const [manualCamera, setManualCamera] = useState<Camera | null>(null);
+  const [hoveredFile, setHoveredFile] = useState<string | null>(null);
+  const [focusedFile, setFocusedFile] = useState<string | null>(null);
+  const [legendOpen, setLegendOpen] = useState(false);
+  const drag = useRef<{ x: number; y: number; camera: Camera } | null>(null);
+  const [dragging, setDragging] = useState(false);
+
+  const { nodes, edges } = useMemo(
+    () => buildExplorationGraph(graph, session, showBlast),
+    [graph, session, showBlast]
   );
 
-  const bounds = useMemo(() => {
-    if (!graph || graph.modules.length === 0) {
-      return { minX: 0, minY: 0, width: 900, height: 600 };
-    }
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const m of graph.modules) {
-      minX = Math.min(minX, m.x);
-      minY = Math.min(minY, m.y);
-      maxX = Math.max(maxX, m.x + m.width);
-      maxY = Math.max(maxY, m.y + m.height);
-    }
-    return {
-      minX: minX - 28,
-      minY: minY - 28,
-      width: Math.max(400, maxX - minX + 56),
-      height: Math.max(300, maxY - minY + 56)
-    };
-  }, [graph]);
+  const byFile = useMemo(() => new Map(nodes.map((node) => [node.file, node])), [nodes]);
+  const metadata = useMemo(() => new Map(graph?.nodes.map((node) => [node.id, node])), [graph]);
+  const hoveredNode = byFile.get(hoveredFile ?? focusedFile ?? "");
+  const cameraAnchor = (lastStepFile ? byFile.get(lastStepFile) : undefined) ?? nodes[0];
+  const fitted = useMemo(() => fit(nodes, size), [nodes, size]);
+  const auto =
+    fitted.scale < 0.68 && cameraAnchor
+      ? center(cameraAnchor, size, 0.85)
+      : fitted;
+  const camera = manualCamera ?? auto;
+  const cameraRef = useRef(camera);
+  cameraRef.current = camera;
 
-  const fitView = useCallback(() => {
-    const el = containerRef.current;
-    if (!el || !graph) return;
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-
-    const topPad = 74;
-    const bottomPad = 144;
-    const leftPad = 20;
-    const rightPad =
-      codeDrawerOpen && rect.width >= 1080 ? Math.min(540, rect.width * 0.46) + 32 : 20;
-
-    const availW = Math.max(240, rect.width - leftPad - rightPad);
-    const availH = Math.max(200, rect.height - topPad - bottomPad);
-
-    const scaleX = availW / bounds.width;
-    const scaleY = availH / bounds.height;
-    const scale = Math.max(0.26, Math.min(1.08, Math.min(scaleX, scaleY)));
-    const x = leftPad + (availW - bounds.width * scale) / 2 - bounds.minX * scale;
-    const y = topPad + (availH - bounds.height * scale) / 2 - bounds.minY * scale;
-    setTransform({ x, y, scale });
-  }, [bounds, codeDrawerOpen, graph]);
-
-  const centerOnNode = useCallback(
-    (nodeId: string) => {
-      const el = containerRef.current;
-      if (!el || !graph) return;
-      const node = graph.nodes.find((n) => n.id === nodeId);
-      if (!node) return;
-      const rect = el.getBoundingClientRect();
-      const targetX =
-        codeDrawerOpen && rect.width >= 1080
-          ? (rect.width - Math.min(540, rect.width * 0.46)) / 2
-          : rect.width / 2;
-      const targetY = rect.height * 0.43;
-
-      setTransform((prev) => {
-        const scale = Math.max(prev.scale, 0.82);
-        return {
-          scale,
-          x: targetX - node.x * scale,
-          y: targetY - node.y * scale
-        };
-      });
-    },
-    [codeDrawerOpen, graph]
-  );
-
-  // Initial fit on repo change
   useEffect(() => {
-    fitView();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [graph?.repoRoot, graph?.scannedAt]);
-
-  // Center on active step primary file
-  useEffect(() => {
-    if (activeStep?.primaryFile) {
-      centerOnNode(activeStep.primaryFile);
-    }
-  }, [activeStep?.id, activeStep?.primaryFile, centerOnNode]);
-
-  const nodeMap = useMemo(() => {
-    const m = new Map<string, CodeNode>();
-    for (const n of graph?.nodes ?? []) {
-      m.set(n.id, n);
-    }
-    return m;
-  }, [graph]);
-
-  const {
-    visitedStepByFile,
-    trailSegments,
-    hitSet,
-    blastSet,
-    activeFile,
-    litModules
-  } = useMemo(() => {
-    const steps = session?.steps ?? [];
-    const activeIdx = session?.activeStepIndex ?? 0;
-    const visited = new Map<string, number>();
-    const segments: Array<{ from: string; to: string; stepIndex: number }> = [];
-    let prevFile: string | undefined;
-
-    for (let i = 0; i <= Math.min(activeIdx, steps.length - 1); i++) {
-      const file = steps[i].primaryFile;
-      if (file && nodeMap.has(file)) {
-        visited.set(file, i + 1);
-        if (prevFile && prevFile !== file) {
-          segments.push({ from: prevFile, to: file, stepIndex: i });
-        }
-        prevFile = file;
-      }
-    }
-
-    const hits = new Set<string>();
-    for (const f of activeStep?.targetFiles ?? []) {
-      if (nodeMap.has(f)) hits.add(f);
-    }
-    for (const h of activeStep?.searchHits ?? []) {
-      if (nodeMap.has(h.file)) hits.add(h.file);
-    }
-
-    const blast = new Set<string>();
-    if (showBlast && activeStep?.blastRadiusFiles) {
-      for (const f of activeStep.blastRadiusFiles) {
-        if (nodeMap.has(f)) blast.add(f);
-      }
-    }
-
-    const litMods = new Set<string>();
-    const addMod = (fileId?: string | null) => {
-      if (!fileId) return;
-      const n = nodeMap.get(fileId);
-      if (n) litMods.add(n.moduleId);
-    };
-    addMod(activeStep?.primaryFile);
-    addMod(inspectedFilePath);
-    for (const f of visited.keys()) addMod(f);
-    for (const f of hits) addMod(f);
-    for (const f of blast) addMod(f);
-
-    return {
-      visitedStepByFile: visited,
-      trailSegments: segments,
-      hitSet: hits,
-      blastSet: blast,
-      activeFile: activeStep?.primaryFile,
-      litModules: litMods
-    };
-  }, [
-    activeStep,
-    inspectedFilePath,
-    nodeMap,
-    session?.activeStepIndex,
-    session?.steps,
-    showBlast
-  ]);
-
-  const filterLower = filterText.trim().toLowerCase();
-
-  const handleMouseDown = (e: MouseEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest("[data-node-id]")) return;
-    draggingRef.current = {
-      startX: e.clientX,
-      startY: e.clientY,
-      origX: transform.x,
-      origY: transform.y
-    };
-  };
-
-  const handleMouseMove = (e: MouseEvent<HTMLDivElement>) => {
-    const drag = draggingRef.current;
-    if (!drag) return;
-    setTransform((prev) => ({
-      ...prev,
-      x: drag.origX + (e.clientX - drag.startX),
-      y: drag.origY + (e.clientY - drag.startY)
-    }));
-  };
-
-  const handleMouseUp = () => {
-    draggingRef.current = null;
-  };
-
-  const handleWheel = (e: WheelEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const el = containerRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const mx = e.clientX - rect.left;
-    const my = e.clientY - rect.top;
-    const factor = e.deltaY < 0 ? 1.1 : 0.91;
-
-    setTransform((prev) => {
-      const nextScale = Math.max(0.22, Math.min(2.2, prev.scale * factor));
-      const ratio = nextScale / prev.scale;
-      return {
-        scale: nextScale,
-        x: mx - (mx - prev.x) * ratio,
-        y: my - (my - prev.y) * ratio
-      };
+    const target = canvas.current;
+    if (!target) return;
+    const observer = new ResizeObserver(([entry]) => {
+      const { width, height } = entry.contentRect;
+      setSize({ width, height });
     });
-  };
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, []);
 
-  const handleEmptyScan = (e: FormEvent) => {
-    e.preventDefault();
-    const trimmed = emptyRepoInput.trim();
-    if (!trimmed || scanning) return;
-    void onScanRepo(trimmed);
-  };
+  useEffect(() => {
+    setManualCamera(null);
+    setHoveredFile(null);
+  }, [session?.id, session?.activeStepIndex, showBlast]);
 
-  const hasActiveStep = activeStep !== null;
+  useEffect(() => {
+    if (!legendOpen) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setLegendOpen(false);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [legendOpen]);
+
+  // Cursor-centered non-passive wheel zoom when graph nodes exist
+  useEffect(() => {
+    const target = canvas.current;
+    if (!target || !nodes.length) return;
+    function onWheel(event: WheelEvent) {
+      event.preventDefault();
+      if (!target) return;
+      const rect = target.getBoundingClientRect();
+      const mx = event.clientX - rect.left;
+      const my = event.clientY - rect.top;
+      const cur = cameraRef.current;
+      const factor = event.deltaY < 0 ? 1.09 : 0.92;
+      const minScale = Math.min(0.24, fitted.scale);
+      const nextScale = Math.max(minScale, Math.min(2.1, cur.scale * factor));
+      const ratio = nextScale / cur.scale;
+      setManualCamera({
+        x: mx - (mx - cur.x) * ratio,
+        y: my - (my - cur.y) * ratio,
+        scale: nextScale
+      });
+    }
+    target.addEventListener("wheel", onWheel, { passive: false });
+    return () => target.removeEventListener("wheel", onWheel);
+  }, [fitted.scale, nodes.length]);
+
+  const zoomBy = useCallback(
+    (factor: number) => {
+      const cur = cameraRef.current;
+      const scale = Math.max(Math.min(0.24, fitted.scale), Math.min(2.1, cur.scale * factor));
+      const ratio = scale / cur.scale;
+      const x = size.width / 2;
+      const y = size.height / 2;
+      setManualCamera({ x: x - (x - cur.x) * ratio, y: y - (y - cur.y) * ratio, scale });
+    },
+    [fitted.scale, size.height, size.width]
+  );
+
+  function startPan(event: PointerEvent<SVGSVGElement>) {
+    if (event.button !== 0 || (event.target as Element).closest("[data-file]")) return;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    drag.current = { x: event.clientX, y: event.clientY, camera };
+    setDragging(true);
+  }
+
+  function movePan(event: PointerEvent<SVGSVGElement>) {
+    const start = drag.current;
+    if (!start) return;
+    setManualCamera({
+      x: start.camera.x + event.clientX - start.x,
+      y: start.camera.y + event.clientY - start.y,
+      scale: start.camera.scale
+    });
+  }
+
+  function endPan() {
+    drag.current = null;
+    setDragging(false);
+  }
+
+  const counts = useMemo(() => {
+    let deep = 0;
+    let clues = 0;
+    for (const n of nodes) {
+      if (n.kind === "visited" || n.kind === "edited") deep++;
+      else if (n.kind === "candidate" || n.kind === "dependency") clues++;
+    }
+    return { deep, clues };
+  }, [nodes]);
+
+  const streaming = session?.status === "running" || session?.status === "watching";
+  const hasSteps = !!session?.steps.length;
+  const activeTrailWithLabel = edges.find(
+    (edge) => edge.kind === "trail" && edge.active && edge.label
+  );
+  const activeTrailGeom =
+    activeTrailWithLabel &&
+    byFile.get(activeTrailWithLabel.from) &&
+    byFile.get(activeTrailWithLabel.to)
+      ? edgeGeometry(
+          byFile.get(activeTrailWithLabel.from)!,
+          byFile.get(activeTrailWithLabel.to)!,
+          "trail"
+        )
+      : null;
 
   return (
-    <main className="graph-stage" aria-label="代码结构图画布">
-      {!graph ? (
-        <div className="graph-empty">
-          <Network size={30} style={{ color: "var(--accent)", opacity: 0.85 }} />
-          <div style={{ fontSize: 14, fontWeight: 600, color: "var(--text-strong)" }}>
-            扫描本地仓库生成代码结构图
+    <div className={`exploration-canvas${dragging ? " dragging" : ""}`} ref={canvas}>
+      {!nodes.length ? (
+        <div className="exploration-empty" role="status">
+          <div className={`exploration-origin${streaming ? " is-pulsing" : ""}`} aria-hidden="true">
+            <i />
           </div>
-          <form className="graph-empty-form" onSubmit={handleEmptyScan}>
-            <input
-              className="input input-mono"
-              value={emptyRepoInput}
-              onChange={(e) => setEmptyRepoInput(e.target.value)}
-              placeholder="输入本地代码库绝对路径…"
-              aria-label="代码库路径"
-            />
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={scanning || !emptyRepoInput.trim()}
-            >
-              <FolderGit2 size={14} />
-              {scanning ? "扫描中…" : "生成代码结构图"}
-            </button>
-          </form>
-        </div>
-      ) : (
-        <div
-          ref={containerRef}
-          style={{ width: "100%", height: "100%", position: "relative" }}
-          onMouseDown={handleMouseDown}
-          onMouseMove={handleMouseMove}
-          onMouseUp={handleMouseUp}
-          onMouseLeave={() => {
-            handleMouseUp();
-            setHoveredNode(null);
-          }}
-          onWheel={handleWheel}
-        >
-          {/* Subtle Hover Tooltip (bottom-left, visible only on hover) */}
-          {hoveredNode && (
-            <div className="glass-pill graph-hover-pill">
-              {hoveredNode.id} · {hoveredNode.lineCount} 行
+          <p>
+            {streaming
+              ? "模型探索中，等待发现首个文件…"
+              : hasSteps
+                ? "到这一步尚未触及具体代码文件"
+                : "图谱随模型探索逐步浮现"}
+          </p>
+          <span>
+            {streaming
+              ? "每一步思考、搜索或阅读都会在右侧点亮节点"
+              : hasSteps
+                ? "点击「下一步」查看模型首次定位到的文件"
+                : "开局不暴露全仓蜘蛛网 — 输入任务或回放 DSH 会话即可观察路径长出。"}
+          </span>
+
+          {graph && !hasSteps && !streaming && onQuickTask && (
+            <div className="starter-chips" aria-label="快捷示例任务">
+              {STARTER_TASKS.map((prompt) => (
+                <button
+                  key={prompt}
+                  type="button"
+                  className="starter-chip"
+                  onClick={() => onQuickTask(prompt)}
+                >
+                  {prompt}
+                </button>
+              ))}
             </div>
           )}
-
-          {/* Minimal Bottom-Right Canvas Controls */}
-          <div className="glass-pill graph-controls">
-            {filterOpen && (
-              <input
-                className="graph-filter-inline"
-                value={filterText}
-                onChange={(e) => setFilterText(e.target.value)}
-                onKeyDown={(e) => {
-                  e.stopPropagation();
-                  if (e.key === "Escape") {
-                    setFilterText("");
-                    setFilterOpen(false);
-                  }
-                }}
-                placeholder="筛选文件…"
-                autoFocus
-                aria-label="过滤节点"
-              />
-            )}
-            <button
-              type="button"
-              className={`btn-icon ${filterOpen || filterText ? "active" : ""}`}
-              onClick={() => {
-                if (filterOpen) {
-                  setFilterText("");
-                  setFilterOpen(false);
-                } else {
-                  setFilterOpen(true);
-                }
-              }}
-              title="搜索文件节点"
-              aria-label="搜索文件节点"
-            >
-              <Search size={14} />
-            </button>
-            {activeFile && (
+        </div>
+      ) : (
+        <>
+          {/* Minimal Translucent Overlay Status */}
+          <div className="exploration-hud-top">
+            <div className="exploration-status-pill">
+              <span>已探索 {counts.deep} 个文件</span>
+              {counts.clues > 0 && <span className="hud-sep">· {counts.clues} 条线索</span>}
+            </div>
+            {session && onClearSession && (
               <button
                 type="button"
-                className="btn-icon"
-                onClick={() => centerOnNode(activeFile)}
-                title="居中定位当前焦点"
-                aria-label="居中定位当前焦点"
+                className="exploration-clear-btn"
+                onClick={onClearSession}
+                title="清空当前探索图，回到空白画布"
+                aria-label="清空当前探索图"
               >
-                <Crosshair size={14} />
+                <RotateCcw size={12} />
+                <span>清空</span>
               </button>
             )}
-            <button
-              type="button"
-              className="btn-icon"
-              onClick={() =>
-                setTransform((p) => ({ ...p, scale: Math.min(2.2, p.scale * 1.18) }))
-              }
-              title="放大"
-              aria-label="放大"
-            >
-              <ZoomIn size={14} />
-            </button>
-            <button
-              type="button"
-              className="btn-icon"
-              onClick={() =>
-                setTransform((p) => ({ ...p, scale: Math.max(0.22, p.scale * 0.85) }))
-              }
-              title="缩小"
-              aria-label="缩小"
-            >
-              <ZoomOut size={14} />
-            </button>
-            <button
-              type="button"
-              className="btn-icon"
-              onClick={fitView}
-              title="适应全图"
-              aria-label="适应全图"
-            >
-              <Maximize2 size={14} />
-            </button>
           </div>
 
-          <svg width="100%" height="100%" style={{ display: "block", cursor: "grab" }}>
+          <svg
+            className="exploration-svg"
+            aria-label="已探索的代码文件"
+            onPointerDown={startPan}
+            onPointerMove={movePan}
+            onLostPointerCapture={endPan}
+          >
             <defs>
-              <marker
-                id="tt-arrow"
-                viewBox="0 0 8 8"
-                refX="7"
-                refY="4"
-                markerWidth="5"
-                markerHeight="5"
-                orient="auto"
-              >
-                <path d="M0,1 L7,4 L0,7 z" fill="var(--graph-edge)" fillOpacity="0.48" />
-              </marker>
-              <marker
-                id="tt-arrow-trail"
-                viewBox="0 0 8 8"
-                refX="7"
-                refY="4"
-                markerWidth="6"
-                markerHeight="6"
-                orient="auto"
-              >
-                <path d="M0,1 L7,4 L0,7 z" fill="var(--accent)" />
-              </marker>
+              {(["dependency", "clue", "trail", "blast"] as const).map((kind) => (
+                <marker
+                  key={kind}
+                  id={`${markerPrefix}-${kind}`}
+                  viewBox="0 0 8 8"
+                  refX="7"
+                  refY="4"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto"
+                >
+                  <path className={`edge-arrow ${kind}`} d="M0 0 L8 4 L0 8 Z" />
+                </marker>
+              ))}
             </defs>
 
-            <g transform={`translate(${transform.x}, ${transform.y}) scale(${transform.scale})`}>
-              {/* Quiet Module Zones */}
-              {graph.modules.map((mod) => {
-                const modOpacity = hasActiveStep
-                  ? litModules.has(mod.id)
-                    ? 1
-                    : 0.45
-                  : 0.9;
-                return (
-                  <g
-                    key={mod.id}
-                    style={{ opacity: modOpacity, transition: "opacity 0.2s ease" }}
-                  >
-                    <rect
-                      x={mod.x}
-                      y={mod.y}
-                      width={mod.width}
-                      height={mod.height}
-                      rx={14}
-                      fill={`${mod.color}0a`}
-                      stroke={`${mod.color}2e`}
-                      strokeWidth={1}
-                    />
-                    <text
-                      x={mod.x + 14}
-                      y={mod.y + 21}
-                      fill={mod.color}
-                      fillOpacity={0.78}
-                      fontSize={11}
-                      fontWeight={600}
+            <g
+              className="exploration-camera"
+              style={{
+                transform: `translate(${camera.x}px, ${camera.y}px) scale(${camera.scale})`
+              }}
+            >
+              <g className="exploration-edges" aria-hidden="true">
+                {edges.map((edge) => {
+                  const fromNode = byFile.get(edge.from);
+                  const toNode = byFile.get(edge.to);
+                  if (!fromNode || !toNode) return null;
+                  const { d } = edgeGeometry(fromNode, toNode, edge.kind);
+                  return (
+                    <path
+                      key={edge.id}
+                      className={`exploration-edge ${edge.kind}${edge.active ? " is-current" : ""}`}
+                      d={d}
+                      markerEnd={
+                        edge.kind === "clue" ? undefined : `url(#${markerPrefix}-${edge.kind})`
+                      }
                     >
-                      {mod.name}
-                    </text>
-                  </g>
-                );
-              })}
+                      <title>{edge.label || edge.relationship || edge.kind}</title>
+                    </path>
+                  );
+                })}
+              </g>
 
-              {/* Static Dependency Edges */}
-              {graph.edges.map((edge) => {
-                const src = nodeMap.get(edge.source);
-                const tgt = nodeMap.get(edge.target);
-                if (!src || !tgt) return null;
-
-                const isBlastEdge =
-                  showBlast &&
-                  Boolean(activeFile) &&
-                  ((edge.target === activeFile && blastSet.has(edge.source)) ||
-                    (blastSet.has(edge.source) && blastSet.has(edge.target)));
-                const isDirectEdge =
-                  Boolean(activeFile) &&
-                  (edge.source === activeFile || edge.target === activeFile);
-
-                const dx = (tgt.x - src.x) * 0.35;
-                const d = `M ${src.x} ${src.y} C ${src.x + dx} ${src.y}, ${tgt.x - dx} ${tgt.y}, ${tgt.x} ${tgt.y}`;
-
-                const stroke = isBlastEdge
-                  ? "var(--amber)"
-                  : isDirectEdge
-                    ? "var(--accent)"
-                    : "var(--graph-edge)";
-
-                const strokeOpacity = hasActiveStep
-                  ? isBlastEdge
-                    ? 0.85
-                    : isDirectEdge
-                      ? 0.5
-                      : 0.08
-                  : 0.22;
-
-                return (
-                  <path
-                    key={edge.id}
-                    d={d}
-                    fill="none"
-                    stroke={stroke}
-                    strokeOpacity={strokeOpacity}
-                    strokeWidth={isBlastEdge ? 2 : isDirectEdge ? 1.5 : 1}
-                    markerEnd="url(#tt-arrow)"
-                  />
-                );
-              })}
-
-              {/* Animated Numbered Thinking Trail */}
-              {trailSegments.map((seg) => {
-                const a = nodeMap.get(seg.from);
-                const b = nodeMap.get(seg.to);
-                if (!a || !b) return null;
-                const mx = (a.x + b.x) / 2;
-                const my = (a.y + b.y) / 2 - 26;
-                const d = `M ${a.x} ${a.y} Q ${mx} ${my} ${b.x} ${b.y}`;
-                return (
-                  <path
-                    key={`${seg.stepIndex}:${seg.from}->${seg.to}`}
-                    d={d}
-                    className="trail-edge-anim"
-                    fill="none"
-                    stroke="var(--accent)"
-                    strokeWidth={2.4}
-                    strokeDasharray="7 7"
-                    markerEnd="url(#tt-arrow-trail)"
-                    opacity={0.92}
-                  />
-                );
-              })}
-
-              {/* Clean Single-Line File Nodes */}
-              {graph.nodes.map((node) => {
-                const isActive = node.id === activeFile;
-                const isInspected = !isActive && node.id === inspectedFilePath;
-                const isHit = !isActive && hitSet.has(node.id);
-                const isBlast = !isActive && blastSet.has(node.id);
-                const trailNo = visitedStepByFile.get(node.id);
-                const isRelated =
-                  isActive ||
-                  isInspected ||
-                  isHit ||
-                  isBlast ||
-                  trailNo !== undefined;
-
-                const matchesFilter =
-                  !filterLower || node.id.toLowerCase().includes(filterLower);
-
-                let opacity = hasActiveStep ? (isRelated ? 0.92 : 0.24) : 0.9;
-                if (isActive) opacity = 1;
-                if (isInspected) opacity = 0.95;
-                if (filterLower) {
-                  opacity = matchesFilter ? 1 : 0.12;
-                }
-
-                const x = node.x - NODE_W / 2;
-                const y = node.y - NODE_H / 2;
-
-                const stroke = isActive
-                  ? "var(--accent)"
-                  : isHit
-                    ? "var(--teal)"
-                    : isBlast
-                      ? "var(--amber)"
-                      : isInspected
-                        ? "var(--violet)"
-                        : trailNo !== undefined || (!hasActiveStep && node.isEntryPoint)
-                          ? "var(--accent-border)"
-                          : "var(--graph-node-border)";
-
-                const tintFill = isActive
-                  ? "var(--accent-soft)"
-                  : isHit
-                    ? "var(--teal-soft)"
-                    : isBlast
-                      ? "var(--amber-soft)"
-                      : null;
-
-                const clippedLabel =
-                  node.label.length > 20 ? `${node.label.slice(0, 19)}…` : node.label;
-
-                return (
-                  <g
-                    key={node.id}
-                    className="graph-node"
-                    data-node-id={node.id}
-                    style={{ opacity }}
-                    onMouseEnter={() => setHoveredNode(node)}
-                    onMouseLeave={() =>
-                      setHoveredNode((cur) => (cur?.id === node.id ? null : cur))
-                    }
-                    onClick={() => onSelectFile(node.id)}
-                  >
-                    {isActive && (
-                      <rect
-                        x={x - 5}
-                        y={y - 5}
-                        width={NODE_W + 10}
-                        height={NODE_H + 10}
-                        rx={12}
-                        fill="none"
-                        stroke="var(--accent)"
-                        className="active-pulse-ring"
-                      />
-                    )}
-                    <rect
-                      x={x}
-                      y={y}
-                      width={NODE_W}
-                      height={NODE_H}
-                      rx={9}
-                      fill="var(--graph-node-bg)"
-                      stroke={stroke}
-                      strokeWidth={isActive ? 2 : isHit || isBlast || isInspected ? 1.6 : 1}
-                    />
-                    {tintFill && (
-                      <rect
-                        x={x}
-                        y={y}
-                        width={NODE_W}
-                        height={NODE_H}
-                        rx={9}
-                        fill={tintFill}
-                        pointerEvents="none"
-                      />
-                    )}
-                    <text
-                      x={node.x}
-                      y={node.y}
-                      dy="0.35em"
-                      textAnchor="middle"
-                      fill="var(--graph-node-text)"
-                      fontFamily="var(--font-mono)"
-                      fontSize={12}
-                      fontWeight={isActive || node.isEntryPoint ? 600 : 500}
-                    >
-                      {clippedLabel}
-                    </text>
-                    {trailNo !== undefined && (
-                      <g>
-                        <circle cx={x + NODE_W - 4} cy={y + 4} r={9} fill="var(--accent)" />
-                        <text
-                          x={x + NODE_W - 4}
-                          y={y + 4}
-                          dy="0.35em"
-                          textAnchor="middle"
-                          fill="var(--accent-fg)"
-                          fontFamily="var(--font-mono)"
-                          fontSize={10}
-                          fontWeight={700}
-                        >
-                          {trailNo}
+              {activeTrailWithLabel?.label && activeTrailGeom && (
+                <g
+                  className="edge-transition-pill"
+                  transform={`translate(${activeTrailGeom.midX} ${activeTrailGeom.midY})`}
+                  aria-hidden="true"
+                >
+                  {(() => {
+                    const text = activeTrailWithLabel.label!;
+                    const w = Math.max(48, text.length * 10 + 18);
+                    return (
+                      <>
+                        <rect x={-w / 2} y={-10} width={w} height={20} rx={10} />
+                        <text x={0} y={0} textAnchor="middle" dominantBaseline="central">
+                          {text}
                         </text>
-                      </g>
-                    )}
+                      </>
+                    );
+                  })()}
+                </g>
+              )}
+
+              {nodes.map((entry) => {
+                const stepNumber =
+                  (entry.active ? session?.activeStepIndex ?? 0 : entry.visitedAt ?? entry.firstStep) +
+                  1;
+                const showBadge =
+                  entry.kind === "visited" || entry.kind === "edited" || entry.active;
+                const badge = showBadge ? `#${stepNumber}` : "";
+                const badgeWidth = badge.length * 7 + 10;
+                const labelWidth = nodeWidth - 28 - (badge ? badgeWidth + 7 : 0);
+
+                return (
+                  <g key={entry.file} transform={`translate(${entry.x} ${entry.y})`}>
+                    <g
+                      data-file={entry.file}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`打开 ${entry.file}`}
+                      aria-current={entry.active ? "step" : undefined}
+                      className={`exploration-node ${entry.kind}${entry.active ? " is-current" : ""}${entry.affected ? " is-affected" : ""}${displayedFile === entry.file ? " is-open" : ""}${entry.newlyDiscovered ? " is-new" : ""}`}
+                      onMouseEnter={() => setHoveredFile(entry.file)}
+                      onMouseLeave={() => setHoveredFile(null)}
+                      onFocus={() => {
+                        setFocusedFile(entry.file);
+                        const left = camera.x + entry.x * camera.scale;
+                        const top = camera.y + entry.y * camera.scale;
+                        if (
+                          left < 0 ||
+                          top < 0 ||
+                          left + nodeWidth * camera.scale > size.width ||
+                          top + nodeHeight * camera.scale > size.height
+                        ) {
+                          setManualCamera(center(entry, size, camera.scale));
+                        }
+                      }}
+                      onBlur={() => setFocusedFile(null)}
+                      onClick={() => onSelectFile(entry.file)}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault();
+                          onSelectFile(entry.file);
+                        }
+                      }}
+                    >
+                      <rect
+                        className="node-halo"
+                        x="-4"
+                        y="-4"
+                        width={nodeWidth + 8}
+                        height={nodeHeight + 8}
+                        rx="13"
+                      />
+                      <rect className="node-body" width={nodeWidth} height={nodeHeight} rx="9" />
+                      <circle className="node-indicator" cx="13" cy={nodeHeight / 2} r="2.7" />
+                      <svg x="23" y="0" width={labelWidth} height={nodeHeight} overflow="hidden">
+                        <text
+                          y={entry.displaySublabel ? 14 : 20}
+                          dominantBaseline="central"
+                          className="node-name"
+                        >
+                          {shortName(entry.file, labelWidth)}
+                        </text>
+                        {entry.displaySublabel && (
+                          <text y={29} dominantBaseline="central" className="node-sublabel">
+                            {clipText(entry.displaySublabel, labelWidth, 5.8)}
+                          </text>
+                        )}
+                      </svg>
+                      {badge && (
+                        <g className="node-step">
+                          <rect
+                            x={nodeWidth - badgeWidth - 7}
+                            y="11"
+                            width={badgeWidth}
+                            height="18"
+                            rx="4"
+                          />
+                          <text
+                            x={nodeWidth - badgeWidth / 2 - 7}
+                            y="20"
+                            textAnchor="middle"
+                            dominantBaseline="central"
+                          >
+                            {badge}
+                          </text>
+                        </g>
+                      )}
+                    </g>
                   </g>
                 );
               })}
             </g>
           </svg>
-        </div>
+
+          {hoveredNode && (
+            <div className="exploration-file-meta" role="status" title={hoveredNode.file}>
+              <span>{hoveredNode.file}</span>
+              <small>
+                {[
+                  KIND_LABELS[hoveredNode.kind],
+                  hoveredNode.reason,
+                  metadata.get(hoveredNode.file)?.language,
+                  hoveredNode.steps.length
+                    ? hoveredNode.steps.map((index) => `#${index + 1}`).join(" · ")
+                    : null
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </small>
+            </div>
+          )}
+
+          {legendOpen && (
+            <div className="exploration-legend-popover" role="dialog" aria-label="探索图图例">
+              <div className="legend-row">
+                <i className="legend-dot is-visited" /> <span>实线：已读 / 已访问文件</span>
+              </div>
+              <div className="legend-row">
+                <i className="legend-dot is-candidate" /> <span>虚线：搜索发现的候选线索</span>
+              </div>
+              <div className="legend-row">
+                <i className="legend-dot is-dependency" /> <span>紫标：分析到的关联依赖</span>
+              </div>
+              <div className="legend-row">
+                <i className="legend-dot is-edited" /> <span>绿标：编辑 / 拟修改文件</span>
+              </div>
+              <div className="legend-row">
+                <i className="legend-line" /> <span>流动虚线为思考轨迹，细实线为真实 import 依赖</span>
+              </div>
+            </div>
+          )}
+
+          <div className="exploration-controls" role="group" aria-label="探索图视图">
+            <button
+              type="button"
+              className="btn-icon"
+              title="居中当前文件"
+              aria-label="居中当前文件"
+              disabled={!cameraAnchor}
+              onClick={() => cameraAnchor && setManualCamera(center(cameraAnchor, size))}
+            >
+              <Crosshair size={14} />
+            </button>
+            <button
+              type="button"
+              className="btn-icon"
+              title="适应已探索图"
+              aria-label="适应已探索图"
+              onClick={() => setManualCamera(fitted)}
+            >
+              <Maximize size={14} />
+            </button>
+            <button
+              type="button"
+              className="btn-icon"
+              title="缩小"
+              aria-label="缩小"
+              onClick={() => zoomBy(0.82)}
+            >
+              <Minus size={14} />
+            </button>
+            <button
+              type="button"
+              className="btn-icon"
+              title="放大"
+              aria-label="放大"
+              onClick={() => zoomBy(1.22)}
+            >
+              <Plus size={14} />
+            </button>
+            <button
+              type="button"
+              className={`btn-icon${legendOpen ? " active" : ""}`}
+              title="按需查看图例说明"
+              aria-label="图例说明"
+              aria-expanded={legendOpen}
+              onClick={() => setLegendOpen((v) => !v)}
+            >
+              <HelpCircle size={14} />
+            </button>
+          </div>
+        </>
       )}
-    </main>
+    </div>
   );
 }

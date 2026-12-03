@@ -148,8 +148,8 @@ export async function runOpenCotTask(input: OpenCotTaskOptions): Promise<TourSte
             : "The tool arguments or requested file could not be used.", files: []
         };
       }
-      const bounded = observation.output.slice(0, 8_000);
-      const toolOutput = input.redact?.(bounded) ?? bounded;
+      const preview = observation.actionKind === "glob" ? observation.output : observation.output.slice(0, 8_000);
+      const toolOutput = input.redact?.(preview) ?? preview;
       history.push(responses
         ? { type: "function_call_output", call_id: id, output: toolOutput }
         : { role: "tool", tool_call_id: id, content: toolOutput });

@@ -4,7 +4,6 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
-  Code2,
   Copy,
   Eye,
   FileCode2,
@@ -22,19 +21,23 @@ import type { StepActionKind, TourSession, TourStep } from "@thought-tour/shared
 interface GuideDockProps {
   session: TourSession | null;
   activeStep: TourStep | null;
-  codeDrawerOpen: boolean;
-  showBlast: boolean;
+  popover: GuidePopover;
+  pinBlast: boolean;
   onPrev: () => void;
   onNext: () => void;
   onSelect: (index: number) => void;
   onToggleLiveFollow: (liveFollow: boolean) => void;
-  onToggleCodeDrawer: () => void;
-  onSetShowBlast: (next: boolean) => void;
+  onSetPopover: (popover: GuidePopover) => void;
+  onTogglePin: () => void;
   onRenarrate: (stepIndex: number) => Promise<void>;
   onInspectFile: (relPath: string, line?: number) => void;
 }
 
-type PopoverKind = "none" | "steps" | "context" | "cot";
+export type GuidePopover = "none" | "steps" | "context" | "cot";
+
+function stepTitle(step: TourStep) {
+  return step.narrator.title.replace(/^步骤\s*\d+\s*[:：]\s*/, "") || step.toolSummary;
+}
 
 function ActionIcon({ kind }: { kind: StepActionKind }) {
   switch (kind) {
@@ -65,65 +68,37 @@ function fileBasename(relPath?: string): string {
 export function GuideDock({
   session,
   activeStep,
-  codeDrawerOpen,
-  showBlast,
+  popover,
+  pinBlast,
   onPrev,
   onNext,
   onSelect,
   onToggleLiveFollow,
-  onToggleCodeDrawer,
-  onSetShowBlast,
+  onSetPopover,
+  onTogglePin,
   onRenarrate,
   onInspectFile
 }: GuideDockProps) {
-  const [popover, setPopover] = useState<PopoverKind>("none");
-  const [pinBlast, setPinBlast] = useState(false);
   const [renarrating, setRenarrating] = useState(false);
-  const [copiedCot, setCopiedCot] = useState(false);
+  const [copiedStep, setCopiedStep] = useState<string | null>(null);
 
   const steps = session?.steps ?? [];
   const activeIndex = session?.activeStepIndex ?? 0;
   const isStreaming = session?.status === "running" || session?.status === "watching";
 
-  // Keep blast highlight synced if user steps while context popover or pin is active
-  useEffect(() => {
-    if (!activeStep) return;
-    if (popover === "context") {
-      onSetShowBlast(activeStep.blastRadiusFiles.length > 0 || pinBlast);
-    } else if (!pinBlast && showBlast) {
-      onSetShowBlast(false);
-    }
-  }, [activeStep?.id, activeStep?.blastRadiusFiles.length, pinBlast, popover]);
-
   useEffect(() => {
     if (popover === "none") return;
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
-        e.stopImmediatePropagation();
-        setPopover("none");
-        if (!pinBlast) onSetShowBlast(false);
+        onSetPopover("none");
       }
     }
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [onSetShowBlast, pinBlast, popover]);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onSetPopover, popover]);
 
-  const togglePopover = (next: Exclude<PopoverKind, "none">) => {
-    setPopover((cur) => {
-      const resolved = cur === next ? "none" : next;
-      if (resolved === "context") {
-        onSetShowBlast((activeStep?.blastRadiusFiles.length ?? 0) > 0 || pinBlast);
-      } else {
-        onSetShowBlast(pinBlast);
-      }
-      return resolved;
-    });
-  };
-
-  const closePopover = () => {
-    setPopover("none");
-    if (!pinBlast) onSetShowBlast(false);
-  };
+  const togglePopover = (next: Exclude<GuidePopover, "none">) => onSetPopover(popover === next ? "none" : next);
+  const closePopover = () => onSetPopover("none");
 
   const handleRenarrate = async () => {
     if (!activeStep || renarrating) return;
@@ -136,35 +111,26 @@ export function GuideDock({
   };
 
   const handleCopyCot = async () => {
-    if (!activeStep?.rawReasoning) return;
+    const text = activeStep?.rawReasoning || activeStep?.toolOutputPreview;
+    if (!activeStep || !text) return;
     try {
-      await navigator.clipboard.writeText(activeStep.rawReasoning);
-      setCopiedCot(true);
-      setTimeout(() => setCopiedCot(false), 1600);
+      await navigator.clipboard.writeText(text);
+      setCopiedStep(activeStep.id);
     } catch {
       // Ignore clipboard permission failure
     }
   };
 
-  if (!activeStep) {
-    return (
-      <div className="guide-dock-wrap">
-        <div className="glass-pill guide-empty-pill">
-          点击结构图节点查看代码 · 在顶部输入任务或导入 DSH 会话开始导读
-        </div>
-      </div>
-    );
-  }
+  if (!activeStep) return null;
 
   const blastCount = activeStep.blastRadiusFiles.length;
   const hitCount = activeStep.searchHits?.length ?? 0;
-  const primaryBase = fileBasename(activeStep.primaryFile);
+  const copiedCot = copiedStep === activeStep.id;
 
   return (
     <div className="guide-dock-wrap" aria-label="步骤解说引导">
-      {/* On-Demand Anchored Popover */}
       {popover !== "none" && (
-        <div className="guide-popover" role="dialog" aria-label="步骤详情浮层">
+        <div className="guide-popover" role="dialog" aria-label={popover === "steps" ? "步骤列表" : popover === "context" ? "线索与影响" : "原始思考"}>
           {popover === "steps" && (
             <>
               <div className="guide-popover-head">
@@ -180,14 +146,12 @@ export function GuideDock({
               </div>
               <div className="guide-step-list">
                 {steps.map((step, idx) => {
-                  const shortTitle = step.narrator?.title
-                    ? step.narrator.title.replace(/^步骤\s*\d+\s*[:：]\s*/, "")
-                    : step.toolSummary;
                   return (
                     <button
                       key={step.id}
                       type="button"
                       className={`guide-step-row ${idx === activeIndex ? "active" : ""}`}
+                      aria-current={idx === activeIndex ? "step" : undefined}
                       onClick={() => {
                         onSelect(idx);
                         closePopover();
@@ -205,7 +169,7 @@ export function GuideDock({
                           flex: 1
                         }}
                       >
-                        {shortTitle}
+                        {stepTitle(step)}
                       </span>
                       {step.primaryFile && (
                         <span
@@ -225,21 +189,18 @@ export function GuideDock({
           {popover === "context" && (
             <>
               <div className="guide-popover-head">
-                <span>这一步的线索与影响面</span>
+                <span>线索与影响</span>
                 <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                  {blastCount > 0 && (
+                  {(blastCount > 0 || pinBlast) && (
                     <button
                       type="button"
                       className={`guide-chip-btn ${pinBlast ? "active" : ""}`}
-                      onClick={() => {
-                        const next = !pinBlast;
-                        setPinBlast(next);
-                        onSetShowBlast(next || popover === "context");
-                      }}
-                      title="关闭浮层后仍在结构图高亮影响面"
+                      onClick={onTogglePin}
+                      aria-pressed={pinBlast}
+                      title="关闭浮层后保留探索图中的影响范围"
                     >
                       <Flame size={11} />
-                      {pinBlast ? "已常驻图高亮" : "在结构图保持高亮"}
+                      {pinBlast ? "取消固定" : "固定到图上"}
                     </button>
                   )}
                   <button
@@ -265,9 +226,9 @@ export function GuideDock({
                 </div>
                 {hitCount > 0 && (
                   <div className="chip-list">
-                    {activeStep.searchHits!.slice(0, 8).map((hit, i) => (
+                    {activeStep.searchHits!.map((hit, i) => (
                       <button
-                        key={`${hit.file}:${hit.line ?? i}`}
+                        key={`${i}:${hit.file}:${hit.line ?? ""}`}
                         type="button"
                         className="file-chip file-chip-teal"
                         onClick={() => {
@@ -298,7 +259,7 @@ export function GuideDock({
                   )}
                   {blastCount > 0 && (
                     <div className="chip-list">
-                      {activeStep.blastRadiusFiles.slice(0, 10).map((f) => (
+                      {activeStep.blastRadiusFiles.map((f) => (
                         <button
                           key={f}
                           type="button"
@@ -308,7 +269,7 @@ export function GuideDock({
                             closePopover();
                           }}
                         >
-                          波及: {f}
+                          {f}
                         </button>
                       ))}
                     </div>
@@ -345,7 +306,7 @@ export function GuideDock({
                     }}
                   >
                     {activeStep.narrator.socraticHint ||
-                      "先结合结构图连线猜一步，再点击「下一步」对照模型真实路线。"}
+                      "先结合右侧探索图连线猜一步，再点击「下一步」对照模型真实路线。"}
                   </div>
                 </details>
               )}
@@ -374,7 +335,7 @@ export function GuideDock({
                   >
                     {renarrating ? "精讲中…" : "重新精讲"}
                   </button>
-                  {activeStep.rawReasoning && (
+                  {(activeStep.rawReasoning || activeStep.toolOutputPreview) && (
                     <button
                       type="button"
                       className="btn btn-sm"
@@ -414,9 +375,8 @@ export function GuideDock({
         </div>
       )}
 
-      {/* Minimal Floating Bottom Guide Card */}
       <section className="guide-card" aria-label="当前步骤精讲卡片">
-        {steps.length > 1 && (
+        {steps.length > 0 && (
           <div className="guide-progress-strip" aria-label="步骤进度条">
             {steps.map((s, idx) => (
               <button
@@ -428,6 +388,8 @@ export function GuideDock({
                 onClick={() => onSelect(idx)}
                 title={`#${idx + 1} ${s.narrator?.title || s.toolSummary}`}
                 aria-label={`跳转到第 ${idx + 1} 步`}
+                aria-current={idx === activeIndex ? "step" : undefined}
+                tabIndex={-1}
               />
             ))}
           </div>
@@ -442,8 +404,8 @@ export function GuideDock({
                   title={isStreaming ? "思考推进中…" : "插件解说精讲中…"}
                 />
               )}
-              <div className="guide-title" title={activeStep.narrator.title}>
-                {activeStep.narrator.title}
+              <div className="guide-title" title={stepTitle(activeStep)}>
+                {stepTitle(activeStep)}
               </div>
             </div>
 
@@ -464,6 +426,8 @@ export function GuideDock({
                 className={`step-count-btn ${popover === "steps" ? "open" : ""}`}
                 onClick={() => togglePopover("steps")}
                 title="查看全部步骤"
+                aria-haspopup="dialog"
+                aria-expanded={popover === "steps"}
               >
                 {activeIndex + 1} / {steps.length}
               </button>
@@ -481,40 +445,29 @@ export function GuideDock({
             </div>
           </div>
 
-          <p className="guide-why">{activeStep.narrator.why}</p>
+          <p className="guide-why" aria-live="polite">{activeStep.narrator.why}</p>
 
           <div className="guide-footer">
             <div className="guide-actions">
               <button
                 type="button"
-                className={`guide-chip-btn ${codeDrawerOpen ? "active" : ""}`}
-                disabled={!activeStep.primaryFile && !codeDrawerOpen}
-                onClick={onToggleCodeDrawer}
-                title="展开或收起右侧聚焦代码抽屉"
-              >
-                <Code2 size={12} />
-                <span>{primaryBase ? `看代码 · ${primaryBase}` : "看代码"}</span>
-              </button>
-
-              <button
-                type="button"
                 className={`guide-chip-btn ${popover === "context" ? "active" : ""}`}
                 onClick={() => togglePopover("context")}
+                aria-haspopup="dialog"
+                aria-expanded={popover === "context"}
                 title="按需查看本步搜索命中与下游影响面"
               >
                 <Flame size={12} />
-                <span>影响与线索</span>
-                {blastCount > 0 ? (
-                  <span className="chip-count-amber">· {blastCount}</span>
-                ) : hitCount > 0 ? (
-                  <span className="chip-count-teal">· {hitCount}</span>
-                ) : null}
+                <span>线索与影响</span>
+                {pinBlast && <span className="pinned-dot" title="影响范围已固定" />}
               </button>
 
               <button
                 type="button"
                 className={`guide-chip-btn ${popover === "cot" ? "active" : ""}`}
                 onClick={() => togglePopover("cot")}
+                aria-haspopup="dialog"
+                aria-expanded={popover === "cot"}
                 title="按需查看原始开放思维链与重新精讲"
               >
                 <Brain size={12} />
@@ -527,6 +480,7 @@ export function GuideDock({
                 type="button"
                 className={`guide-chip-btn ${session?.liveFollow ? "active" : ""}`}
                 onClick={() => onToggleLiveFollow(!(session?.liveFollow ?? true))}
+                aria-pressed={session?.liveFollow ?? false}
                 title="新步骤到达时自动跟随到最新一步"
               >
                 <Radio size={11} />

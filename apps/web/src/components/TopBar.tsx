@@ -13,6 +13,7 @@ import type { ClientsStatus, CodeGraph, TourSession } from "@thought-tour/shared
 
 interface TopBarProps {
   graph: CodeGraph | null;
+  workspaceFileCount?: number;
   session: TourSession | null;
   clients: ClientsStatus;
   scanning: boolean;
@@ -29,6 +30,7 @@ interface TopBarProps {
 
 export function TopBar({
   graph,
+  workspaceFileCount,
   session,
   clients,
   scanning,
@@ -46,6 +48,7 @@ export function TopBar({
   const [repoInput, setRepoInput] = useState(graph?.repoRoot ?? "");
   const [taskInput, setTaskInput] = useState("");
   const repoWrapRef = useRef<HTMLDivElement | null>(null);
+  const repoTrigger = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (graph?.repoRoot) {
@@ -63,6 +66,7 @@ export function TopBar({
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
         setRepoOpen(false);
+        repoTrigger.current?.focus();
       }
     }
     window.addEventListener("mousedown", onPointerDown);
@@ -84,7 +88,7 @@ export function TopBar({
   const handleTaskSubmit = (e: FormEvent) => {
     e.preventDefault();
     const trimmed = taskInput.trim();
-    if (!trimmed || runningTask) return;
+    if (!trimmed || isActiveSessionRunning || !graph) return;
     void onRunTask(trimmed, runMode);
   };
 
@@ -92,18 +96,20 @@ export function TopBar({
     runningTask || session?.status === "running" || session?.status === "watching";
 
   return (
-    <header className="topbar-float">
-      {/* Left: Repo selector pill + anchored popover */}
+    <header className="topbar">
       <div className="repo-pill-wrap" ref={repoWrapRef}>
         <button
           type="button"
-          className="glass-pill repo-pill"
+          className="header-pill repo-pill"
+          ref={repoTrigger}
+          aria-expanded={repoOpen}
+          aria-haspopup="dialog"
           onClick={() => setRepoOpen((v) => !v)}
           title={graph ? `${graph.repoRoot}（点击切换代码库）` : "选择本地代码库"}
         >
-          <span className="repo-dot" />
+          <FolderGit2 size={15} />
           <span className="repo-name-text">{graph?.repoName ?? "选择代码库"}</span>
-          <ChevronDown size={13} style={{ color: "var(--text-dim)" }} />
+          <ChevronDown size={13} />
         </button>
 
         {repoOpen && (
@@ -128,16 +134,15 @@ export function TopBar({
             </form>
             {graph && (
               <div className="repo-popover-meta">
-                {graph.nodes.length} 文件 · {graph.edges.length} 依赖边 ·{" "}
-                {graph.modules.length} 模块
+                {workspaceFileCount ?? graph.nodes.length} 工作区文件 · {graph.nodes.length} 代码图节点 ·{" "}
+                {graph.edges.length} 依赖边
               </div>
             )}
           </div>
         )}
       </div>
 
-      {/* Center: Single clean task prompt pill */}
-      <form className="glass-pill task-pill" onSubmit={handleTaskSubmit}>
+      <form className="header-pill task-pill" onSubmit={handleTaskSubmit}>
         <input
           className="task-input"
           value={taskInput}
@@ -168,15 +173,15 @@ export function TopBar({
         )}
       </form>
 
-      {/* Right: Minimal icon group (+ VS Code dot only when connected) */}
-      <div className="glass-pill topbar-actions">
+      <div className="topbar-actions">
         {clients.vscode > 0 && (
           <span
             className="vscode-dot-badge"
             title={`VS Code 已联动 (${clients.vscode})`}
+            role="status"
+            aria-label={`VS Code 已联动 (${clients.vscode})`}
           >
             <span className="emerald-dot" />
-            VS Code
           </span>
         )}
         <button

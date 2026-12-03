@@ -1,10 +1,12 @@
-import { appendFile, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { once } from "node:events";
-import { createServer } from "node:http";
+import { createServer, request } from "node:http";
 import { WebSocket } from "ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CodeGraph, DshSessionSummary, DualModelConfigSummary, ServerWsEvent, TourSession, WorkbenchStateResponse } from "@thought-tour/shared";
+import type {
+  CodeGraph, DshSessionSummary, DualModelConfigSummary, ServerWsEvent, TourSession, WorkbenchStateResponse, WorkspaceFilesResponse
+} from "@thought-tour/shared";
 import { startServer, type ThoughtTourServer } from "./server.js";
 
 const MANUAL_FIXTURE = "test-fixture-manual-secret";
@@ -40,6 +42,7 @@ afterEach(async () => {
   for (const client of clients.splice(0)) client.terminate();
   await app?.close();
   if (root) await rm(root, { recursive: true, force: true });
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
 
@@ -74,6 +77,57 @@ describe("ThoughtTour server", () => {
     expect((await get("/app.js")).headers.get("content-type")).toContain("text/javascript");
     expect((await get("/api/unknown")).status).toBe(404);
     expect((await fetch(app.url + "/api/state", { headers: { Origin: "https://remote.invalid" } })).status).toBe(403);
+  });
+
+  it("lists readable workspace files with graph metadata and excludes sensitive paths and symlinks", async () => {
+    expect((await get("/api/files")).status).toBe(409);
+    for (const dir of ["assets", ".hidden", ".git", ".dsh", "node_modules", "dist", "build", ".next", "coverage"]) {
+      await mkdir(join(repo, dir));
+      if (dir !== "assets") await writeFile(join(repo, dir, "hidden.css"), "fixture");
+    }
+    await Promise.all(Object.entries({
+      "assets/base.css": "body {}\n", "assets/view.htm": "<main>ok</main>", "app.yaml": "name: fixture\n",
+      "README": "Notes", ".gitignore": "dist\n", ".env.local": "secret fixture", ".credentials.yaml": "secret fixture",
+      "test.pem": "secret fixture", "assets/sound.mp3": "fake media", "assets/unknown": "text\0binary"
+    }).map(([file, content]) => writeFile(join(repo, file), content)));
+    await symlink(root, join(repo, "escape-dir"), "dir");
+    await symlink(join(repo, ".env.local"), join(repo, "alias.css"));
+
+    expect((await post("/api/workspace/scan", { repoRoot: repo })).status).toBe(200);
+    const response = await get("/api/files");
+    expect(response.status).toBe(200);
+    const { repoRoot, files, truncated } = await response.json() as WorkspaceFilesResponse;
+    expect(repoRoot).toBe(repo);
+    expect(truncated).toBe(false);
+    expect(files.map((file) => file.relPath)).toEqual([".gitignore", "app.yaml", "assets/base.css", "assets/view.htm", "index.ts", "load.ts", "README"]);
+    expect(files).toEqual(expect.arrayContaining([
+      expect.objectContaining({ relPath: "index.ts", dir: "", language: "typescript", inGraph: true, lineCount: 3, isEntryPoint: true }),
+      expect.objectContaining({ relPath: "assets/base.css", name: "base.css", dir: "assets", size: 8, language: "css", inGraph: false, lineCount: 2, isEntryPoint: false }),
+      expect.objectContaining({ relPath: "assets/view.htm", language: "html" }),
+      expect.objectContaining({ relPath: "app.yaml", language: "yaml" })
+    ]));
+    expect((await get("/api/files?path=..%2Foutside.ts")).status).toBe(400);
+    expect((await get("/api/file?relPath=alias.css")).status).toBe(403);
+
+    await rename(repo, join(root, "previous-repo"));
+    await symlink(root, repo, "dir");
+    expect((await get("/api/files")).status).toBe(404);
+  });
+
+  it("caps the workspace file list at 2000 and flags actual overflow", async () => {
+    expect((await post("/api/workspace/scan", { repoRoot: repo })).status).toBe(200);
+    const filename = (i: number) => join(repo, `text-${String(i).padStart(4, "0")}.txt`);
+    for (let start = 0; start < 1998; start += 50) {
+      await Promise.all(Array.from({ length: Math.min(50, 1998 - start) }, (_, i) => writeFile(filename(start + i), "")));
+    }
+    let listing = await (await get("/api/files")).json() as WorkspaceFilesResponse;
+    expect(listing.files).toHaveLength(2000);
+    expect(listing.truncated).toBe(false);
+    await writeFile(filename(1998), "");
+    listing = await (await get("/api/files")).json() as WorkspaceFilesResponse;
+    expect(listing.files).toHaveLength(2000);
+    expect(listing.truncated).toBe(true);
+    expect(listing.files.at(-1)?.relPath).toBe("text-1997.txt");
   });
 
   it("masks manual and DSH credential data in config, keeps blank updates and restores from disk", async () => {
@@ -143,6 +197,58 @@ describe("ThoughtTour server", () => {
     expect((await post("/api/steps/1/narrate")).status).toBe(200);
   });
 
+  it("clears the running task and narration and broadcasts an empty session to web and VS Code", async () => {
+    await post("/api/workspace/scan", { repoRoot: repo });
+    await post("/api/config", { narrator: {
+      source: "manual", baseUrl: "http://127.0.0.1:8123/v1", model: "fixture", apiKey: MANUAL_FIXTURE, enabled: true
+    } });
+    const narrate = vi.spyOn(app.state.narrator, "narrateWithLlm").mockImplementation((input, _config, signal) =>
+      new Promise((resolve) => signal?.addEventListener("abort", () => resolve(app.state.narrator.narrateInstant(input)), { once: true })));
+    const web = await socket("web");
+    const vscode = await socket("vscode");
+    expect((await post("/api/tasks/run", { task: "Trace the load function", mode: "local-guided" })).status).toBe(202);
+    const task = app.state.abort;
+    expect(task).toBeDefined();
+    await vi.waitFor(() => expect(narrate).toHaveBeenCalledOnce());
+    const narration = narrate.mock.calls[0][2];
+
+    const cleared = await post("/api/session/clear");
+    expect(cleared.status).toBe(200);
+    expect(await cleared.json()).toEqual({ ok: true, session: null });
+    expect(task?.signal.aborted).toBe(true);
+    expect(narration?.aborted).toBe(true);
+    await vi.waitFor(() => {
+      for (const { events } of [web, vscode]) {
+        expect(events.at(-1)).toMatchObject({ type: "session.state", session: null, graph: { repoRoot: repo } });
+        expect(events.some((event) => event.type === "step.narrated")).toBe(false);
+      }
+    });
+    expect(await (await get("/api/state")).json()).toMatchObject({ session: null, graph: { repoRoot: repo } });
+    expect((await post("/api/steps/0/select")).status).toBe(404);
+    expect(await (await post("/api/session/clear")).json()).toEqual({ ok: true, session: null });
+  });
+
+  it("responds with 409 while a workspace change or task start is pending", async () => {
+    await post("/api/workspace/scan", { repoRoot: repo });
+    for (const path of ["/api/workspace/scan", "/api/tasks/run"]) {
+      const arrived = once(app.server, "request");
+      const pending = request(app.url + path, {
+        method: "POST", headers: { "Content-Type": "application/json", "Transfer-Encoding": "chunked" }
+      });
+      const response = once(pending, "response");
+      pending.flushHeaders();
+      await arrived;
+      try {
+        expect((await post("/api/session/clear")).status).toBe(409);
+      } finally {
+        pending.end("{}");
+        const [result] = await response;
+        result.resume();
+      }
+    }
+    expect((await post("/api/session/clear")).status).toBe(200);
+  });
+
   it("replays a DSH log, redacts its credentials in HTTP and live WS, then stops watching", async () => {
     await writeFile(join(dshHome, ".credentials.yaml"), "refs:\n  FIXTURE: " + DSH_FIXTURE + "\n");
     const folder = join(dshHome, "sessions/work/id");
@@ -162,6 +268,13 @@ describe("ThoughtTour server", () => {
     expect(JSON.stringify(ws.events)).not.toContain(DSH_FIXTURE);
     const stopped = await (await post("/api/tasks/stop")).json() as { session: TourSession };
     expect(stopped.session.status).toBe("stopped");
+    expect((await post("/api/dsh/import", { logPath, liveWatch: true })).status).toBe(200);
+    const watcher = app.state.watcher;
+    expect(watcher).toBeDefined();
+    const stop = vi.spyOn(watcher!, "stop");
+    expect((await post("/api/session/clear")).status).toBe(200);
+    expect(stop).toHaveBeenCalledOnce();
+    expect(app.state.watcher).toBeUndefined();
   });
 
   it("uses the selected DSH model for each role and publishes the asynchronous narration", async () => {

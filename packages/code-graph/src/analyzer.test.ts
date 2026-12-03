@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { computeBlastRadius, scanCodeGraph } from "./analyzer.js";
-import { scanRepositoryFiles } from "./scanner.js";
+import { detectLanguage, scanRepositoryFiles } from "./scanner.js";
 
 const tempDirs: string[] = [];
 
@@ -22,6 +22,17 @@ afterEach(async () => {
 });
 
 describe("code-graph analyzer", () => {
+  it("detects stylesheet, markup and configuration languages without indexing them in the graph", async () => {
+    const root = await fixture();
+    const languages = { "theme.CSS": "css", "index.html": "html", "legacy.htm": "html", "app.yml": "yaml", "app.yaml": "yaml" };
+    for (const [name, language] of Object.entries(languages)) {
+      expect(detectLanguage(name)).toBe(language);
+      await writeFile(join(root, name), "fixture");
+    }
+    await writeFile(join(root, "index.ts"), "export const entry = true;");
+    expect((await scanCodeGraph(root)).nodes.map((node) => node.id)).toEqual(["index.ts"]);
+  });
+
   it("scans TS + Python fixture, resolves ESM .js->.ts imports, computes PageRank & Blast Radius", async () => {
     const root = await fixture();
 

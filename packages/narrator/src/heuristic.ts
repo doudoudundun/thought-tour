@@ -1,6 +1,7 @@
 import { computeBlastRadius } from "@thought-tour/code-graph";
 import type {
   CodeGraph,
+  DiscoveredFileSignal,
   FocusRange,
   NarratorNote,
   SearchHit,
@@ -23,6 +24,8 @@ export interface NarratorInput {
   primaryFile?: string;
   focusRange?: FocusRange;
   searchHits?: SearchHit[];
+  discoveredFiles?: DiscoveredFileSignal[];
+  transitionLabel?: string;
   graph?: CodeGraph | null;
   priorStepSummaries?: string[];
   language?: "zh" | "en";
@@ -113,29 +116,32 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
   let focusHint: string | undefined;
   let socraticQuestion: string | undefined;
   let socraticHint: string | undefined;
+  let transitionLabel = "整理思路";
 
   switch (actionKind) {
     case "glob": {
+      transitionLabel = "定位入口";
       title = `步骤 ${stepNo}：扫描目录定位入口结构`;
       why =
         intentFromCot ??
         "在阅读具体实现之前，先从目录与入口文件建立项目全局地图，避免直接扎进细节分支迷路。";
       whatFound = toolOutputPreview
-        ? `命中并筛选出候选文件：${toolOutputPreview.slice(0, 180)}`
+        ? `目录扫描结果：${toolOutputPreview.slice(0, 180)}`
         : toolSummary;
       focusHint = primaryFile
-        ? `优先从高亮节点 ${primaryFile} 开始追踪主调用链。`
-        : "先看高亮的入口模块与核心目录分布。";
-      socraticQuestion = "如果现在让你加一个新功能，你觉得请求或命令是从哪个高亮模块最先进入的？";
-      socraticHint = `结合左侧代码结构图中的「入口」徽标（${graph?.entryPoints.slice(0, 3).join("、") || primaryFile || "主入口"}），输入通常沿出边向下传递。`;
+        ? `在右侧探索图中从候选文件 ${primaryFile} 开始追踪。`
+        : "在左侧代码视图的文件列表中查看入口文件与核心目录。";
+      socraticQuestion = "如果现在要加一个功能，你觉得请求或命令会从哪个文件进入？";
+      socraticHint = `在左侧代码视图查看入口文件（${graph?.entryPoints.slice(0, 3).join("、") || primaryFile || "主入口"}），留意它如何把输入传给其他模块。`;
       break;
     }
 
     case "grep": {
+      transitionLabel = "搜索线索";
       const pattern =
         typeof input.toolArgs?.pattern === "string"
           ? input.toolArgs.pattern
-          : undefined;
+          : typeof input.toolArgs?.query === "string" ? input.toolArgs.query : undefined;
       title = pattern
         ? `步骤 ${stepNo}：全库搜索「${pattern}」定位关联点`
         : `步骤 ${stepNo}：全库检索关键符号与调用点`;
@@ -151,14 +157,15 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
               .join("、")}）。`
           : toolOutputPreview?.slice(0, 180) || toolSummary;
       focusHint = primaryFile
-        ? `已将图谱中命中的文件高亮标出，当前聚焦 ${primaryFile}${focusRange ? ` 第 ${focusRange.startLine} 行附近` : ""}。`
-        : "左侧结构图已用青色边框高亮所有命中搜索结果的文件。";
+        ? `右侧探索图展示优先候选。在左侧代码视图查看 ${primaryFile}${focusRange ? ` 第 ${focusRange.startLine} 行附近` : ""}。`
+        : "本次搜索没有定位到候选文件，可以换一个具体符号继续检索。";
       socraticQuestion = "搜索命中多个文件时，你会先点开定义处还是调用方？为什么？";
       socraticHint = "先看核心被依赖文件（PageRank 较高节点）理解契约，再沿调用链看外层封装更不容易迷失。";
       break;
     }
 
     case "read": {
+      transitionLabel = "精读实现";
       const rangeText = focusRange
         ? `第 ${focusRange.startLine}–${focusRange.endLine} 行`
         : "核心片段";
@@ -173,11 +180,11 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
           ? `读入并提取上下文：${toolOutputPreview.replace(/\s+/g, " ").slice(0, 180)}`
           : `已读取 ${primaryFile ?? "目标文件"} 的 ${rangeText}。`;
       focusHint = focusRange
-        ? `重点阅读高亮区间 ${rangeText}${focusRange.symbolName ? `（符号 ${focusRange.symbolName}）` : ""}，其余辅助样板代码可先略过。`
+        ? `在左侧代码视图阅读 ${rangeText}${focusRange.symbolName ? `（符号 ${focusRange.symbolName}）` : ""}。`
         : `重点关注该文件中的导出函数与对外调用关系。`;
       socraticQuestion =
         fileCtx.downstreamCount > 0
-          ? `如果修改 ${primaryFile} 的返回值结构，结构图中标橙色的 ${fileCtx.downstreamCount} 个下游文件会受到什么影响？`
+          ? `如果修改 ${primaryFile} 的返回值结构，${fileCtx.downstreamCount} 个下游文件会受到什么影响？`
           : `这段逻辑在当前模块中承担的是「数据获取」「业务编排」还是「状态输出」职责？`;
       socraticHint =
         fileCtx.downstreamCount > 0
@@ -186,8 +193,18 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
       break;
     }
 
+    case "deps": {
+      transitionLabel = "追踪依赖";
+      title = `步骤 ${stepNo}：追踪${primaryFile ? ` ${primaryFile} 的` : ""}直接依赖`;
+      why = intentFromCot ?? "核对当前文件依赖哪些模块，以及哪些调用方会受到改动影响。";
+      whatFound = toolOutputPreview?.slice(0, 180) || toolSummary;
+      focusHint = primaryFile ? "在右侧探索图查看当前文件和这一步发现的直接依赖线索。" : undefined;
+      break;
+    }
+
     case "edit":
     case "write": {
+      transitionLabel = "修改代码";
       title = primaryFile
         ? `步骤 ${stepNo}：推演并修改 ${primaryFile}`
         : `步骤 ${stepNo}：执行或推演代码改动`;
@@ -201,12 +218,13 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
       socraticQuestion = `完成这处改动后，你最应该先验证哪条调用链来确认没有引发回归？`;
       socraticHint =
         fileCtx.downstreamCount > 0
-          ? `优先沿图谱中橙色影响面（${fileCtx.downstreamCount} 个下游引用者）逐一核对行为。`
+          ? `优先核对 ${fileCtx.downstreamCount} 个下游引用者的行为。`
           : "运行该模块对应的单元测试或入口冒烟测试即可验证。";
       break;
     }
 
     case "bash": {
+      transitionLabel = "检查结果";
       title = `步骤 ${stepNo}：执行命令验证或排查状态`;
       why =
         intentFromCot ??
@@ -214,11 +232,12 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
       whatFound = toolOutputPreview?.slice(0, 180) || toolSummary;
       focusHint = "结合命令输出确认前面阅读路径上的假设是否成立。";
       socraticQuestion = "如果这条命令报错，我们应该回退到前几步的哪个节点重新检查？";
-      socraticHint = "顺着报错堆栈对应的文件路径，在左侧结构图中回看对应节点与上游依赖。";
+      socraticHint = "顺着报错堆栈的文件路径，在左侧代码视图回看对应行。";
       break;
     }
 
     default: {
+      if (input.toolName?.toLowerCase() === "propose_edit") transitionLabel = "拟定改动";
       title = `步骤 ${stepNo}：推理分析与路线规划`;
       why =
         intentFromCot ??
@@ -228,8 +247,8 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
         toolOutputPreview?.slice(0, 180) ||
         toolSummary;
       focusHint = primaryFile
-        ? `当前思绪指向 ${primaryFile}，可点击结构图或代码视图跟踪上下文。`
-        : "查看右侧原始开放思维链，对照左侧代码结构图理解决策转折。";
+        ? `在左侧代码视图查看 ${primaryFile}，对照右侧探索图回顾之前的线索。`
+        : "在右侧探索图回顾已经发现的线索，判断下一步要核对哪个文件。";
       socraticQuestion = "基于目前收集到的证据，你预测模型下一步会查看哪个模块？";
       socraticHint = "可以点击「下一步 →」对照你的直觉和模型真实搜索路线的差异。";
       break;
@@ -240,6 +259,7 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
     source: "heuristic",
     status: "ready",
     title,
+    transitionLabel,
     why,
     whatFound,
     focusHint,

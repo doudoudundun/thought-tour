@@ -39,13 +39,11 @@ export async function runLocalGuidedTask(input: TaskBase): Promise<TourStep[]> {
   for (const hit of searchHits) matched.set(hit.file, (matched.get(hit.file) ?? 0) + 1);
   const candidates = [...matched].sort((a, b) => b[1] - a[1]).map(([file]) => file);
   const chosen = [...new Set([...candidates.slice(0, 1), ...files.slice(0, 1), ...candidates.slice(1, 2), ...files])].slice(0, 3);
-  const first = searchHits[0];
   await emit("search_code", {
     phase: "search", actionKind: "grep", summary: "Search workspace for task keywords",
     output: searchHits.map((hit) => hit.file + ":" + hit.line + ": " + hit.preview).join("\n")
       || "No matching lines in the scanned files",
-    files: first ? [first.file, ...candidates.filter((file) => file !== first.file)] : [],
-    searchHits, focusRange: first?.line ? { startLine: first.line, endLine: first.line } : undefined
+    files: [], searchHits
   }, "Find textual evidence for the task before ranking locations to read.", { pattern: terms.join(" ") });
 
   const readFiles: string[] = [];

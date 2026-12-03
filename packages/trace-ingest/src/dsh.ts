@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { computeBlastRadius } from "@thought-tour/code-graph";
 import type { CodeGraph, DshSessionSummary, FocusRange, SearchHit, StepActionKind, StepPhase, TourStep } from "@thought-tour/shared";
 import { getDshHome } from "./dsh-credentials.js";
+import { describeExploration, MAX_DISCOVERED_CANDIDATES, relativeRepositoryPath } from "./repository-tools.js";
 import { readSessionText } from "./zstd.js";
 
 type Data = Record<string, unknown>;
@@ -117,20 +118,20 @@ export async function parseDshSessionFile(logPath: string, graph?: CodeGraph | n
 
   function normalize(candidate: string): string | undefined {
     const clean = candidate.trim().replace(/^["']|["']$/g, "");
-    if (!clean || clean.includes("\0") || /^(?:\/dev\/null|https?:\/\/)/i.test(clean)) return;
-    const root = graph?.repoRoot || meta.cwd;
-    if (!root) {
-      const rel = relative(process.cwd(), resolve(clean));
-      return !isAbsolute(clean) && pathInside(process.cwd(), resolve(clean)) ? rel.split(sep).join("/") : undefined;
-    }
+    if (!clean || clean.includes("\0") || clean.includes("\\") || /^(?:[a-z]:|\/dev\/null|https?:\/\/)/i.test(clean)) return;
+    const workspace = graph?.repoRoot || meta.cwd;
+    if (!workspace && isAbsolute(clean)) return;
+    const root = workspace || process.cwd();
     const sourceRoot = isAbsolute(meta.cwd) ? meta.cwd : root;
     const abs = resolve(sourceRoot, clean);
-    if (pathInside(root, abs)) return relative(root, abs).split(sep).join("/");
-    // An override may point to a different checkout of the same repository.
-    if (graph && pathInside(sourceRoot, abs)) {
-      const rebased = relative(sourceRoot, abs).split(sep).join("/");
-      if (graphIds.has(rebased)) return rebased;
-    }
+    try {
+      if (pathInside(root, abs)) return relativeRepositoryPath(root, abs);
+      // An override may point to a different checkout of the same repository.
+      if (graph && pathInside(sourceRoot, abs)) {
+        const rebased = relativeRepositoryPath(sourceRoot, abs);
+        if (graphIds.has(rebased)) return rebased;
+      }
+    } catch { return undefined; }
   }
 
   function hits(output: unknown, preview: string): SearchHit[] {
@@ -162,6 +163,42 @@ export async function parseDshSessionFile(logPath: string, graph?: CodeGraph | n
       if (results.length >= 100) break;
     }
     return results;
+  }
+
+  function scopedListing(name: string, input: Data, output: unknown, preview: string): string[] {
+    const selector = first(input.path, input.directory, input.cwd);
+    // A glob can narrow the workspace through its literal directory prefix.
+    const wildcard = /[*?\[\]{}]/u;
+    function literalParent(pattern: string): string {
+      const literal = pattern.split(wildcard, 1)[0];
+      return literal.slice(0, literal.lastIndexOf("/") + 1);
+    }
+    const explicitPath = name === "glob" && wildcard.test(selector) ? literalParent(selector) : selector;
+    const explicitScope = normalize(explicitPath);
+    const sourceRoot = isAbsolute(meta.cwd) ? meta.cwd : graph?.repoRoot || process.cwd();
+    const resolvedPath = resolve(sourceRoot, explicitPath);
+    const atRoot = resolvedPath === resolve(sourceRoot) || resolvedPath === graph?.repoRoot;
+    const scope = explicitScope ?? (name === "glob" && atRoot ? normalize(literalParent(first(input.pattern, input.glob))) : undefined);
+    if (!scope) return [];
+
+    const data = obj(output);
+    const listed = Array.isArray(output) ? output : data.files ?? data.matches ?? obj(data.details).files;
+    const rows = Array.isArray(listed) ? listed : preview.split(/\r?\n/);
+    const files = new Set<string>();
+    const withinScope = (file: string) => file === scope || file.startsWith(scope + "/");
+    for (const row of rows) {
+      const raw = (typeof row === "string" ? row : first(obj(row).file, obj(row).path, obj(row).filePath)).trim();
+      let file = normalize(raw);
+      if (explicitScope && file && !withinScope(file) && !isAbsolute(raw)) {
+        const rebased = normalize(scope + "/" + raw);
+        if (rebased && (!graphIds.has(file) || graphIds.has(rebased))) file = rebased;
+      }
+      if (!file || !withinScope(file)) continue;
+      if (!graphIds.has(file) && !/^[^:]+\.[\w-]+$/u.test(raw)) continue;
+      files.add(file);
+      if (files.size >= MAX_DISCOVERED_CANDIDATES) break;
+    }
+    return [...files];
   }
 
   function emit(step: Omit<TourStep, "index" | "narrator" | "blastRadiusFiles">) {
@@ -198,45 +235,48 @@ export async function parseDshSessionFile(logPath: string, graph?: CodeGraph | n
       pending.delete(id);
     }
     const input = call?.input ?? args(record.args ?? record.input);
-    const [phase, actionKind] = Object.hasOwn(TOOL_KINDS, name.toLowerCase())
-      ? TOOL_KINDS[name.toLowerCase()] : ["command", "summary"] as const;
-    const preview = text(output).slice(0, 24_000);
+    const kind = name.toLowerCase();
+    const [phase, actionKind] = Object.hasOwn(TOOL_KINDS, kind)
+      ? TOOL_KINDS[kind] : ["command", "summary"] as const;
+    const outputText = text(output);
+    const preview = actionKind === "glob" ? outputText : outputText.slice(0, 24_000);
     const searchHits = actionKind === "grep" ? hits(output, preview) : undefined;
     const diffFiles = (actionKind === "edit" || actionKind === "write")
-      ? [...preview.matchAll(/^(?:\*\*\* (?:Update|Add|Delete) File: |(?:\+\+\+|---) [ab]\/)([^\t\r\n]+)/gm)].map((m) => m[1])
+      ? [...(preview + "\n" + first(input.patch, input.diff)).matchAll(/^(?:\*\*\* (?:Update|Add|Delete) File: |(?:\+\+\+|---) [ab]\/)([^\t\r\n]+)/gm)].map((m) => m[1])
       : [];
-    const pathArgs = [input.filePath, input.file_path, input.path, input.filename, input.file, ...diffFiles];
-    if (actionKind === "glob") pathArgs.push(...preview.split(/\r?\n/).slice(0, 80).filter((s) => /^\s*\S+\.\w+\s*$/.test(s)));
-    const targetFiles = [...new Set([
-      ...pathArgs.flatMap((p) => typeof p === "string" ? [normalize(p)] : []).filter((p): p is string => Boolean(p)),
-      ...(searchHits ?? []).map((hit) => hit.file)
-    ])];
-    const primaryFile = (actionKind === "grep" ? searchHits?.[0]?.file : undefined) ?? targetFiles[0];
+    const proposed = kind === "propose_edit" && Array.isArray(input.files) ? input.files.slice(0, 20) : [];
+    const pathArgs = [input.filePath, input.file_path, input.path, input.filename, input.file, ...diffFiles, ...proposed]
+      .flatMap((path) => typeof path === "string" ? normalize(path) ?? [] : []);
+    const files = actionKind === "glob" ? scopedListing(kind, input, output, preview) : [...new Set(pathArgs)];
+    const [file] = files;
     let focusRange: FocusRange | undefined;
-    if (actionKind === "read" && primaryFile) {
+    if (actionKind === "read" && file) {
       const numbered = [...preview.matchAll(/^[ \t]*(\d+)[:|\t]/gm)];
       const start = positive(input.offset ?? input.startLine ?? input.start_line) ?? positive(numbered[0]?.[1]) ?? 1;
       const limit = positive(input.limit);
       const last = positive(numbered.at(-1)?.[1]);
-      const node = graph?.nodes.find((n) => n.id === primaryFile);
+      const node = graph?.nodes.find((n) => n.id === file);
       const end = positive(input.endLine ?? input.end_line) ?? last ?? (limit ? start + limit - 1 : node?.lineCount);
-      focusRange = {
-        startLine: start,
-        endLine: Math.max(start, Math.min(end ?? start, node?.lineCount || Infinity, limit ? start + limit - 1 : Infinity))
-      };
-    } else if (searchHits?.[0]?.line) {
-      focusRange = { startLine: searchHits[0].line, endLine: searchHits[0].line };
+      const endLine = Math.max(start, Math.min(end ?? start, node?.lineCount || Infinity, limit ? start + limit - 1 : Infinity));
+      const symbolName = first(input.symbolName, input.symbol_name)
+        || node?.symbols.find((symbol) => symbol.startLine <= endLine && symbol.endLine >= start)?.name;
+      focusRange = { startLine: start, endLine, symbolName };
     } else if (actionKind === "edit" || actionKind === "write") {
       const diff = /@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(preview + "\n" + first(input.patch, input.diff));
       const start = positive(diff?.[1] ?? input.startLine ?? input.line);
       if (start) focusRange = { startLine: start, endLine: start + (positive(diff?.[2]) ?? 1) - 1 };
     }
+    const exploration = describeExploration(graph, actionKind, files, { toolName: kind, focusRange, searchHits });
+    const targetFiles = exploration.transitionLabel ? exploration.discoveredFiles.map((signal) => signal.file) : files;
+    const primaryFile = targetFiles[0];
+    const searchLine = actionKind === "grep" ? exploration.discoveredFiles[0]?.line : undefined;
+    if (searchLine) focusRange = { startLine: searchLine, endLine: searchLine };
     const argument = first(input.pattern, input.query, input.command);
     emit({
       id: "tool:" + (id || ordinal), timestamp, phase, actionKind, toolName: name,
       toolArgs: input, toolSummary: [name, primaryFile || argument.slice(0, 120)].filter(Boolean).join(" "),
-      toolOutputPreview: preview.slice(0, 4000), rawReasoning: call?.reasoning ?? reasoning,
-      assistantText: (call?.assistant ?? assistant) || undefined, targetFiles, primaryFile, focusRange, searchHits
+      toolOutputPreview: actionKind === "glob" ? preview : preview.slice(0, 4000), rawReasoning: call?.reasoning ?? reasoning,
+      assistantText: (call?.assistant ?? assistant) || undefined, targetFiles, primaryFile, focusRange, searchHits, ...exploration
     });
   }
 
@@ -281,7 +321,7 @@ export async function parseDshSessionFile(logPath: string, graph?: CodeGraph | n
         emit({
           id: "message:" + index, timestamp, phase: assistant ? "plan" : "think",
           actionKind: assistant ? "summary" : "thought", toolSummary: assistant ? "Assistant summary" : "Assistant reasoning",
-          rawReasoning: reasoning, assistantText: assistant || undefined, targetFiles: []
+          rawReasoning: reasoning, assistantText: assistant || undefined, targetFiles: [], discoveredFiles: []
         });
       }
       continue;
