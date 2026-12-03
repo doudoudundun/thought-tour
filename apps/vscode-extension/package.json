@@ -1,0 +1,81 @@
+{
+  "name": "thought-tour-vscode",
+  "displayName": "ThoughtTour Companion",
+  "description": "Synchronized VS Code companion for ThoughtTour open-CoT architecture & code-reading workbench.",
+  "version": "0.1.0",
+  "publisher": "thought-tour",
+  "private": true,
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": ["Other"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "thoughtTour.connect",
+        "title": "ThoughtTour: 连接工作台 (Connect)"
+      },
+      {
+        "command": "thoughtTour.disconnect",
+        "title": "ThoughtTour: 断开连接 (Disconnect)"
+      },
+      {
+        "command": "thoughtTour.nextStep",
+        "title": "ThoughtTour: 下一步 (Next Step)"
+      },
+      {
+        "command": "thoughtTour.prevStep",
+        "title": "ThoughtTour: 上一步 (Previous Step)"
+      },
+      {
+        "command": "thoughtTour.toggleLiveFollow",
+        "title": "ThoughtTour: 切换 Live 跟随"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "thoughtTourContainer",
+          "title": "ThoughtTour",
+          "icon": "$(compass)"
+        }
+      ]
+    },
+    "views": {
+      "thoughtTourContainer": [
+        {
+          "type": "webview",
+          "id": "thoughtTour.guideView",
+          "name": "思维导读指南"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "ThoughtTour",
+      "properties": {
+        "thoughtTour.serverUrl": {
+          "type": "string",
+          "default": "ws://127.0.0.1:4318/ws",
+          "description": "ThoughtTour local daemon WebSocket URL"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "esbuild src/extension.ts --bundle --platform=node --format=cjs --external:vscode --outfile=dist/extension.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@thought-tour/shared": "workspace:*",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/vscode": "^1.90.0",
+    "@types/ws": "^8.5.14",
+    "esbuild": "^0.24.2",
+    "typescript": "^5.7.3"
+  }
+}

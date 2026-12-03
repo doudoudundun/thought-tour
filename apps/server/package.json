@@ -1,0 +1,30 @@
+{
+  "name": "@thought-tour/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/server.js",
+  "types": "./dist/server.d.ts",
+  "bin": {
+    "thought-tour": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "tsx watch src/cli.ts open . --no-browser",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@thought-tour/code-graph": "workspace:*",
+    "@thought-tour/narrator": "workspace:*",
+    "@thought-tour/shared": "workspace:*",
+    "@thought-tour/trace-ingest": "workspace:*",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/ws": "^8.5.14",
+    "tsx": "^4.19.2",
+    "vitest": "^3.0.5"
+  }
+}
