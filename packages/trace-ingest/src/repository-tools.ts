@@ -1,6 +1,8 @@
+import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { open, readdir, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { promisify } from "node:util";
 import type {
   CodeGraph, DiscoveredFileSignal, FocusRange, SearchHit, StepActionKind, StepPhase, TourStep, WorkspaceFilesResponse
 } from "@thought-tour/shared";
@@ -8,6 +10,7 @@ import { computeBlastRadius, detectLanguage, hasBinaryFileExtension, isIgnoredDi
 
 const MAX_FILE_BYTES = 512 * 1024;
 const MAX_WORKSPACE_FILES = 2000;
+const runGit = promisify(execFile);
 export const MAX_DISCOVERED_CANDIDATES = 6;
 const SECRET_COMPONENT = /^(?:\.git|\.dsh|\.thought-tour|\.ssh|\.aws|\.gnupg|\.env(?:\..*)?|\.credentials(?:\..*)?|\.npmrc|\.netrc|id_(?:rsa|ed25519)|.*\.(?:pem|key|p12|pfx))$/i;
 
@@ -34,7 +37,9 @@ export async function readRepositoryText(root: string, path: string): Promise<{ 
   return readTextInRepository(realRoot, path);
 }
 
-async function readTextInRepository(realRoot: string, path: string): Promise<{ absPath: string; relPath: string; content: string }> {
+async function withRepositoryFile<T>(realRoot: string, path: string, read: (entry: {
+  file: Awaited<ReturnType<typeof open>>; absPath: string; relPath: string; size: number
+}) => Promise<T>): Promise<T> {
   const requested = resolveRelative(realRoot, path);
   const relPath = relativeRepositoryPath(realRoot, requested);
   const absPath = await realpath(requested);
@@ -48,6 +53,14 @@ async function readTextInRepository(realRoot: string, path: string): Promise<{ a
     relativeRepositoryPath(realRoot, verifiedPath);
     const verified = await stat(verifiedPath);
     if (verified.ino !== info.ino || verified.dev !== info.dev) throw new RepositoryPathError("File path changed");
+    return await read({ file, absPath: verifiedPath, relPath, size: info.size });
+  } finally {
+    await file.close();
+  }
+}
+
+async function readTextInRepository(realRoot: string, path: string): Promise<{ absPath: string; relPath: string; content: string }> {
+  return withRepositoryFile(realRoot, path, async ({ file, absPath, relPath }) => {
     const bytes = Buffer.allocUnsafe(MAX_FILE_BYTES + 1);
     let offset = 0;
     while (offset < bytes.length) {
@@ -57,10 +70,22 @@ async function readTextInRepository(realRoot: string, path: string): Promise<{ a
     }
     if (offset > MAX_FILE_BYTES || bytes.subarray(0, offset).includes(0)) throw new Error("File is not a supported text file");
     const content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, offset));
-    return { absPath: verifiedPath, relPath, content };
-  } finally {
-    await file.close();
-  }
+    return { absPath, relPath, content };
+  });
+}
+
+async function probeTextFileInRepository(realRoot: string, path: string): Promise<{ absPath: string; size: number }> {
+  return withRepositoryFile(realRoot, path, async ({ file, absPath, size }) => {
+    const headBuffer = Buffer.allocUnsafe(Math.min(size, 4096));
+    let offset = 0;
+    while (offset < headBuffer.length) {
+      const { bytesRead } = await file.read(headBuffer, offset, headBuffer.length - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    if (headBuffer.subarray(0, offset).includes(0)) throw new Error("File is not a supported text file");
+    return { absPath, size };
+  });
 }
 
 export async function listWorkspaceFiles(graph: CodeGraph): Promise<WorkspaceFilesResponse> {
@@ -94,14 +119,14 @@ export async function listWorkspaceFiles(graph: CodeGraph): Promise<WorkspaceFil
       if (!entry.isFile() || hasBinaryFileExtension(name)) continue;
 
       const relPath = relativeRepositoryPath(repoRoot, absPath);
-      const file = await readTextInRepository(repoRoot, relPath).catch(() => null);
+      const file = await probeTextFileInRepository(repoRoot, relPath).catch(() => null);
       if (!file || file.absPath !== absPath) continue;
       if (files.length === MAX_WORKSPACE_FILES) return true;
       const node = nodes.get(relPath);
       files.push({
-        relPath, name, dir: relPath.slice(0, Math.max(0, relPath.lastIndexOf("/"))), size: Buffer.byteLength(file.content),
+        relPath, name, dir: relPath.slice(0, Math.max(0, relPath.lastIndexOf("/"))), size: file.size,
         language: detectLanguage(relPath), inGraph: node !== undefined,
-        lineCount: node?.lineCount ?? (file.content ? file.content.split(/\r?\n/).length : 0),
+        lineCount: node?.lineCount,
         isEntryPoint: node?.isEntryPoint ?? false
       });
     }
@@ -162,6 +187,65 @@ function field(args: Record<string, unknown>, key: string): string {
 function repositoryPrefix(root: string, path: string): string {
   const requested = path ? resolveRelative(root, path) : root;
   return requested === root ? "" : relativeRepositoryPath(root, requested);
+}
+
+async function gitDiff(root: string, path: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<ToolObservation> {
+  const ref = args.ref;
+  if (ref !== undefined && (typeof ref !== "string" || !/^[a-zA-Z0-9._/~^:-]{1,120}$/.test(ref)
+    || ref.startsWith("-"))) throw new Error("Invalid git revision or revision range");
+  if (ref?.includes(":")) {
+    const [revision, objectPath, ...extra] = ref.split(":");
+    try {
+      if (!revision || !objectPath || extra.length || repositoryPrefix(root, objectPath) !== objectPath) throw new Error();
+    } catch {
+      throw new Error("Invalid git revision or revision range");
+    }
+  }
+  const prefix = repositoryPrefix(root, path);
+  const options = {
+    shell: false, cwd: root, timeout: 5_000, maxBuffer: 256 * 1024, signal,
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1" }
+  };
+  const result: ToolObservation = { phase: "search", actionKind: "bash", summary: "Inspect Git changes", output: "No git diff available", files: [] };
+  try {
+    // A worktree diff may otherwise run clean/process filters selected by .gitattributes.
+    const { stdout: filterKeys } = await runGit("git", ["config", "--null", "--name-only", "--get-regexp",
+      "^filter\\..+\\.(clean|process|required)$"], options).catch((error) => {
+      if (error.code === 1) return { stdout: "" };
+      throw error;
+    });
+    const disableFilters = [...new Set(filterKeys.split("\0").filter(Boolean))].flatMap((key) =>
+      ["-c", key + (key.endsWith(".required") ? "=false" : "=")]);
+    const readDiff = (cached: boolean) => runGit("git", [
+      "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false", "-c", "core.quotePath=false", ...disableFilters,
+      "--literal-pathspecs", "diff", "--raw", "-z", "--patch", "--no-color", "--no-ext-diff", "--no-textconv",
+      "--no-renames", "--relative", "--ignore-submodules=all", "--src-prefix=a/", "--dst-prefix=b/", "--unified=3",
+      ...(cached ? ["--cached"] : []), ...(ref ? [ref] : []), "--", ...(prefix ? [prefix] : [])
+    ], options);
+    let { stdout } = await readDiff(false);
+    if (!stdout && !ref) ({ stdout } = await readDiff(true));
+    const separator = stdout.indexOf("\0\0");
+    if (separator < 0) return result;
+    const records = stdout.slice(0, separator).split("\0");
+    const safePaths = new Map<string, string>();
+    for (let i = 1; i < records.length; i += 2) {
+      const file = records[i];
+      if (/[\x00-\x1f\x7f]/.test(file)) continue;
+      try {
+        if (relativeRepositoryPath(root, resolveRelative(root, file)) !== file) continue;
+      } catch { continue; }
+      // Git quotes both names if the pathname contains a quote or backslash.
+      const prefixPath = (side: string) => /["\\]/.test(file) ? JSON.stringify(side + file) : side + file;
+      safePaths.set(`diff --git ${prefixPath("a/")} ${prefixPath("b/")}`, file);
+    }
+    const patches = stdout.slice(separator + 2).split(/\n(?=diff --git )/);
+    const filtered = patches.filter((patch) => safePaths.has(patch.split("\n", 1)[0]));
+    result.files = [...new Set(safePaths.values())].slice(0, MAX_DISCOVERED_CANDIDATES);
+    result.output = filtered.join("\n").slice(0, 8_000) || "No git diff available";
+  } catch {
+    signal?.throwIfAborted();
+  }
+  return result;
 }
 
 export async function taskGraph(input: TaskBase): Promise<CodeGraph> {
@@ -226,6 +310,29 @@ export async function observeTool(
         files: [], searchHits
       };
     }
+    case "find_symbol": {
+      const query = field(args, "name").slice(0, 200);
+      if (!query) throw new Error("A symbol name is required");
+      const needle = query.toLowerCase();
+      const prefix = repositoryPrefix(root, path);
+      const allowed = new Set(paths);
+      const matches = graph.nodes.flatMap((node) => {
+        if (!allowed.has(node.id) || (prefix && node.id !== prefix && !node.id.startsWith(prefix + "/"))) return [];
+        return node.symbols.flatMap((symbol) => {
+          const name = symbol.name.toLowerCase();
+          if (!name.includes(needle)) return [];
+          const preview = `${symbol.startLine}-${symbol.endLine} [${symbol.kind}] ${symbol.name}`;
+          return [{ rank: name === needle ? 0 : name.startsWith(needle) ? 1 : 2,
+            hit: { file: node.id, line: symbol.startLine, preview } }];
+        });
+      });
+      const searchHits = matches.sort((a, b) => a.rank - b.rank || a.hit.file.localeCompare(b.hit.file) || a.hit.line - b.hit.line)
+        .slice(0, integer(args.limit, 30, 1, 50)).map(({ hit }) => hit);
+      return { phase: "search", actionKind: "grep", summary: "Find symbol " + query,
+        output: searchHits.map((hit) => `${hit.file}:${hit.preview}`).join("\n") || "No matches", files: [], searchHits };
+    }
+    case "git_diff":
+      return gitDiff(root, path, args, signal);
     case "read_file": {
       const file = await readRepositoryText(root, path);
       const lines = file.content ? file.content.split(/\r?\n/) : [];
@@ -310,6 +417,12 @@ export function describeExploration(
   } = {}
 ): { discoveredFiles: DiscoveredFileSignal[]; transitionLabel?: string } {
   const [file] = files;
+  if (toolName === "git_diff") {
+    return {
+      discoveredFiles: files.slice(0, MAX_DISCOVERED_CANDIDATES).map((path) => ({ file: path, role: "candidate", reason: "Git 改动" })),
+      transitionLabel: "审查改动"
+    };
+  }
   if (toolName === "propose_edit" || actionKind === "edit" || actionKind === "write") {
     return {
       discoveredFiles: [...new Set(files)].map((path) => ({
@@ -325,7 +438,7 @@ export function describeExploration(
         transitionLabel: "定位入口"
       };
     case "grep":
-      return { discoveredFiles: searchCandidates(searchHits ?? []), transitionLabel: "搜索线索" };
+      return { discoveredFiles: searchCandidates(searchHits ?? []), transitionLabel: toolName === "find_symbol" ? "定位符号" : "搜索线索" };
     case "read": {
       const symbolName = focusRange?.symbolName;
       return {

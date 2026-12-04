@@ -1,5 +1,9 @@
+import { execFile } from "node:child_process";
+import { once } from "node:events";
 import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { createServer } from "node:http";
+import { dirname, join } from "node:path";
+import { promisify } from "node:util";
 import * as zlib from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { scanCodeGraph } from "@thought-tour/code-graph";
@@ -7,6 +11,7 @@ import {
   decodeZstdFrames, discoverDshProviders, discoverDshSessions, DshSessionWatcher, extractReasoningAndText,
   getDefaultDshConfig, parseDshSessionFile, readSessionText, resolveDshEndpoint, runLocalGuidedTask, runOpenCotTask
 } from "./index.js";
+import { listWorkspaceFiles, makeStep, observeTool } from "./repository-tools.js";
 
 const roots: string[] = [];
 const KEY = "fixture-not-a-real-key";
@@ -32,6 +37,32 @@ async function sourceFixture(root: string) {
   await writeFile(join(repo, "index.ts"), 'import { load } from "./loader.js";\nexport const main = () => load();\n');
   await writeFile(join(repo, "loader.ts"), 'export function load() {\n  return "加载配置";\n}\n');
   return repo;
+}
+
+async function withSseEndpoint(
+  turns: unknown[][], run: (url: string, requests: Array<Record<string, unknown>>) => Promise<void>
+): Promise<void> {
+  const requests: Array<Record<string, unknown>> = [];
+  const server = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const events = turns[requests.length] ?? [];
+    requests.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    response.writeHead(200, { "Content-Type": "TeXt/EvEnT-StReAm; charset=utf-8" });
+    const bytes = Buffer.from(": comment\r\n\r\n" + events.map((event) =>
+      "data: " + JSON.stringify(event) + "\r\n\r\n").join("") + "data: [DONE]\r\n\r\n");
+    for (let i = 0; i < bytes.length; i += 23) response.write(bytes.subarray(i, i + 23));
+    response.end();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Fixture upstream failed to bind");
+    await run("http://127.0.0.1:" + address.port + "/v1", requests);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 }
 
 describe("DSH compression and providers", () => {
@@ -216,6 +247,94 @@ describe("DSH sessions", () => {
 });
 
 describe("task runners", () => {
+  it("streams completion reasoning, split think tags, UTF-8 and indexed tool calls", async () => {
+    const repo = await sourceFixture(await fixture());
+    const delta = (value: object) => ({ choices: [{ delta: value }] });
+    await withSseEndpoint([
+      [
+        delta({ reasoning_content: "Inspect ", content: "<th" }),
+        delta({ reasoning_content: "加载.", content: "ink>inside</th" }),
+        delta({ content: "ink> Checking ", tool_calls: [
+          { index: 1, id: "second", type: "function", function: { name: "list_", arguments: "{" } },
+          { index: 0, id: "first", type: "function", function: { name: "find_", arguments: '{"name":"lo' } }
+        ] }),
+        delta({ content: "the loader.", tool_calls: [
+          { index: 0, function: { name: "symbol", arguments: 'ad"}' } },
+          { index: 1, function: { name: "files", arguments: "}" } }
+        ] })
+      ],
+      [delta({ reasoning: "Verified.", content: "Final 结果" })]
+    ], async (baseUrl, requests) => {
+      const reasoning: string[] = [];
+      const visible: string[] = [];
+      const steps = await runOpenCotTask({
+        repoRoot: repo, task: "Find the loader", maxSteps: 4, onStep: () => undefined,
+        endpoint: { baseUrl, apiKey: KEY, model: "fixture", apiStyle: "openai-completions" },
+        onDelta: ({ reasoningDelta, textDelta }) => {
+          if (reasoningDelta) reasoning.push(reasoningDelta);
+          if (textDelta) visible.push(textDelta);
+        }
+      });
+      expect(reasoning.join("")).toBe("Inspect 加载.insideVerified.");
+      expect(visible.join("")).toBe(" Checking the loader.Final 结果");
+      expect(steps.map(({ toolName, actionKind }) => [toolName, actionKind])).toEqual([
+        ["find_symbol", "grep"], ["list_files", "glob"], [undefined, "summary"]
+      ]);
+      expect(steps[0]).toMatchObject({ rawReasoning: "Inspect 加载.\n\ninside", transitionLabel: "定位符号" });
+      expect(requests.map(({ stream }) => stream)).toEqual([true, true]);
+      expect(requests[1].messages).toEqual(expect.arrayContaining([
+        expect.objectContaining({ role: "assistant", reasoning_content: "Inspect 加载.",
+          content: "<think>inside</think> Checking the loader." }),
+        expect.objectContaining({ role: "tool", tool_call_id: "first" }),
+        expect.objectContaining({ role: "tool", tool_call_id: "second" })
+      ]));
+    });
+  });
+
+  it("streams Responses text, reasoning and function calls with and without a completed event", async () => {
+    const repo = await sourceFixture(await fixture());
+    const call = { id: "function-id", type: "function_call", call_id: "call-id", name: "read_file" };
+    await withSseEndpoint([
+      [
+        { type: "response.reasoning_summary_text.delta", output_index: 0, delta: "Inspect " },
+        { type: "response.reasoning.delta", output_index: 0, delta: "源码" },
+        { type: "response.output_item.added", output_index: 1, item: { ...call, arguments: "" } },
+        { type: "response.function_call_arguments.delta", output_index: 1, item_id: call.id, delta: '{"path":"load' },
+        { type: "response.function_call_arguments.delta", output_index: 1, item_id: call.id, delta: 'er.ts"}' },
+        { type: "response.output_item.done", output_index: 1, item: call }
+      ],
+      [
+        { type: "response.output_text.delta", output_index: 0, delta: "Found " },
+        { type: "response.output_text.delta", output_index: 0, delta: "它" },
+        { type: "response.completed", response: { output: [
+          { type: "message", content: [{ type: "output_text", text: "Found 它" }] }
+        ] } }
+      ]
+    ], async (baseUrl, requests) => {
+      const reasoning: string[] = [];
+      const visible: string[] = [];
+      const steps = await runOpenCotTask({
+        repoRoot: repo, task: "Read the loader", onStep: () => undefined,
+        endpoint: { baseUrl, apiKey: KEY, model: "fixture", apiStyle: "openai-responses" },
+        onDelta: ({ reasoningDelta, textDelta }) => {
+          if (reasoningDelta) reasoning.push(reasoningDelta);
+          if (textDelta) visible.push(textDelta);
+        }
+      });
+      expect(reasoning.join("")).toBe("Inspect 源码");
+      expect(visible.join("")).toBe("Found 它");
+      expect(steps).toMatchObject([
+        { toolName: "read_file", primaryFile: "loader.ts", rawReasoning: "Inspect 源码" },
+        { assistantText: "Found 它", actionKind: "summary" }
+      ]);
+      expect(requests.map(({ stream }) => stream)).toEqual([true, true]);
+      expect(requests[1].input).toEqual(expect.arrayContaining([
+        { ...call, arguments: '{"path":"loader.ts"}' },
+        expect.objectContaining({ type: "function_call_output", call_id: "call-id" })
+      ]));
+    });
+  });
+
   it("extracts explicit and inline reasoning with visible text", () => {
     expect(extractReasoningAndText({ reasoning_content: "first", reasoning: "second", content: "<think>third</think>Visible" }))
       .toEqual({ reasoning: "first\n\nsecond\n\nthird", text: "Visible" });
@@ -269,7 +388,7 @@ describe("task runners", () => {
     expect(first.messages.at(-1)).toEqual({ role: "user", content: "Show the other branch" });
     expect(JSON.stringify(first.messages)).not.toContain("private-fixture");
     expect(first.tools.map((entry: { function: { name: string } }) => entry.function.name))
-      .toEqual(["list_files", "search_code", "read_file", "inspect_dependencies", "propose_edit"]);
+      .toEqual(["list_files", "search_code", "find_symbol", "git_diff", "read_file", "inspect_dependencies", "propose_edit"]);
     const second = JSON.parse(fetchMock.mock.calls[1][1].body);
     expect(second.messages[13]).toMatchObject({ role: "assistant", reasoning_content: "Read remaining evidence" });
     expect(steps.map(({ id, index }) => [id, index])).toEqual([["step:8", 8], ["step:9", 9]]);
@@ -341,5 +460,69 @@ describe("task runners", () => {
     expect(second.messages[2].reasoning_content).toBe("Find the real file");
     expect(JSON.stringify(second)).not.toContain("OUTSIDE_FIXTURE");
     expect(emitted).toHaveBeenCalledTimes(4);
+  });
+});
+
+describe("read-only repository tools", () => {
+  it("probes only the head of non-graph files and reuses graph metadata", async () => {
+    const repo = await sourceFixture(await fixture());
+    await Promise.all(Array.from({ length: 325 }, (_, i) => writeFile(join(repo, "note-" + i + ".txt"), "x".repeat(4096) + "\0")));
+    await writeFile(join(repo, "binary.txt"), "head\0body");
+    await writeFile(join(repo, "big.txt"), Buffer.alloc(512 * 1024 + 1, "x"));
+    const graph = await scanCodeGraph(repo);
+    const listing = await listWorkspaceFiles(graph);
+    expect(listing.files).toHaveLength(327);
+    expect(listing.files.find(({ relPath }) => relPath === "note-0.txt")).toMatchObject({ size: 4097, inGraph: false, lineCount: undefined });
+    expect(listing.files.find(({ relPath }) => relPath === "index.ts")).toMatchObject({ inGraph: true, isEntryPoint: true, lineCount: 3 });
+    expect(listing.files.some(({ relPath }) => relPath === "binary.txt" || relPath === "big.txt")).toBe(false);
+  });
+
+  it("ranks exact, prefix and substring definitions and applies the path and result limit", async () => {
+    const repo = await sourceFixture(await fixture());
+    await mkdir(join(repo, "nested"));
+    await writeFile(join(repo, "nested", "index.ts"), "export function preload() {}\nexport function loadAll() {}");
+    const graph = await scanCodeGraph(repo);
+    const matches = await observeTool("find_symbol", { name: "LOAD" }, graph);
+    expect(matches.output.split("\n")).toEqual([
+      "loader.ts:1-3 [function] load",
+      "nested/index.ts:2-2 [function] loadAll",
+      "nested/index.ts:1-1 [function] preload"
+    ]);
+    expect(matches.searchHits?.map(({ line }) => line)).toEqual([1, 2, 1]);
+    expect((await observeTool("find_symbol", { name: "load", path: "nested", limit: 1 }, graph)).searchHits)
+      .toMatchObject([{ file: "nested/index.ts", line: 2 }]);
+  });
+
+  it("shows a read-only Git patch, filters secret files and handles non-Git directories", async () => {
+    const repo = await sourceFixture(await fixture());
+    const graph = await scanCodeGraph(repo);
+    vi.stubEnv("GIT_CEILING_DIRECTORIES", dirname(repo));
+    expect(await observeTool("git_diff", {}, graph)).toMatchObject({ output: "No git diff available", files: [] });
+    const git = (...args: string[]) => promisify(execFile)("git", args, {
+      cwd: repo, env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" }
+    });
+    await git("init", "--quiet");
+    await writeFile(join(repo, ".env"), "SYNTHETIC_OLD_SECRET=one\n");
+    await git("add", "--", "loader.ts", ".env");
+    await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "initial");
+    await writeFile(join(repo, "loader.ts"), "export function load() { return 'changed'; }\n");
+    await writeFile(join(repo, ".env"), "SYNTHETIC_NEW_SECRET=two\n");
+    await writeFile(join(repo, ".gitattributes"), "loader.ts filter=fixture\n");
+    await git("config", "filter.fixture.clean", "exit 99");
+    await git("config", "filter.fixture.required", "true");
+    const diff = await observeTool("git_diff", { ref: "HEAD" }, graph);
+    expect(diff).toMatchObject({ files: ["loader.ts"], phase: "search", actionKind: "bash" });
+    expect(diff.output).toContain("+export function load() { return 'changed'; }");
+    expect(diff.output).not.toMatch(/\.env|SYNTHETIC_/);
+    expect(makeStep(graph, 0, diff, { name: "git_diff" })).toMatchObject({
+      transitionLabel: "审查改动", discoveredFiles: [{ file: "loader.ts", role: "candidate", reason: "Git 改动" }]
+    });
+    await expect(observeTool("git_diff", { ref: "--output=bad" }, graph)).rejects.toThrow("Invalid git revision");
+    await expect(observeTool("git_diff", { ref: "HEAD:.env" }, graph)).rejects.toThrow("Invalid git revision");
+    await rm(join(repo, ".gitattributes"));
+    await git("add", "--", "loader.ts", ".env");
+    expect((await observeTool("git_diff", {}, graph)).files).toEqual(["loader.ts"]);
+    await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "update");
+    expect((await observeTool("git_diff", { ref: "HEAD~1..HEAD", path: "loader.ts" }, graph)).files).toEqual(["loader.ts"]);
   });
 });

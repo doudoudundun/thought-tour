@@ -59,6 +59,36 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [chatOpen, configOpen, dshOpen]);
 
+  const askSelection = useCallback(
+    (payload: {
+      relPath: string;
+      startLine: number;
+      endLine: number;
+      selectedText: string;
+      customPrompt?: string;
+    }) => {
+      const { relPath, startLine, endLine, selectedText, customPrompt } = payload;
+      setChatTab("narrator");
+      setChatOpen(true);
+      setChatFocusTrigger((n) => n + 1);
+      if (relPath) {
+        inspectRef.current(relPath, startLine);
+      }
+
+      const rangeLabel =
+        startLine === endLine ? `第 ${startLine} 行` : `第 ${startLine}–${endLine} 行`;
+      const question =
+        customPrompt?.trim() ||
+        `请结合当前探索路线，解释 \`${relPath || "当前文件"}\` ${rangeLabel}这段选区代码在架构中的作用与设计意图：\n\`\`\`\n${selectedText.slice(0, 1200)}\n\`\`\``;
+      void sendNarratorRef.current(question, {
+        stepIndex: activeStepRef.current?.index,
+        relPath: relPath || undefined,
+        focusLine: startLine
+      });
+    },
+    []
+  );
+
   // VS Code Webview iframe bridge (ready, theme sync, ask-selection)
   useEffect(() => {
     if (!embedParams.isVsCodeEmbed) return;
@@ -77,23 +107,7 @@ export function App() {
         const selectedText = typeof msg.selectedText === "string" ? msg.selectedText : "";
         const customPrompt = typeof msg.prompt === "string" ? msg.prompt.trim() : "";
 
-        setChatTab("narrator");
-        setChatOpen(true);
-        setChatFocusTrigger((n) => n + 1);
-        if (relPath) {
-          inspectRef.current(relPath, startLine);
-        }
-
-        const rangeLabel =
-          startLine === endLine ? `第 ${startLine} 行` : `第 ${startLine}–${endLine} 行`;
-        const question =
-          customPrompt ||
-          `请结合当前探索路线，解释 \`${relPath || "当前文件"}\` ${rangeLabel}这段选区代码在架构中的作用与设计意图：\n\`\`\`\n${selectedText.slice(0, 1200)}\n\`\`\``;
-        void sendNarratorRef.current(question, {
-          stepIndex: activeStepRef.current?.index,
-          relPath: relPath || undefined,
-          focusLine: startLine
-        });
+        askSelection({ relPath, startLine, endLine, selectedText, customPrompt });
       }
     }
     window.addEventListener("message", onMessage);
@@ -101,7 +115,18 @@ export function App() {
       window.parent.postMessage({ type: "thought-tour:ready" }, "*");
     }
     return () => window.removeEventListener("message", onMessage);
-  }, [embedParams.isVsCodeEmbed]);
+  }, [askSelection, embedParams.isVsCodeEmbed]);
+
+  const knownFiles = useMemo(() => {
+    const set = new Set<string>();
+    for (const f of wb.workspaceFiles) set.add(f.relPath);
+    for (const node of wb.graph?.nodes ?? []) set.add(node.id);
+    for (const step of wb.session?.steps ?? []) {
+      if (step.primaryFile) set.add(step.primaryFile);
+      for (const f of step.targetFiles) set.add(f);
+    }
+    return set;
+  }, [wb.graph?.nodes, wb.session?.steps, wb.workspaceFiles]);
 
   const discoveredRoles = useMemo(() => {
     const map = new Map<string, FileDiscoveryState>();
@@ -235,6 +260,7 @@ export function App() {
                 onSelectStep={(index) =>
                   void wb.selectStep(index, wb.activeFileToDisplay ?? undefined)
                 }
+                onAskSelection={askSelection}
               />
             </div>
 
@@ -323,6 +349,7 @@ export function App() {
               activeStep={wb.activeStep}
               displayedFile={wb.activeFileToDisplay}
               inspectedLine={wb.inspectedLine}
+              knownFiles={knownFiles}
               hasGraph={!!wb.graph}
               actorModelName={wb.config?.actor.model}
               narratorModelName={
@@ -351,11 +378,17 @@ export function App() {
 
       <DshDrawer
         open={dshOpen}
+        currentSession={wb.session}
         sessions={wb.dshSessions}
         loading={wb.loadingDshSessions}
+        savedSessions={wb.savedSessions}
+        loadingSaved={wb.loadingSavedSessions}
         onClose={() => setDshOpen(false)}
         onRefresh={wb.fetchDshSessions}
         onImport={(logPath, liveWatch) => wb.importDsh(logPath, liveWatch)}
+        onRefreshSaved={wb.fetchSavedSessions}
+        onLoadSaved={wb.loadSavedSession}
+        onDeleteSaved={wb.deleteSavedSession}
       />
 
       <ConfigDrawer

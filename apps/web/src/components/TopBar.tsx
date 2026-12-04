@@ -245,8 +245,8 @@ export function TopBar({
           type="button"
           className="btn-icon"
           onClick={onOpenDshDrawer}
-          title="导入 DSH 会话"
-          aria-label="导入 DSH 会话"
+          title="历史导览与 DSH 会话"
+          aria-label="历史导览与 DSH 会话"
         >
           <History size={15} />
         </button>

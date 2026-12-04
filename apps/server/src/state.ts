@@ -1,27 +1,35 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { mkdir, open, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, open, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
+import { scanCodeGraph } from "@thought-tour/code-graph";
 import {
   DEFAULT_DISSECTION_SKILL_ID, loadDissectionSkills, NarratorEngine, resolveDissectionSkill,
   type DissectionSkill, type NarratorInput, type NarratorLlmConfig, type SessionDossierInput
 } from "@thought-tour/narrator";
 import {
-  discoverDshProviders, getDefaultDshConfig, getDshRedactions, resolveDshEndpoint,
+  discoverDshProviders, getDefaultDshConfig, getDshRedactions, listWorkspaceFiles, resolveDshEndpoint,
   type DshEndpoint, type DshSessionWatcher
 } from "@thought-tour/trace-ingest";
 import type {
   ChatChannel, ChatMessage, ClientsStatus, CodeGraph, DissectionSkillSummary, DshProviderPreset, DualModelConfig,
   DualModelConfigSummary, ModelEndpointConfig, ModelEndpointConfigSummary, ReasoningEffort, ServerWsEvent, SessionDossier,
-  TourSession, TourSourceKind, TourStep, WorkbenchStateResponse
+  SavedSessionSummary, TourSession, TourSourceKind, TourStep, WorkbenchStateResponse, WorkspaceFilesResponse
 } from "@thought-tour/shared";
+import { hasSessionContent, SESSION_ID, SessionHistory } from "./session-history.js";
 
 type Data = Record<string, unknown>;
 type ClientRole = keyof ClientsStatus;
 type EffectiveEndpoint = ModelEndpointConfig & { apiStyle?: DshEndpoint["apiStyle"] };
+type ChatDelta = { contentDelta?: string; reasoningDelta?: string };
+type PendingChatDelta = {
+  delta: ChatDelta;
+  tails: ChatDelta;
+  timer?: ReturnType<typeof setTimeout>;
+};
 
 const EFFORTS = new Set<ReasoningEffort>(["off", "low", "medium", "high", "xhigh", "max"]);
 const DEFAULT_SKILLS_DIR = fileURLToPath(new URL("../../../skills/", import.meta.url));
@@ -30,6 +38,8 @@ export interface StateOptions {
   configPath?: string;
   dshHome?: string;
   skillsDir?: string;
+  sessionsDir?: string;
+  narrationConcurrency?: number;
 }
 
 export class InputError extends Error {
@@ -134,9 +144,23 @@ export class WorkbenchState {
   private readonly sensitive = new Set<string>();
   private redactPattern?: RegExp;
   private configQueue: Promise<unknown> = Promise.resolve();
-  private narrationQueue: Promise<void> = Promise.resolve();
+  private providersRefreshedAt = -Infinity;
+  private providerRefresh?: Promise<void>;
+  private skills: DissectionSkill[] = [];
+  private skillRefresh?: { graph: CodeGraph | null; result: Promise<void> };
+  private fileList?: { key: string; result: Promise<WorkspaceFilesResponse> };
   private narrationAbort = new AbortController();
-  private readonly queuedNarrations = new Set<number>();
+  private readonly pendingNarrations = new Set<number>();
+  private readonly activeNarrations = new Set<number>();
+  private readonly chatDeltas = new Map<string, PendingChatDelta>();
+  private readonly sessionHistory: SessionHistory;
+  private sessionDirty = false;
+  private sessionSaveTimer?: ReturnType<typeof setTimeout>;
+  private sessionWrite = Promise.resolve();
+  private sessionTransition: Promise<unknown> = Promise.resolve();
+  private deletedSessionId?: string;
+  private archiving = false;
+  private closing = false;
   private dossierAbort?: AbortController;
   narratorChatAbort = new AbortController();
   private importedPrompts: string[] = [];
@@ -146,16 +170,23 @@ export class WorkbenchState {
     private readonly configPath: string,
     readonly dshHome: string | undefined,
     private config: DualModelConfig,
-    private providers: DshProviderPreset[],
-    private readonly skills: DissectionSkill[]
-  ) {}
+    private readonly skillsDir: string,
+    sessionsDir: string,
+    private readonly narrationConcurrency: number
+  ) {
+    this.sessionHistory = new SessionHistory(sessionsDir);
+  }
+
+  private providers: DshProviderPreset[] = [];
 
   static async create(options: StateOptions = {}): Promise<WorkbenchState> {
     const path = options.configPath ?? join(homedir(), ".thought-tour", "config.json");
-    const [initial, providers, skills] = await Promise.all([
-      getDefaultDshConfig(options.dshHome), discoverDshProviders(options.dshHome),
-      loadDissectionSkills(options.skillsDir ?? DEFAULT_SKILLS_DIR)
-    ]);
+    const initial = await getDefaultDshConfig(options.dshHome);
+    const concurrency = options.narrationConcurrency ?? 2;
+    const state = new WorkbenchState(path, options.dshHome, initial, options.skillsDir ?? DEFAULT_SKILLS_DIR,
+      options.sessionsDir ?? join(dirname(path), "sessions"),
+      Number.isFinite(concurrency) ? Math.max(1, Math.min(4, Math.trunc(concurrency))) : 2);
+    await Promise.all([state.refreshProviders(true), state.refreshSkills()]);
     let config = initial;
     let saved: string | undefined;
     try {
@@ -179,7 +210,7 @@ export class WorkbenchState {
           const existing = value.source === "dsh"
             ? { ...initial[key], source: "dsh" as const, dshProviderId: textField(value.dshProviderId, 256), model: "" }
             : initial[key];
-          return updateEndpoint(existing, value, providers);
+          return updateEndpoint(existing, value, state.providers);
         };
         const narrator = dataObject(stored.narrator);
         config = {
@@ -195,8 +226,8 @@ export class WorkbenchState {
     } else {
       await writeConfig(path, initial);
     }
-    const state = new WorkbenchState(path, options.dshHome, config, providers, skills);
-    await state.refreshProviders();
+    state.config = config;
+    state.addConfigSecrets(config);
     return state;
   }
 
@@ -225,15 +256,56 @@ export class WorkbenchState {
     return value;
   }
 
-  async refreshProviders(): Promise<void> {
-    const [providers, dshSecrets] = await Promise.all([
-      discoverDshProviders(this.dshHome), getDshRedactions(this.dshHome)
-    ]);
-    this.providers = providers;
-    this.addSecrets(dshSecrets);
-    for (const endpoint of [this.config.actor, this.config.narrator]) {
+  private addConfigSecrets(config: DualModelConfig): void {
+    for (const endpoint of [config.actor, config.narrator]) {
       this.addSecrets([endpoint.apiKey, ...Object.values(endpoint.headers ?? {})]);
     }
+  }
+
+  async refreshProviders(force = false): Promise<void> {
+    if (this.providerRefresh) return this.providerRefresh;
+    if (!force && Date.now() - this.providersRefreshedAt < 5_000) return;
+    const result = Promise.all([discoverDshProviders(this.dshHome), getDshRedactions(this.dshHome)])
+      .then(([providers, dshSecrets]) => {
+        this.providers = providers;
+        this.addSecrets(dshSecrets);
+        this.addConfigSecrets(this.config);
+        this.providersRefreshedAt = Date.now();
+      }).finally(() => { this.providerRefresh = undefined; });
+    this.providerRefresh = result;
+    return result;
+  }
+
+  async refreshSkills(): Promise<void> {
+    const graph = this.graph;
+    if (this.skillRefresh?.graph === graph) return this.skillRefresh.result;
+    const result = (async () => {
+      const local = graph && join(graph.repoRoot, ".thought-tour", "skills");
+      const extra = local && await realpath(local).catch(() => undefined) === local ? [local] : [];
+      return loadDissectionSkills(this.skillsDir, extra);
+    })().then((skills) => {
+      if (this.graph === graph && this.skillRefresh?.result === result) this.skills = skills;
+    }).finally(() => { if (this.skillRefresh?.result === result) this.skillRefresh = undefined; });
+    this.skillRefresh = { graph, result };
+    return result;
+  }
+
+  workspaceFiles(graph: CodeGraph): Promise<WorkspaceFilesResponse> {
+    if (graph !== this.graph) return listWorkspaceFiles(graph);
+    const key = graph.repoRoot + "::" + graph.scannedAt;
+    if (this.fileList?.key === key) {
+      const { result } = this.fileList;
+      return realpath(graph.repoRoot).then((root) => {
+        if (root !== graph.repoRoot) throw new Error("Workspace path changed");
+        return result;
+      });
+    }
+    const result = listWorkspaceFiles(graph).catch((error) => {
+      if (this.fileList?.result === result) this.fileList = undefined;
+      throw error;
+    });
+    this.fileList = { key, result };
+    return result;
   }
 
   get clientsStatus(): ClientsStatus {
@@ -282,12 +354,10 @@ export class WorkbenchState {
 
   update(raw: unknown): Promise<void> {
     const update = this.configQueue.then(async () => {
-      await this.refreshProviders();
+      await this.refreshProviders(true);
       const next = updateConfig(this.config, raw, this.providers);
       await writeConfig(this.configPath, next);
-      for (const endpoint of [next.actor, next.narrator]) {
-        this.addSecrets([endpoint.apiKey, ...Object.values(endpoint.headers ?? {})]);
-      }
+      this.addConfigSecrets(next);
       this.config = next;
       this.cancelNarration();
       this.cancelDossier();
@@ -338,8 +408,8 @@ export class WorkbenchState {
   private cancelNarration(): void {
     this.narrationAbort.abort();
     this.narrationAbort = new AbortController();
-    this.narrationQueue = Promise.resolve();
-    this.queuedNarrations.clear();
+    this.pendingNarrations.clear();
+    this.activeNarrations.clear();
   }
 
   private cancelDossier(): void {
@@ -353,28 +423,149 @@ export class WorkbenchState {
     this.cancelDossier();
     this.narratorChatAbort.abort();
     this.narratorChatAbort = new AbortController();
+    for (const pending of this.chatDeltas.values()) clearTimeout(pending.timer);
+    this.chatDeltas.clear();
     this.importedPrompts = [];
     this.pendingTurnAnchor = false;
   }
 
-  setGraph(graph: CodeGraph): void {
-    if (this.session && this.session.repoRoot !== graph.repoRoot) {
-      if (this.session.status === "idle" && !this.session.repoRoot) this.session.repoRoot = graph.repoRoot;
-      else {
-        this.cancel();
-        this.session = null;
-      }
+  private transition<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.sessionTransition.then(() => {
+      if (this.closing) throw new InputError("Server is closing", 503);
+      return action();
+    });
+    this.sessionTransition = result.catch(() => undefined);
+    return result;
+  }
+
+  private scheduleSessionSave(): void {
+    if (this.closing || !this.session || this.deletedSessionId === this.session.id || !hasSessionContent(this.session)) return;
+    this.sessionDirty = true;
+    clearTimeout(this.sessionSaveTimer);
+    this.sessionSaveTimer = setTimeout(() => {
+      void this.flushSession().catch(() => undefined);
+    }, 250);
+    this.sessionSaveTimer.unref();
+  }
+
+  private flushSession(): Promise<void> {
+    clearTimeout(this.sessionSaveTimer);
+    this.sessionSaveTimer = undefined;
+    const session = this.session;
+    if (!this.sessionDirty || !session || this.deletedSessionId === session.id) return this.sessionWrite;
+    this.sessionDirty = false;
+    const write = this.sessionHistory.save(session.id, this.safe(session)).catch((error) => {
+      if (this.session === session && this.sessionWrite === write) this.sessionDirty = true;
+      throw error;
+    });
+    this.sessionWrite = write;
+    return write;
+  }
+
+  private async archiveSession(): Promise<void> {
+    this.archiving = true;
+    this.cancel();
+    try {
+      do { await this.flushSession(); } while (this.sessionDirty);
+      if (this.closing) throw new InputError("Server is closing", 503);
+    } finally {
+      this.archiving = false;
     }
+  }
+
+  private async replaceGraph(graph: CodeGraph | null): Promise<void> {
     this.graph = graph;
-    this.broadcast({ type: "graph.ready", graph });
-    this.broadcast(this.sessionEvent());
+    this.fileList = undefined;
+    await this.refreshSkills();
+    if (graph) this.broadcast({ type: "graph.ready", graph });
+  }
+
+  setGraph(graph: CodeGraph | null): Promise<void> {
+    return this.transition(async () => {
+      if (this.session && this.session.repoRoot !== graph?.repoRoot) {
+        if (graph && this.session.status === "idle" && !this.session.repoRoot) {
+          this.session.repoRoot = graph.repoRoot;
+          this.scheduleSessionSave();
+        } else {
+          await this.archiveSession();
+          this.session = null;
+          this.deletedSessionId = undefined;
+        }
+      }
+      await this.replaceGraph(graph);
+      this.broadcast(this.sessionEvent());
+    });
+  }
+
+  async listSavedSessions(): Promise<SavedSessionSummary[]> {
+    await this.flushSession();
+    return this.sessionHistory.list();
+  }
+
+  loadSavedSession(id: string): Promise<{ session: TourSession; graph: CodeGraph | null }> {
+    if (!SESSION_ID.test(id)) throw new InputError("Invalid session ID");
+    return this.transition(async () => {
+      const current = this.session?.id === id;
+      if (current) await this.flushSession();
+      let session = await this.sessionHistory.load(id);
+      if (!session) throw new InputError("Saved session not found", 404);
+      const graph = isAbsolute(session.repoRoot) ? await scanCodeGraph(session.repoRoot).catch(() => null) : null;
+      await this.archiveSession();
+      if (current && this.session && this.session.updatedAt !== session.updatedAt) {
+        session = { ...this.safe(this.session), id };
+      }
+      if (this.closing) throw new InputError("Server is closing", 503);
+      if (graph) session.repoRoot = graph.repoRoot;
+      if (session.status === "running" || session.status === "watching") session.status = "stopped";
+      session.liveFollow = false;
+      const selected = Number.isFinite(session.activeStepIndex) ? Math.trunc(session.activeStepIndex) : 0;
+      session.activeStepIndex = session.steps.length ? Math.min(session.steps.length - 1, Math.max(0, selected)) : -1;
+      this.session = session;
+      this.deletedSessionId = undefined;
+      await this.replaceGraph(graph);
+      this.broadcast(this.sessionEvent());
+      for (const [index] of session.steps.entries()) this.queueNarration(session, index);
+      this.pumpNarrations(session);
+      return { session, graph };
+    });
+  }
+
+  deleteSavedSession(id: string): Promise<void> {
+    if (!SESSION_ID.test(id)) throw new InputError("Invalid session ID");
+    return this.transition(async () => {
+      const current = this.session?.id === id;
+      const previous = this.deletedSessionId;
+      if (current) {
+        await this.flushSession();
+        this.deletedSessionId = id;
+        this.sessionDirty = false;
+        clearTimeout(this.sessionSaveTimer);
+        this.sessionSaveTimer = undefined;
+      }
+      try {
+        if (!await this.sessionHistory.delete(id)) throw new InputError("Saved session not found", 404);
+      } catch (error) {
+        if (current) {
+          this.deletedSessionId = previous;
+          this.scheduleSessionSave();
+        }
+        throw error;
+      }
+    });
   }
 
   newSession(options: {
     title: string; task: string; repoRoot: string; sourceKind: TourSourceKind;
     status: TourSession["status"]; actorModel?: string; dshLogPath?: string;
-  }, steps: TourStep[] = [], importedPrompts: string[] = []): TourSession {
-    this.cancel();
+  }, steps: TourStep[] = [], importedPrompts: string[] = []): Promise<TourSession> {
+    return this.transition(async () => {
+      await this.archiveSession();
+      return this.createSession(options, steps, importedPrompts);
+    });
+  }
+
+  private createSession(options: Pick<TourSession, "title" | "task" | "repoRoot" | "sourceKind" | "status" | "actorModel" | "dshLogPath">,
+    steps: TourStep[] = [], importedPrompts: string[] = []): TourSession {
     const now = new Date().toISOString();
     const session: TourSession = {
       ...options, id: randomUUID(), steps: [], activeStepIndex: steps.length ? 0 : -1,
@@ -383,16 +574,21 @@ export class WorkbenchState {
       narratorModel: this.config.narrator.enabled ? this.config.narrator.model || undefined : undefined
     };
     this.session = session;
+    this.deletedSessionId = undefined;
     this.importedPrompts = importedPrompts;
     for (const step of steps) this.addStep(session, step, false);
     this.broadcast(this.sessionEvent());
     for (const step of session.steps.slice(0, 5)) this.queueNarration(session, step.index);
+    this.pumpNarrations(session);
     return session;
   }
 
-  ensureIdleSession(repoRoot: string): TourSession {
-    if (this.session?.repoRoot === repoRoot) return this.session;
-    return this.newSession({ title: "Untitled session", task: "", repoRoot, sourceKind: "local-guided", status: "idle" });
+  ensureIdleSession(repoRoot: string): Promise<TourSession> {
+    return this.transition(async () => {
+      if (this.session?.repoRoot === repoRoot) return this.session;
+      await this.archiveSession();
+      return this.createSession({ title: "Untitled session", task: "", repoRoot, sourceKind: "local-guided", status: "idle" });
+    });
   }
 
   startActorTurn(session: TourSession, task: string, source: "open-cot-api" | "local-guided", actorModel?: string): void {
@@ -416,8 +612,70 @@ export class WorkbenchState {
     const messages = entry.channel === "actor" ? (session.actorMessages ??= []) : (session.narratorMessages ??= []);
     messages.push(message);
     session.updatedAt = message.timestamp;
+    this.scheduleSessionSave();
     this.broadcast({ type: "chat.message", channel: entry.channel, message });
     return message;
+  }
+
+  private streamingRedaction(value: string): { clean: string; tail: string } {
+    let start = value.length;
+    // A credential can be split across arbitrary provider deltas.
+    for (const secret of this.sensitive) {
+      for (let candidate = Math.max(0, value.length - secret.length + 1); candidate < start; candidate++) {
+        if (secret.startsWith(value.slice(candidate))) { start = candidate; break; }
+      }
+    }
+    if (start < value.length && this.redactPattern) {
+      for (const match of value.matchAll(this.redactPattern)) {
+        if (match.index < start && match.index + match[0].length > start) { start = match.index; break; }
+      }
+    }
+    return { clean: this.redact(value.slice(0, start)), tail: value.slice(start) };
+  }
+
+  appendChatDelta(session: TourSession, channel: ChatChannel, messageId: string, delta: ChatDelta): void {
+    if (this.session !== session || this.closing || this.archiving) return;
+    const messages = channel === "actor" ? session.actorMessages : session.narratorMessages;
+    const message = messages?.find((entry) => entry.id === messageId);
+    if (!message || message.status === "ready" || message.status === "error") return;
+    const key = channel + ":" + messageId;
+    const pending: PendingChatDelta = this.chatDeltas.get(key) ?? { delta: {}, tails: {} };
+    this.chatDeltas.set(key, pending);
+    for (const [field, property] of [["contentDelta", "content"], ["reasoningDelta", "reasoning"]] as const) {
+      if (!delta[field]) continue;
+      const { clean, tail } = this.streamingRedaction((pending.tails[field] ?? "") + delta[field]);
+      pending.tails[field] = tail;
+      if (!clean) continue;
+      message[property] = (message[property] ?? "") + clean;
+      pending.delta[field] = (pending.delta[field] ?? "") + clean;
+    }
+    if (!pending.delta.contentDelta && !pending.delta.reasoningDelta) return;
+    session.updatedAt = new Date().toISOString();
+    this.scheduleSessionSave();
+    pending.timer ??= setTimeout(() => this.flushChatDelta(channel, message, false), 60);
+    pending.timer.unref();
+  }
+
+  private flushChatDelta(channel: ChatChannel, message: ChatMessage, final: boolean): void {
+    const key = channel + ":" + message.id;
+    const pending = this.chatDeltas.get(key);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    pending.timer = undefined;
+    if (final) {
+      this.chatDeltas.delete(key);
+      for (const [field, property] of [["contentDelta", "content"], ["reasoningDelta", "reasoning"]] as const) {
+        const tail = pending.tails[field];
+        if (!tail) continue;
+        const clean = this.redact(tail);
+        message[property] = (message[property] ?? "") + clean;
+        pending.delta[field] = (pending.delta[field] ?? "") + clean;
+      }
+    }
+    if (pending.delta.contentDelta || pending.delta.reasoningDelta) {
+      this.broadcast({ type: "chat.delta", channel, messageId: message.id, ...pending.delta });
+      pending.delta = {};
+    }
   }
 
   updateChatMessage(
@@ -427,8 +685,10 @@ export class WorkbenchState {
     const messages = channel === "actor" ? session.actorMessages : session.narratorMessages;
     const message = messages?.find((entry) => entry.id === id);
     if (!message) return;
+    this.flushChatDelta(channel, message, true);
     Object.assign(message, patch);
     session.updatedAt = new Date().toISOString();
+    this.scheduleSessionSave();
     this.broadcast({ type: "chat.message", channel, message });
     return message;
   }
@@ -437,6 +697,7 @@ export class WorkbenchState {
     if (this.session !== session || session.activeSkillId !== dossier.skillId || session.steps.length !== dossier.stepCount) return;
     session.dossier = dossier;
     session.updatedAt = new Date().toISOString();
+    this.scheduleSessionSave();
     this.broadcast({ type: "session.dossier", dossier });
   }
 
@@ -447,6 +708,7 @@ export class WorkbenchState {
     session.activeSkillId = skillId;
     session.dossier = undefined;
     session.updatedAt = new Date().toISOString();
+    this.scheduleSessionSave();
     this.broadcast(this.sessionEvent());
   }
 
@@ -505,10 +767,13 @@ export class WorkbenchState {
     if (this.session && ["running", "watching"].includes(this.session.status)) this.setStatus(this.session, "stopped");
   }
 
-  clearSession(): void {
-    this.cancel();
-    this.session = null;
-    this.broadcast(this.sessionEvent());
+  clearSession(): Promise<void> {
+    return this.transition(async () => {
+      await this.archiveSession();
+      this.session = null;
+      this.deletedSessionId = undefined;
+      this.broadcast(this.sessionEvent());
+    });
   }
 
   setStatus(session: TourSession, status: TourSession["status"], error?: string): void {
@@ -516,6 +781,7 @@ export class WorkbenchState {
     session.status = status;
     session.error = error;
     session.updatedAt = new Date().toISOString();
+    this.scheduleSessionSave();
     this.broadcast({ type: "session.status", status, error });
   }
 
@@ -529,9 +795,11 @@ export class WorkbenchState {
       this.pendingTurnAnchor = false;
     }
     session.updatedAt = new Date().toISOString();
+    this.scheduleSessionSave();
     if (publish) {
       this.broadcast({ type: "step.added", step, activeStepIndex: session.activeStepIndex });
       this.queueNarration(session, step.index);
+      this.pumpNarrations(session);
     }
   }
 
@@ -543,10 +811,10 @@ export class WorkbenchState {
     this.pendingTurnAnchor = false;
     session.activeStepIndex = index;
     if (disableFollow) session.liveFollow = false;
+    session.updatedAt = new Date().toISOString();
+    this.scheduleSessionSave();
     this.broadcast({ type: "step.active", activeStepIndex: index, liveFollow: session.liveFollow });
-    if (session.steps[index]?.narrator.source === "heuristic") {
-      this.queueNarration(session, index);
-    }
+    this.prefetchNarration(session);
   }
 
   follow(enabled: boolean): void {
@@ -555,10 +823,10 @@ export class WorkbenchState {
     this.pendingTurnAnchor = false;
     session.liveFollow = enabled;
     if (enabled) session.activeStepIndex = session.steps.length - 1;
+    session.updatedAt = new Date().toISOString();
+    this.scheduleSessionSave();
     this.broadcast({ type: "step.active", activeStepIndex: session.activeStepIndex, liveFollow: enabled });
-    if (enabled && session.activeStepIndex >= 0 && session.steps[session.activeStepIndex]?.narrator.source === "heuristic") {
-      this.queueNarration(session, session.activeStepIndex);
-    }
+    this.prefetchNarration(session);
   }
 
   private narratorInput(session: TourSession, step: TourStep): NarratorInput {
@@ -571,13 +839,41 @@ export class WorkbenchState {
   }
 
   private queueNarration(session: TourSession, index: number): void {
-    if (!this.config.narrator.enabled || !this.config.narrator.model) return;
-    if (this.queuedNarrations.has(index)) return;
-    this.queuedNarrations.add(index);
+    if (this.closing || this.archiving || !this.config.narrator.enabled || !this.config.narrator.model
+      || session.steps[index]?.narrator.source !== "heuristic" || this.activeNarrations.has(index)) return;
+    this.pendingNarrations.add(index);
+  }
+
+  private prefetchNarration(session: TourSession): void {
+    const index = session.activeStepIndex;
+    if (index >= 0) {
+      this.queueNarration(session, index);
+      this.queueNarration(session, index + 1);
+    }
+    this.pumpNarrations(session);
+  }
+
+  private pumpNarrations(session: TourSession): void {
+    if (this.session !== session || this.closing) return;
     const signal = this.narrationAbort.signal;
-    this.narrationQueue = this.narrationQueue.then(async () => {
-      if (!signal.aborted) await this.narrate(session, index, signal);
-    }).catch(() => undefined);
+    while (this.activeNarrations.size < this.narrationConcurrency && this.pendingNarrations.size) {
+      const selected = session.activeStepIndex;
+      let next = [selected, selected + 1, selected + 2].find((index) => this.pendingNarrations.has(index));
+      if (next === undefined) {
+        let minimum = Infinity;
+        for (const index of this.pendingNarrations) minimum = Math.min(minimum, index);
+        next = minimum;
+      }
+      const index = next;
+      this.pendingNarrations.delete(index);
+      if (session.steps[index]?.narrator.source !== "heuristic") continue;
+      this.activeNarrations.add(index);
+      void this.narrate(session, index, signal).catch(() => undefined).finally(() => {
+        if (signal.aborted || this.session !== session) return;
+        this.activeNarrations.delete(index);
+        this.pumpNarrations(session);
+      });
+    }
   }
 
   async narrate(session: TourSession, index: number, signal: AbortSignal = this.narrationAbort.signal): Promise<void> {
@@ -592,8 +888,15 @@ export class WorkbenchState {
       : this.narrator.narrateInstant(input);
     if (signal.aborted || this.session !== session) return;
     step.narrator = narrator;
+    session.updatedAt = new Date().toISOString();
+    this.scheduleSessionSave();
     this.broadcast({ type: "step.narrated", stepIndex: index, narrator });
   }
 
-  close(): void { this.cancel(); }
+  async close(): Promise<void> {
+    this.closing = true;
+    this.cancel();
+    await this.sessionTransition;
+    await this.flushSession();
+  }
 }

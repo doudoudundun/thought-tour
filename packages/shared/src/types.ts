@@ -238,6 +238,19 @@ export interface TourSession {
   narratorMessages?: ChatMessage[];
 }
 
+export interface SavedSessionSummary {
+  id: string;
+  title: string;
+  task: string;
+  repoRoot: string;
+  sourceKind: TourSourceKind;
+  status: TourSessionStatus;
+  actorModel?: string;
+  stepCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type ReasoningEffort =
   | "off"
   | "low"
@@ -391,6 +404,13 @@ export type ServerWsEvent =
       type: "chat.message";
       channel: ChatChannel;
       message: ChatMessage;
+    }
+  | {
+      type: "chat.delta";
+      channel: ChatChannel;
+      messageId: string;
+      contentDelta?: string;
+      reasoningDelta?: string;
     }
   | {
       type: "session.dossier";

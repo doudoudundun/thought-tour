@@ -1,16 +1,19 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import {
   Brain,
   Check,
   ChevronLeft,
   ChevronRight,
   Copy,
+  Download,
   Eye,
   FileCode2,
   Flame,
   HelpCircle,
   MessageSquare,
+  Pause,
   PencilLine,
+  Play,
   Radio,
   Search,
   Sparkles,
@@ -18,6 +21,13 @@ import {
   X
 } from "lucide-react";
 import type { StepActionKind, TourSession, TourStep } from "@thought-tour/shared";
+import { downloadTourMarkdown } from "../lib/exportTour.js";
+
+const AUTOPLAY_SPEEDS = [
+  { label: "2s", ms: 2000 },
+  { label: "3.5s", ms: 3500 },
+  { label: "5s", ms: 5000 }
+] as const;
 
 interface GuideDockProps {
   session: TourSession | null;
@@ -84,18 +94,73 @@ export function GuideDock({
 }: GuideDockProps) {
   const [renarrating, setRenarrating] = useState(false);
   const [copiedStep, setCopiedStep] = useState<string | null>(null);
+  const [autoPlaying, setAutoPlaying] = useState(false);
+  const [speedIndex, setSpeedIndex] = useState(1);
 
   const steps = session?.steps ?? [];
   const activeIndex = session?.activeStepIndex ?? 0;
   const remainingSteps = Math.max(0, steps.length - 1 - activeIndex);
   const isStreaming = session?.status === "running" || session?.status === "watching";
+  const speed = AUTOPLAY_SPEEDS[speedIndex] ?? AUTOPLAY_SPEEDS[1];
   const prevIndexRef = useRef<number>(activeIndex);
   const stepDirection: "forward" | "backward" =
     activeIndex < prevIndexRef.current ? "backward" : "forward";
+  const onNextRef = useRef(onNext);
+  onNextRef.current = onNext;
 
   useEffect(() => {
     prevIndexRef.current = activeIndex;
   }, [activeIndex]);
+
+  useEffect(() => {
+    setAutoPlaying(false);
+  }, [session?.id]);
+
+  useEffect(() => {
+    if (!autoPlaying) return;
+    if (steps.length <= 1 || popover !== "none" || activeIndex >= steps.length - 1) {
+      setAutoPlaying(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      onNextRef.current();
+    }, speed.ms);
+    return () => clearTimeout(timer);
+  }, [activeIndex, autoPlaying, popover, speed.ms, steps.length]);
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing) {
+        return;
+      }
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        setAutoPlaying(false);
+        return;
+      }
+      if (e.code === "Space" && steps.length > 1) {
+        const target = e.target as HTMLElement | null;
+        if (
+          target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.tagName === "BUTTON" ||
+            target.tagName === "A" ||
+            target.isContentEditable)
+        ) {
+          return;
+        }
+        e.preventDefault();
+        setAutoPlaying((playing) => {
+          if (playing) return false;
+          if (activeIndex >= steps.length - 1) onSelect(0);
+          return true;
+        });
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeIndex, onSelect, steps.length]);
 
   useEffect(() => {
     if (popover === "none") return;
@@ -109,8 +174,22 @@ export function GuideDock({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onSetPopover, popover]);
 
-  const togglePopover = (next: Exclude<GuidePopover, "none">) => onSetPopover(popover === next ? "none" : next);
+  const togglePopover = (next: Exclude<GuidePopover, "none">) => {
+    setAutoPlaying(false);
+    onSetPopover(popover === next ? "none" : next);
+  };
   const closePopover = () => onSetPopover("none");
+
+  const handleToggleAutoPlay = () => {
+    if (steps.length <= 1) return;
+    if (autoPlaying) {
+      setAutoPlaying(false);
+      return;
+    }
+    if (popover !== "none") onSetPopover("none");
+    if (activeIndex >= steps.length - 1) onSelect(0);
+    setAutoPlaying(true);
+  };
 
   const handleRenarrate = async () => {
     if (!activeStep || renarrating) return;
@@ -147,14 +226,27 @@ export function GuideDock({
             <>
               <div className="guide-popover-head">
                 <span>全部思考步骤 ({steps.length})</span>
-                <button
-                  type="button"
-                  className="btn-icon"
-                  onClick={closePopover}
-                  aria-label="关闭"
-                >
-                  <X size={13} />
-                </button>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  {session && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => downloadTourMarkdown(session)}
+                      title="导出当前完整导览报告 (.md)"
+                    >
+                      <Download size={12} />
+                      <span>导出 .md</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-icon"
+                    onClick={closePopover}
+                    aria-label="关闭"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
               </div>
               <div className="guide-step-list">
                 {steps.map((step, idx) => {
@@ -165,6 +257,7 @@ export function GuideDock({
                       className={`guide-step-row ${idx === activeIndex ? "active" : ""}`}
                       aria-current={idx === activeIndex ? "step" : undefined}
                       onClick={() => {
+                        setAutoPlaying(false);
                         onSelect(idx);
                         closePopover();
                       }}
@@ -390,20 +483,31 @@ export function GuideDock({
       <section className="guide-card" aria-label="当前步骤精讲卡片">
         {steps.length > 0 && (
           <div className="guide-progress-strip" aria-label="步骤进度条">
-            {steps.map((s, idx) => (
-              <button
-                key={s.id}
-                type="button"
-                className={`guide-progress-seg ${
-                  idx === activeIndex ? "active" : idx < activeIndex ? "visited" : ""
-                }`}
-                onClick={() => onSelect(idx)}
-                title={`#${idx + 1} ${s.narrator?.title || s.toolSummary}`}
-                aria-label={`跳转到第 ${idx + 1} 步`}
-                aria-current={idx === activeIndex ? "step" : undefined}
-                tabIndex={-1}
-              />
-            ))}
+            {steps.map((s, idx) => {
+              const isAutoSeg = autoPlaying && idx === activeIndex && idx < steps.length - 1;
+              return (
+                <button
+                  key={isAutoSeg ? `${s.id}-auto-${speed.ms}` : s.id}
+                  type="button"
+                  style={
+                    isAutoSeg
+                      ? ({ "--autoplay-ms": `${speed.ms}ms` } as CSSProperties)
+                      : undefined
+                  }
+                  className={`guide-progress-seg ${
+                    idx === activeIndex ? "active" : idx < activeIndex ? "visited" : ""
+                  }${isAutoSeg ? " is-autoplay" : ""}`}
+                  onClick={() => {
+                    setAutoPlaying(false);
+                    onSelect(idx);
+                  }}
+                  title={`#${idx + 1} ${s.narrator?.title || s.toolSummary}`}
+                  aria-label={`跳转到第 ${idx + 1} 步`}
+                  aria-current={idx === activeIndex ? "step" : undefined}
+                  tabIndex={-1}
+                />
+              );
+            })}
           </div>
         )}
 
@@ -426,11 +530,38 @@ export function GuideDock({
             </div>
 
             <div className="guide-stepper">
+              {steps.length > 1 && (
+                <>
+                  <button
+                    type="button"
+                    className={`btn btn-sm guide-autoplay-btn${autoPlaying ? " active" : ""}`}
+                    onClick={handleToggleAutoPlay}
+                    aria-pressed={autoPlaying}
+                    title={autoPlaying ? "暂停自动导览 (Space)" : "自动播放导览步骤 (Space)"}
+                    aria-label={autoPlaying ? "暂停自动播放" : "开始自动播放"}
+                  >
+                    {autoPlaying ? <Pause size={13} /> : <Play size={13} />}
+                  </button>
+                  {autoPlaying && (
+                    <button
+                      type="button"
+                      className="btn btn-sm guide-speed-btn"
+                      onClick={() => setSpeedIndex((i) => (i + 1) % AUTOPLAY_SPEEDS.length)}
+                      title="切换自动播放间隔"
+                    >
+                      {speed.label}
+                    </button>
+                  )}
+                </>
+              )}
               <button
                 type="button"
                 className="btn btn-sm"
                 disabled={activeIndex <= 0}
-                onClick={onPrev}
+                onClick={() => {
+                  setAutoPlaying(false);
+                  onPrev();
+                }}
                 title="上一步 (←)"
                 aria-label="上一步"
               >
@@ -452,7 +583,10 @@ export function GuideDock({
                 type="button"
                 className={`btn btn-sm btn-primary guide-next-btn${remainingSteps > 0 ? " has-more" : ""}`}
                 disabled={activeIndex >= steps.length - 1}
-                onClick={onNext}
+                onClick={() => {
+                  setAutoPlaying(false);
+                  onNext();
+                }}
                 title="下一步 (→)"
                 aria-label="下一步"
               >

@@ -11,6 +11,7 @@ export interface NarratorChatInput {
   currentFile?: { relPath: string; startLine: number; focusLine?: number; content: string };
   history?: readonly ChatMessage[];
   language?: "zh" | "en";
+  onDelta?: (textDelta: string) => void;
 }
 
 export interface NarratorChatReply {
@@ -105,7 +106,7 @@ export async function answerNarratorQuestion(
       ...(input.history ?? []).filter((message) => message.status !== "pending" && message.status !== "error").slice(-10)
         .map((message) => ({ role: message.role, content: message.content.slice(0, 2_000) })),
       { role: "user", content: JSON.stringify({ question: input.question.slice(0, 8_000), context }) }
-    ], signal);
+    ], signal, input.onDelta);
     const content = raw && stripThinkBlocks(raw).slice(0, 12_000);
     return content && !signal?.aborted ? { content, source: "llm", model: config.model } : fallback;
   } catch {

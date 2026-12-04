@@ -8,6 +8,7 @@ import {
   generateLlmNarratorNote, loadDissectionSkills, parseNarratorJson, resolveDissectionSkill, synthesizeSessionDossier,
   type NarratorInput, type NarratorLlmConfig
 } from "./index.js";
+import { requestNarratorText } from "./model.js";
 
 const input: NarratorInput = {
   task: "Understand the store", stepIndex: 0, phase: "read", actionKind: "read",
@@ -39,6 +40,40 @@ afterEach(() => {
 });
 
 describe("narrator", () => {
+  it.each(["openai-completions", "openai-responses"] as const)(
+    "streams %s without leaking fragmented think blocks",
+    async (apiStyle) => {
+      const fragments = [" <th", "ink>hidden 你好</TH", "INK>  Visible", " <t", "hink>also hidden</think>", " 资料 ", "<think>unfinished"];
+      const events = fragments.map((delta) => apiStyle === "openai-responses"
+        ? { type: "response.output_text.delta", delta }
+        : { choices: [{ delta: { content: delta } }] });
+      const bytes = Buffer.from(events.map((event) => "data: " + JSON.stringify(event) + "\r\n\r\n").join("") + "data: [DONE]\r\n\r\n");
+      const fetchMock = vi.fn(async () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (let i = 0; i < bytes.length; i += 5) controller.enqueue(bytes.subarray(i, i + 5));
+          controller.close();
+        }
+      }), { headers: { "Content-Type": "TEXT/EVENT-STREAM; charset=utf-8" } }));
+      vi.stubGlobal("fetch", fetchMock);
+      const streamed: string[] = [];
+      const endpoint = { ...config, apiStyle };
+      const onDelta = (fragment: string) => streamed.push(fragment);
+      if (apiStyle === "openai-completions") {
+        const reply = await requestNarratorText(endpoint, [{ role: "user", content: "Explain the loader" }], undefined, onDelta);
+        expect(reply).toBe("Visible  资料");
+      } else {
+        const skill = resolveDissectionSkill(await loadDissectionSkills());
+        const reply = await answerNarratorQuestion({ question: "Explain the loader", skill, onDelta }, endpoint);
+        expect(reply).toMatchObject({ content: "Visible  资料", source: "llm" });
+      }
+      expect(streamed.join("")).toBe("Visible  资料");
+      expect(streamed).toHaveLength(2);
+      expect(fetchMock).toHaveBeenCalledWith(expect.any(URL), expect.objectContaining({
+        body: expect.stringContaining('"stream":true')
+      }));
+    }
+  );
+
   it("grounds search, read, and edit hints in the step", () => {
     const grep = generateHeuristicNarratorNote({
       ...input, phase: "search", actionKind: "grep",
@@ -117,6 +152,33 @@ describe("narrator", () => {
 });
 
 describe("dissection skills and session intent", () => {
+  it("loads workspace overrides after global skills and reloads changes in ordered extra directories", async () => {
+    const root = await mkdtemp(join(tmpdir(), "thought-tour-skills-"));
+    try {
+      const global = join(root, "global");
+      const local = join(root, "local");
+      const extra = join(root, "extra");
+      await Promise.all([mkdir(global), mkdir(local), mkdir(extra)]);
+      const skill = (name: string, id = "intent-dissector") =>
+        ["---", "id: " + id, "name: " + name, "description: A fixture skill", "---", name + " instructions"].join("\n");
+      await writeFile(join(global, "intent.md"), skill("Global"));
+      await writeFile(join(local, "intent.md"), skill("Local"));
+      await writeFile(join(extra, "intent.md"), skill("Extra"));
+      await writeFile(join(extra, "oversized.md"), skill("Oversized", "oversized") + "x".repeat(64 * 1024));
+      await symlink(join(global, "intent.md"), join(extra, "00-linked.md"));
+      expect(resolveDissectionSkill(await loadDissectionSkills(global))).toMatchObject({ name: "Global" });
+      const skills = await loadDissectionSkills(global, [local, extra]);
+      expect(resolveDissectionSkill(skills)).toMatchObject({ name: "Extra", filePath: join(extra, "intent.md") });
+      expect(skills.some(({ id }) => id === "oversized")).toBe(false);
+      await writeFile(join(extra, "intent.md"), skill("Updated"));
+      expect(resolveDissectionSkill(await loadDissectionSkills(global, [local, extra]))).toMatchObject({
+        name: "Updated", instructions: "Updated instructions"
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("loads Markdown frontmatter, overlays built-ins and rejects symlinks and non-files", async () => {
     const root = await mkdtemp(join(tmpdir(), "thought-tour-skills-"));
     try {

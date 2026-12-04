@@ -33,6 +33,10 @@ const TOOL_DEFINITIONS = [
     parameters: { type: "object", properties: { path: string } } },
   { name: "search_code", description: "Search for literal text in repository files.",
     parameters: { type: "object", properties: { query: string, path: string, limit: integer }, required: ["query"] } },
+  { name: "find_symbol", description: "Find definitions in the scanned code graph by symbol name.",
+    parameters: { type: "object", properties: { name: string, path: string, limit: integer }, required: ["name"] } },
+  { name: "git_diff", description: "Read the repository diff, optionally for a revision or range and a relative path.",
+    parameters: { type: "object", properties: { ref: string, path: string } } },
   { name: "read_file", description: "Read a bounded line range in a repository-relative file.",
     parameters: { type: "object", properties: { path: string, startLine: integer, limit: integer }, required: ["path"] } },
   { name: "inspect_dependencies", description: "Show imports and files potentially affected by a change.",
@@ -45,6 +49,170 @@ export interface OpenCotTaskOptions extends TaskBase {
   endpoint: Endpoint;
   maxSteps?: number;
   redact?: (text: string) => string;
+  onDelta?: (delta: { reasoningDelta?: string; textDelta?: string }) => void;
+}
+
+type EmitDelta = NonNullable<OpenCotTaskOptions["onDelta"]>;
+
+async function* streamEvents(body: ReadableStream<Uint8Array>): AsyncGenerator<Data> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      buffer += done ? decoder.decode() + "\n\n" : decoder.decode(value, { stream: true });
+      let boundary: RegExpExecArray | null;
+      while ((boundary = /\r?\n\r?\n/.exec(buffer))) {
+        const lines = buffer.slice(0, boundary.index).split(/\r?\n/);
+        buffer = buffer.slice(boundary.index + boundary[0].length);
+        const data = lines.filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, "")).join("\n");
+        if (!data.trim()) continue;
+        if (data.trim() === "[DONE]") return;
+        const event = object(JSON.parse(data));
+        yield { type: lines.find((line) => line.startsWith("event:"))?.slice(6).trim(), ...event };
+      }
+      if (done) return;
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
+// Retain incomplete tag prefixes so tags and their bodies can span provider deltas.
+function routeThinkText(emit: EmitDelta) {
+  let pending = "";
+  let thinking = false;
+  function push(text: string, final = false) {
+    pending += text;
+    for (;;) {
+      const match = /<\/?think>/i.exec(pending);
+      let end = match?.index ?? pending.length;
+      if (!match && !final) {
+        const prefixAt = pending.lastIndexOf("<");
+        if (prefixAt >= 0) {
+          const suffix = pending.slice(prefixAt).toLowerCase();
+          if ("<think>".startsWith(suffix) || "</think>".startsWith(suffix)) end = prefixAt;
+        }
+      }
+      const value = pending.slice(0, end);
+      if (value) emit(thinking ? { reasoningDelta: value } : { textDelta: value });
+      if (!match) {
+        pending = pending.slice(end);
+        return;
+      }
+      thinking = match[0][1] !== "/";
+      pending = pending.slice(end + match[0].length);
+    }
+  }
+  return push;
+}
+
+async function streamCompletions(events: AsyncIterable<Data>, emit: EmitDelta): Promise<Data> {
+  const message: Data = {};
+  const toolCalls = new Map<number, Data>();
+  const routeText = routeThinkText(emit);
+  for await (const event of events) {
+    if (event.error) throw new Error("Actor endpoint reported a streaming error");
+    const firstChoice = Array.isArray(event.choices) ? object(event.choices[0]) : {};
+    const delta = object(firstChoice.delta);
+    for (const key of ["reasoning_content", "reasoning", "content"]) {
+      const value = stringValue(delta[key]);
+      if (value) message[key] = stringValue(message[key]) + value;
+    }
+    const reasoning = stringValue(delta.reasoning_content) || stringValue(delta.reasoning);
+    if (reasoning) emit({ reasoningDelta: reasoning });
+    routeText(stringValue(delta.content));
+    for (const value of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
+      const { index, id, type, function: fragment } = object(value);
+      const callIndex = typeof index === "number" ? index : 0;
+      const call = toolCalls.get(callIndex) ?? { type: "function" };
+      const fn = object(call.function);
+      if (typeof id === "string" && id !== call.id) call.id = stringValue(call.id) + id;
+      if (typeof type === "string") call.type = type;
+      for (const key of ["name", "arguments"]) {
+        const part = object(fragment)[key];
+        if (typeof part === "string") fn[key] = stringValue(fn[key]) + part;
+      }
+      call.function = fn;
+      toolCalls.set(callIndex, call);
+    }
+  }
+  routeText("", true);
+  message.tool_calls = [...toolCalls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call);
+  return { choices: [{ message }] };
+}
+
+async function streamResponses(events: AsyncIterable<Data>, emit: EmitDelta): Promise<Data> {
+  const items = new Map<number, Data>();
+  const itemIndexes = new Map<string, number>();
+  const text = new Map<number, string>();
+  const reasoning = new Map<number, string>();
+  let lastIndex = -1;
+  let completed: Data | undefined;
+  const routeText = routeThinkText(emit);
+  for await (const event of events) {
+    const { type } = event;
+    if (event.error || type === "error" || type === "response.failed") throw new Error("Actor endpoint reported a streaming error");
+    if (type === "response.completed") {
+      completed = object(event.response);
+      break;
+    }
+    const item = object(event.item);
+    const itemId = event.item_id ?? item.id;
+    const match = typeof itemId === "string" ? itemIndexes.get(itemId) : undefined;
+    const adding = type === "response.output_item.added" || (type === "response.output_item.done" && itemId !== undefined);
+    const index = typeof event.output_index === "number" ? event.output_index : match ?? Math.max(0, adding ? lastIndex + 1 : lastIndex);
+    if (typeof itemId === "string") itemIndexes.set(itemId, index);
+    lastIndex = Math.max(lastIndex, index);
+    const delta = stringValue(event.delta);
+    switch (type) {
+      case "response.output_item.added":
+      case "response.output_item.done": {
+        const previous = items.get(index);
+        const merged = { ...previous, ...item };
+        if (previous?.arguments && !item.arguments) merged.arguments = previous.arguments;
+        items.set(index, merged);
+        break;
+      }
+      case "response.function_call_arguments.delta":
+      case "response.function_call_arguments.done": {
+        const call = items.get(index) ?? { type: "function_call", id: itemId, call_id: event.call_id, name: event.name };
+        call.arguments = typeof event.arguments === "string" ? event.arguments : stringValue(call.arguments) + delta;
+        items.set(index, call);
+        break;
+      }
+      case "response.output_text.delta":
+        text.set(index, (text.get(index) ?? "") + delta);
+        routeText(delta);
+        break;
+      case "response.reasoning_summary_text.delta":
+      case "response.reasoning.delta":
+        reasoning.set(index, (reasoning.get(index) ?? "") + delta);
+        if (delta) emit({ reasoningDelta: delta });
+        break;
+    }
+  }
+  routeText("", true);
+  if (Array.isArray(completed?.output) && completed.output.length) return completed;
+
+  const output = [...new Set([...items.keys(), ...text.keys(), ...reasoning.keys()])].sort((a, b) => a - b).flatMap((index) => {
+    const item = items.get(index);
+    const result: Data[] = item ? [item] : [];
+    if (text.has(index)) {
+      const content = [{ type: "output_text", text: text.get(index) }];
+      if (!item || item.type !== "message") result.push({ type: "message", role: "assistant", content });
+      else if (!Array.isArray(item.content) || !item.content.length) item.content = content;
+    }
+    if (reasoning.has(index)) {
+      const summary = [{ type: "summary_text", text: reasoning.get(index) }];
+      if (!item || item.type !== "reasoning") result.push({ type: "reasoning", summary });
+      else if (!Array.isArray(item.summary) || !item.summary.length) item.summary = summary;
+    }
+    return result;
+  });
+  return { output };
 }
 
 function requestUrl(baseUrl: string, responses: boolean): URL {
@@ -95,21 +263,25 @@ export async function runOpenCotTask(input: OpenCotTaskOptions): Promise<TourSte
           reasoning_effort: effort };
     const response = await fetch(url, {
       method: "POST", headers, redirect: "error", signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-      body: JSON.stringify({ model: endpoint.model, ...body })
+      body: JSON.stringify({ model: endpoint.model, ...body, stream: input.onDelta ? true : undefined })
     });
     if (!response.ok) {
       await response.body?.cancel();
       throw new Error("Actor endpoint rejected the request (HTTP " + response.status + ")");
     }
-    const raw = object(await response.json());
+    const isStream = response.body && response.headers.get("content-type")?.toLowerCase().includes("text/event-stream");
+    const readStream = responses ? streamResponses : streamCompletions;
+    const raw = isStream && response.body
+      ? await readStream(streamEvents(response.body), input.onDelta ?? (() => undefined))
+      : object(await response.json());
     const firstChoice = Array.isArray(raw.choices) ? object(raw.choices[0]) : {};
     const message = object(firstChoice.message);
     const output = Array.isArray(raw.output) ? raw.output.map(object) : [];
     const outputText = output.filter((item) => item.type === "message" && Array.isArray(item.content))
       .flatMap((item) => item.content as unknown[]).map(object)
       .filter((part) => part.type === "output_text").map((part) => part.text);
-    const summary = output.filter((item) => item.type === "reasoning" && Array.isArray(item.summary))
-      .flatMap((item) => item.summary as unknown[]);
+    const summary = output.filter((item) => item.type === "reasoning")
+      .flatMap((item) => Array.isArray(item.summary) && item.summary.length ? item.summary : Array.isArray(item.content) ? item.content : []);
     const extracted = extractReasoningAndText(responses ? { content: outputText, reasoning: summary } : message);
     const calls = responses ? output.filter((item) => item.type === "function_call")
       : Array.isArray(message.tool_calls) ? message.tool_calls.map(object) : [];

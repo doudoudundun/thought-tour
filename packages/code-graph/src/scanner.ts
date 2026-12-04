@@ -56,6 +56,7 @@ const BINARY_EXTENSIONS = new Set([
   ".mp4", ".webm", ".mov", ".avi", ".m4a"
 ]);
 const SCANNER_SKIPPED_EXTENSIONS = new Set([".svg", ".map", ".lock"]);
+const MANIFEST = /(?:^|\/)(?:package\.json|go\.mod|[tj]sconfig[^/]*\.json)$/;
 
 const MAX_FILE_BYTES = 512 * 1024;
 const DEFAULT_MAX_FILES = 300;
@@ -201,7 +202,7 @@ export async function scanRepositoryFiles(
 
       const relPath = toPosixPath(relative(repoRoot, absPath));
       const language = detectLanguage(relPath);
-      if (!isSourceLanguage(language) && entry.name !== "package.json" && entry.name !== "go.mod" && language !== "markdown") {
+      if (!isSourceLanguage(language) && !MANIFEST.test(relPath) && language !== "markdown") {
         continue;
       }
 
@@ -225,7 +226,7 @@ export async function scanRepositoryFiles(
   const files: ScannedFile[] = [];
   const manifests: ScannedFile[] = [];
   for (const candidate of selected) {
-    const manifest = /(?:^|\/)(?:package\.json|go\.mod)$/.test(candidate.relPath);
+    const manifest = MANIFEST.test(candidate.relPath);
     if (files.length >= limit && !manifest) continue;
     try {
       const info = await lstat(candidate.absPath);

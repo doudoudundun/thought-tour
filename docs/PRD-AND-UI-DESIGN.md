@@ -100,3 +100,23 @@ ThoughtTour 独立扩展（[apps/vscode-extension](/Users/chengzi/Code/GitHub/th
    - **节点与域平滑位移**：模块域容器与节点卡片通过 CSS `transform` 过渡滑向新坐标，消除排版硬跳；
    - **底部精讲卡方向感入场**：前进（左滑入）与回退（右滑入）按方向轻量位移动画，仅刷新文案区而不重挂载步进按钮与菜单；
    - **无障碍动效降级**：在 `@media (prefers-reduced-motion: reduce)` 下自动停用位移脉冲、光束彗星与到达波纹。
+
+---
+
+## P0–P2 深度体验与性能升级（SSE 流式 · 并发解说 · 持久化 · 工具增强）
+
+1. **双通道真流式输出（`chat.delta`）**
+   - `open-cot-runner.ts` 与 `packages/narrator/src/model.ts` 支持 `stream: true` 增量 SSE 解析（兼容 OpenAI Chat Completions 与 Responses API），并保留对非流式 JSON 响应的自动回退；服务端按约 60ms 节流并通过跨片段脱敏向 WebSocket 推送 `chat.delta`，在最终 `chat.message` 送达前强制刷空；
+   - 干活模型等待期在聊天气泡内实时滚动呈现推理草稿（`.chat-stream-thinking`），完结后自动折叠；拆解助手流式返回带闪烁光标的增量文本与未闭合代码块高亮。
+2. **优先级并发解说队列与性能缓存**
+   - `WorkbenchState` 将串行解说升级为优先队列并发池（默认并发 2，可配置 1–4）：永远优先精讲 `activeStepIndex` 及其后继 `activeStepIndex + 1` 预取，点击「下一步」几乎零等待；
+   - `listWorkspaceFiles` 改为只校验路径边界 + 读取前 4KB 二进制探针（复用图内文件行数，避免整库整文件 UTF-8 解码），配合 `WorkbenchState` 5 秒提供商缓存与工作区文件清单缓存（`repoRoot::scannedAt`）。
+3. **富文本聊天气泡、Web 划词直问与虚拟化代码窗**
+   - `apps/web/src/lib/chatMarkdown.ts` 为聊天面板接入围栏代码块零依赖语法高亮、复制按钮，以及与仓库真实文件列表校验的 `path:line` / `#N` 可点击直跳链接；
+   - `CodeViewer` 对超过 400 行的源码启用定高（`22px`）虚拟滚动与分词 LRU 缓存（24 份），新增顶栏 **符号大纲（`符号 (N)`）** 快跳下拉，并对齐 VS Code 端提供 **Web 划词浮钮「问拆解助手」**。
+4. **自动导览播放与会话历史持久化 / 导出**
+   - `GuideDock` 新增 `▶ / ⏸` 自动播放与速度切换（`2s / 3.5s / 5s`、`Space` 快捷键），顶部进度条同步匀速扫光进度，并在任何手动步进/弹窗或到达末步时自动暂停；
+   - 后端通过 [session-history.ts](/Users/chengzi/Code/GitHub/thought-tour/apps/server/src/session-history.ts) 自动脱敏保存最近 30 条非空会话至 `~/.thought-tour/sessions`（`0600` 权限），暴露 `GET /api/sessions`、`POST /api/sessions/:id/load`、`DELETE /api/sessions/:id`；前端「历史导览与 DSH 会话」抽屉提供 **已保存导览** 回放/删除与一键 **导出 Markdown（`.md`）**。
+5. **图谱解析加深与探索工具增强**
+   - `packages/code-graph/src/analyzer.ts` 读取最近外层 `tsconfig.json` / `jsconfig.json` 的 `baseUrl` 与 `paths` 通配符别名并解析跨文件导入；
+   - `open-cot-runner.ts` / `repository-tools.ts` 新增符号定位 `find_symbol` 与严格校验参数并过滤敏感路径的只读 `git_diff` 工具；`packages/narrator/src/skills.ts` 支持 `<repoRoot>/.thought-tour/skills/*.md` 仓库级剧本热重载覆盖。

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { tokenizeDocument, type SyntaxToken } from "./syntaxHighlight.js";
+import { tokenizeDocument, tokenizeDocumentCached, type SyntaxToken } from "./syntaxHighlight.js";
 
 function pairs(tokens: SyntaxToken[]) {
   return tokens.filter((t) => t.kind !== "plain").map((t) => `${t.kind}:${t.text}`);
@@ -115,5 +115,12 @@ describe("syntaxHighlight tokenizer", () => {
     expect(pairs(mdLines[0])).toEqual(["kw:# Heading"]);
     expect(pairs(mdLines[1])).toEqual(["str:`foo()`"]);
     expect(pairs(mdLines[3])).toEqual(["str:const x = 1"]);
+  });
+
+  it("caches tokenized lines across repeated calls", () => {
+    const src = "export const cached = 42;";
+    const first = tokenizeDocumentCached(src, "typescript");
+    const second = tokenizeDocumentCached(src, "typescript");
+    expect(second).toBe(first);
   });
 });

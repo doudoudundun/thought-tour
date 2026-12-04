@@ -1,9 +1,13 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
   Brain,
+  Check,
   ChevronRight,
   Columns2,
   Compass,
+  Copy,
+  Download,
+  FileCode2,
   Play,
   Plus,
   RefreshCw,
@@ -18,10 +22,14 @@ import type {
   ChatChannel,
   ChatMessage,
   DissectionSkillSummary,
+  LanguageKind,
   SessionDossier,
   TourSession,
   TourStep
 } from "@thought-tour/shared";
+import { parseChatMarkdown, type ChatMdInline } from "../lib/chatMarkdown.js";
+import { downloadTourMarkdown } from "../lib/exportTour.js";
+import { tokenizeDocumentCached } from "../lib/syntaxHighlight.js";
 
 export type ChatLayoutMode = "tabs" | "split";
 
@@ -34,6 +42,7 @@ interface ChatPanelProps {
   activeStep: TourStep | null;
   displayedFile: string | null;
   inspectedLine: number | null;
+  knownFiles?: ReadonlySet<string>;
   hasGraph: boolean;
   actorModelName?: string;
   narratorModelName?: string;
@@ -61,53 +70,204 @@ function basename(path?: string | null): string {
   return idx >= 0 ? path.slice(idx + 1) : path;
 }
 
-function renderInlineFormatting(line: string): ReactNode {
-  const parts = line.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
-  return parts.map((part, idx) => {
-    if (!part) return null;
-    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
-      return (
-        <code key={idx} className="chat-inline-code">
-          {part.slice(1, -1)}
+function CodeFenceBlock({
+  code,
+  language,
+  rawLang,
+  closed
+}: {
+  code: string;
+  language: LanguageKind;
+  rawLang: string;
+  closed: boolean;
+}) {
+  const [copied, setCopied] = useState(false);
+  const lines = tokenizeDocumentCached(code, language);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  return (
+    <div className="chat-code-block">
+      <div className="chat-code-head">
+        <span className="chat-code-lang">
+          {rawLang}
+          {!closed && <span className="chat-code-streaming">· 输出中</span>}
+        </span>
+        <button
+          type="button"
+          className="chat-code-copy"
+          onClick={() => void handleCopy()}
+          title="复制代码"
+        >
+          {copied ? <Check size={11} /> : <Copy size={11} />}
+          <span>{copied ? "已复制" : "复制"}</span>
+        </button>
+      </div>
+      <pre className="chat-code-pre">
+        <code>
+          {lines.map((tokens, idx) => (
+            <div key={idx} className="chat-code-line">
+              {tokens.length === 0
+                ? " "
+                : tokens.map((tok, tokIdx) =>
+                    tok.kind === "plain" ? (
+                      tok.text
+                    ) : (
+                      <span key={tokIdx} className={`tok-${tok.kind}`}>
+                        {tok.text}
+                      </span>
+                    )
+                  )}
+            </div>
+          ))}
         </code>
-      );
+      </pre>
+    </div>
+  );
+}
+
+function renderInlines(
+  inlines: ChatMdInline[],
+  onInspectFile: (relPath: string, line?: number) => void,
+  onSelectStep: (stepIndex: number) => void
+): ReactNode {
+  return inlines.map((item, idx) => {
+    switch (item.type) {
+      case "bold":
+        return <strong key={idx}>{item.text}</strong>;
+      case "code":
+        return (
+          <code key={idx} className="chat-inline-code">
+            {item.text}
+          </code>
+        );
+      case "fileRef":
+        return (
+          <button
+            key={idx}
+            type="button"
+            className={`chat-file-link${item.inCode ? " is-code" : ""}`}
+            onClick={() => onInspectFile(item.relPath, item.line)}
+            title={`跳转到 ${item.relPath}${item.line ? `:${item.line}` : ""}`}
+          >
+            <FileCode2 size={11} />
+            <span>{item.label}</span>
+          </button>
+        );
+      case "stepRef":
+        return (
+          <button
+            key={idx}
+            type="button"
+            className="chat-step-ref"
+            onClick={() => onSelectStep(item.stepIndex)}
+            title={`跳转到第 ${item.stepIndex + 1} 步`}
+          >
+            {item.label}
+          </button>
+        );
+      default:
+        return <span key={idx}>{item.text}</span>;
     }
-    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
-      return <strong key={idx}>{part.slice(2, -2)}</strong>;
-    }
-    return <span key={idx}>{part}</span>;
   });
 }
 
-function renderSimpleMarkdown(content: string): ReactNode {
-  const lines = content.split(/\r?\n/);
+function StreamingThinkingBox({ reasoning }: { reasoning: string }) {
+  const preRef = useRef<HTMLPreElement>(null);
+
+  useEffect(() => {
+    const el = preRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [reasoning]);
+
+  return (
+    <div className="chat-stream-thinking">
+      <div className="chat-stream-thinking-head">
+        <Brain size={11} />
+        <span>实时思维链</span>
+      </div>
+      <pre ref={preRef}>{reasoning}</pre>
+    </div>
+  );
+}
+
+function ChatMarkdownBody({
+  content,
+  streaming,
+  knownFiles,
+  stepCount,
+  onInspectFile,
+  onSelectStep
+}: {
+  content: string;
+  streaming?: boolean;
+  knownFiles?: ReadonlySet<string>;
+  stepCount: number;
+  onInspectFile: (relPath: string, line?: number) => void;
+  onSelectStep: (stepIndex: number) => void;
+}) {
+  const blocks = parseChatMarkdown(content, { knownFiles, stepCount });
   return (
     <div className="chat-md">
-      {lines.map((line, i) => {
-        const trimmed = line.trim();
-        if (!trimmed) return <div key={i} className="chat-md-gap" />;
-        if (/^[-*•]\s+/.test(trimmed)) {
-          return (
-            <div key={i} className="chat-md-bullet">
-              <span aria-hidden="true">·</span>
-              <span>{renderInlineFormatting(trimmed.replace(/^[-*•]\s+/, ""))}</span>
-            </div>
-          );
+      {blocks.map((block, i) => {
+        const isLastText = streaming && i === blocks.length - 1 && block.type !== "code";
+        const caret = isLastText ? <span className="chat-stream-caret" aria-hidden="true" /> : null;
+        switch (block.type) {
+          case "heading":
+            return (
+              <div key={i} className={`chat-md-h is-h${block.level}`}>
+                {renderInlines(block.inlines, onInspectFile, onSelectStep)}
+                {caret}
+              </div>
+            );
+          case "code":
+            return (
+              <CodeFenceBlock
+                key={i}
+                code={block.code}
+                language={block.language}
+                rawLang={block.rawLang}
+                closed={block.closed}
+              />
+            );
+          case "bullet":
+            return (
+              <div key={i} className="chat-md-bullet">
+                <span aria-hidden="true">·</span>
+                <span>
+                  {renderInlines(block.inlines, onInspectFile, onSelectStep)}
+                  {caret}
+                </span>
+              </div>
+            );
+          case "numbered":
+            return (
+              <div key={i} className="chat-md-bullet">
+                <span className="chat-md-num">{block.num}</span>
+                <span>
+                  {renderInlines(block.inlines, onInspectFile, onSelectStep)}
+                  {caret}
+                </span>
+              </div>
+            );
+          case "hr":
+            return <hr key={i} className="chat-md-hr" />;
+          default:
+            return (
+              <p key={i} className="chat-md-p">
+                {renderInlines(block.inlines, onInspectFile, onSelectStep)}
+                {caret}
+              </p>
+            );
         }
-        if (/^\d+[.)]\s+/.test(trimmed)) {
-          const match = /^(\d+[.)])\s+(.*)$/.exec(trimmed)!;
-          return (
-            <div key={i} className="chat-md-bullet">
-              <span className="chat-md-num">{match[1]}</span>
-              <span>{renderInlineFormatting(match[2])}</span>
-            </div>
-          );
-        }
-        return (
-          <p key={i} className="chat-md-p">
-            {renderInlineFormatting(trimmed)}
-          </p>
-        );
       })}
     </div>
   );
@@ -121,6 +281,7 @@ export function ChatPanel({
   session,
   activeStep,
   displayedFile,
+  knownFiles,
   hasGraph,
   actorModelName,
   narratorModelName,
@@ -223,6 +384,7 @@ export function ChatPanel({
           <ActorBox
             session={session}
             messages={actorMessages}
+            knownFiles={knownFiles}
             hasGraph={hasGraph}
             isRunning={isRunning}
             sending={sendingActor}
@@ -230,6 +392,7 @@ export function ChatPanel({
             onSend={onSendActor}
             onStop={onStopActor}
             onSelectStep={onSelectStep}
+            onInspectFile={onInspectFile}
             onResetSession={onResetSession}
           />
         )}
@@ -239,6 +402,7 @@ export function ChatPanel({
             session={session}
             activeStep={activeStep}
             displayedFile={displayedFile}
+            knownFiles={knownFiles}
             messages={narratorMessages}
             hasGraph={hasGraph}
             skills={skills}
@@ -277,6 +441,7 @@ export function ChatPanel({
 function ActorBox({
   session,
   messages,
+  knownFiles,
   hasGraph,
   isRunning,
   sending,
@@ -284,10 +449,12 @@ function ActorBox({
   onSend,
   onStop,
   onSelectStep,
+  onInspectFile,
   onResetSession
 }: {
   session: TourSession | null;
   messages: ChatMessage[];
+  knownFiles?: ReadonlySet<string>;
   hasGraph: boolean;
   isRunning: boolean;
   sending: boolean;
@@ -295,6 +462,7 @@ function ActorBox({
   onSend: (message: string, reset?: boolean) => Promise<void>;
   onStop: () => Promise<void>;
   onSelectStep: (stepIndex: number) => void;
+  onInspectFile: (relPath: string, line?: number) => void;
   onResetSession: () => Promise<void>;
 }) {
   const [input, setInput] = useState("");
@@ -303,7 +471,12 @@ function ActorBox({
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length, messages[messages.length - 1]?.status, messages[messages.length - 1]?.content]);
+  }, [
+    messages.length,
+    messages[messages.length - 1]?.status,
+    messages[messages.length - 1]?.content,
+    messages[messages.length - 1]?.reasoning
+  ]);
 
   const submit = () => {
     const trimmed = input.trim();
@@ -360,10 +533,22 @@ function ActorBox({
                 }${msg.status === "error" ? " is-error" : ""}`}
               >
                 <div className="chat-bubble-body">
+                  {msg.status === "pending" && msg.reasoning && (
+                    <StreamingThinkingBox reasoning={msg.reasoning} />
+                  )}
                   {msg.status === "pending" && !msg.content ? (
-                    <span className="chat-typing">正在阅读代码并执行步骤…</span>
+                    <span className="chat-typing">
+                      {msg.reasoning ? "正在调用工具或归纳结论…" : "正在阅读代码并执行步骤…"}
+                    </span>
                   ) : (
-                    renderSimpleMarkdown(msg.content)
+                    <ChatMarkdownBody
+                      content={msg.content}
+                      streaming={msg.status === "pending"}
+                      knownFiles={knownFiles}
+                      stepCount={session?.steps.length ?? 0}
+                      onInspectFile={onInspectFile}
+                      onSelectStep={onSelectStep}
+                    />
                   )}
                 </div>
 
@@ -405,7 +590,7 @@ function ActorBox({
                   </div>
                 )}
 
-                {msg.reasoning && (
+                {msg.reasoning && msg.status !== "pending" && (
                   <details className="chat-reasoning-fold">
                     <summary>
                       <Brain size={11} />
@@ -468,6 +653,7 @@ function NarratorBox({
   session,
   activeStep,
   displayedFile,
+  knownFiles,
   messages,
   hasGraph,
   skills,
@@ -489,6 +675,7 @@ function NarratorBox({
   session: TourSession | null;
   activeStep: TourStep | null;
   displayedFile: string | null;
+  knownFiles?: ReadonlySet<string>;
   messages: ChatMessage[];
   hasGraph: boolean;
   skills: DissectionSkillSummary[];
@@ -520,7 +707,13 @@ function NarratorBox({
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [messages.length, pendingQuestion, sending]);
+  }, [
+    messages.length,
+    messages[messages.length - 1]?.content,
+    messages[messages.length - 1]?.status,
+    pendingQuestion,
+    sending
+  ]);
 
   const submit = () => {
     const trimmed = input.trim();
@@ -618,16 +811,29 @@ function NarratorBox({
             <span>
               会话意图解析 · {dossier?.source === "llm" ? "Skill 模型复盘" : "即时脉络解析"}
             </span>
-            <button
-              type="button"
-              className="chat-mini-btn"
-              disabled={analyzingDossier}
-              onClick={onReanalyze}
-              title="结合当前 Skill 重新解析模型全程意图"
-            >
-              <RefreshCw size={10} className={analyzingDossier ? "spin" : ""} />
-              <span>{analyzingDossier ? "解析中…" : "深度复盘"}</span>
-            </button>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+              {session && (
+                <button
+                  type="button"
+                  className="chat-mini-btn"
+                  onClick={() => downloadTourMarkdown(session)}
+                  title="导出完整导览报告为 Markdown"
+                >
+                  <Download size={10} />
+                  <span>导出</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="chat-mini-btn"
+                disabled={analyzingDossier}
+                onClick={onReanalyze}
+                title="结合当前 Skill 重新解析模型全程意图"
+              >
+                <RefreshCw size={10} className={analyzingDossier ? "spin" : ""} />
+                <span>{analyzingDossier ? "解析中…" : "深度复盘"}</span>
+              </button>
+            </div>
           </div>
           {dossier ? (
             <>
@@ -698,7 +904,14 @@ function NarratorBox({
                   {msg.status === "pending" && !msg.content ? (
                     <span className="chat-typing">正在结合上下文与剧本拆解…</span>
                   ) : (
-                    renderSimpleMarkdown(msg.content)
+                    <ChatMarkdownBody
+                      content={msg.content}
+                      streaming={msg.status === "pending"}
+                      knownFiles={knownFiles}
+                      stepCount={session?.steps.length ?? 0}
+                      onInspectFile={onInspectFile}
+                      onSelectStep={onSelectStep}
+                    />
                   )}
                 </div>
                 {msg.role === "assistant" &&

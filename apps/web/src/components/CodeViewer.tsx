@@ -1,14 +1,23 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, CornerUpLeft, ExternalLink, FileCode2, Lightbulb } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Braces,
+  ChevronDown,
+  CornerUpLeft,
+  ExternalLink,
+  FileCode2,
+  Lightbulb,
+  Sparkles
+} from "lucide-react";
 import type {
   CodeGraph,
   FileContentResponse,
+  SymbolKind,
   TourSession,
   TourStep,
   WorkspaceFileEntry
 } from "@thought-tour/shared";
 import type { ExplorationNodeKind } from "../lib/explorationGraph.js";
-import { tokenizeDocument } from "../lib/syntaxHighlight.js";
+import { tokenizeDocumentCached } from "../lib/syntaxHighlight.js";
 
 export type FileDiscoveryState = ExplorationNodeKind | "active";
 
@@ -22,9 +31,41 @@ interface CodeViewerProps {
   loadingFile: boolean;
   displayedFile: string | null;
   inspectedLine: number | null;
-  onSelectFile: (path: string) => void;
+  onSelectFile: (path: string, line?: number) => void;
   onResetToStepFile: () => void;
   onSelectStep: (index: number) => void;
+  onAskSelection?: (payload: {
+    relPath: string;
+    startLine: number;
+    endLine: number;
+    selectedText: string;
+  }) => void;
+}
+
+const LINE_HEIGHT = 22;
+const CODE_TOP_PAD = 14;
+const VIRTUAL_THRESHOLD = 400;
+const VIRTUAL_OVERSCAN = 30;
+
+const SYMBOL_KIND_SHORT: Record<SymbolKind, string> = {
+  function: "fn",
+  class: "cls",
+  interface: "if",
+  type: "type",
+  const: "val",
+  method: "m"
+};
+
+function findLineNumber(node: Node | null): number | null {
+  let current: Node | null = node;
+  while (current) {
+    if (current instanceof HTMLElement && current.dataset.line) {
+      const parsed = Number(current.dataset.line);
+      if (Number.isSafeInteger(parsed) && parsed >= 1) return parsed;
+    }
+    current = current.parentNode;
+  }
+  return null;
 }
 
 const ROLE_LABELS: Record<FileDiscoveryState, string> = {
@@ -53,13 +94,27 @@ export function CodeViewer({
   inspectedLine,
   onSelectFile,
   onResetToStepFile,
-  onSelectStep
+  onSelectStep,
+  onAskSelection
 }: CodeViewerProps) {
   const [focusMode, setFocusMode] = useState(true);
   const [focusSweepParity, setFocusSweepParity] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [query, setQuery] = useState("");
+  const [symbolOpen, setSymbolOpen] = useState(false);
+  const [symbolQuery, setSymbolQuery] = useState("");
+  const [scrollState, setScrollState] = useState({ scrollTop: 0, height: 600 });
+  const [selectionPrompt, setSelectionPrompt] = useState<{
+    startLine: number;
+    endLine: number;
+    selectedText: string;
+    top: number;
+    left: number;
+  } | null>(null);
+  const viewerRef = useRef<HTMLElement>(null);
   const picker = useRef<HTMLDivElement>(null);
+  const symbolPicker = useRef<HTMLDivElement>(null);
+  const symbolTrigger = useRef<HTMLButtonElement>(null);
   const fileTrigger = useRef<HTMLButtonElement>(null);
   const reader = useRef<HTMLDivElement>(null);
   const anchor = useRef<HTMLDivElement>(null);
@@ -137,11 +192,101 @@ export function CodeViewer({
     };
   }, [pickerOpen]);
 
+  const tokenizedLines = useMemo(() => {
+    if (!fileContent?.content) return [];
+    return tokenizeDocumentCached(fileContent.content, fileContent.language);
+  }, [fileContent]);
+
+  const fileSymbols = useMemo(() => {
+    if (!graph || !displayedFile) return [];
+    const node = graph.nodes.find((n) => n.id === displayedFile);
+    return node ? [...node.symbols].sort((a, b) => a.startLine - b.startLine) : [];
+  }, [graph, displayedFile]);
+
+  const filteredSymbols = useMemo(() => {
+    const q = symbolQuery.trim().toLowerCase();
+    if (!q) return fileSymbols;
+    return fileSymbols.filter(
+      (sym) => sym.name.toLowerCase().includes(q) || sym.kind.toLowerCase().includes(q)
+    );
+  }, [fileSymbols, symbolQuery]);
+
+  const isVirtualized = tokenizedLines.length > VIRTUAL_THRESHOLD;
+  const visibleStart = isVirtualized
+    ? Math.max(0, Math.floor(Math.max(0, scrollState.scrollTop - CODE_TOP_PAD) / LINE_HEIGHT) - VIRTUAL_OVERSCAN)
+    : 0;
+  const visibleEnd = isVirtualized
+    ? Math.min(
+        tokenizedLines.length,
+        Math.ceil((scrollState.scrollTop + Math.max(scrollState.height, 400)) / LINE_HEIGHT) +
+          VIRTUAL_OVERSCAN
+      )
+    : tokenizedLines.length;
+  const renderedLines = useMemo(
+    () =>
+      isVirtualized
+        ? tokenizedLines.slice(visibleStart, visibleEnd)
+        : tokenizedLines,
+    [isVirtualized, tokenizedLines, visibleEnd, visibleStart]
+  );
+
+  useEffect(() => {
+    if (!symbolOpen) return;
+    function closeOutside(event: PointerEvent) {
+      if (!symbolPicker.current?.contains(event.target as Node)) setSymbolOpen(false);
+    }
+    function dismiss(event: KeyboardEvent) {
+      if (event.key !== "Escape") return;
+      event.stopPropagation();
+      setSymbolOpen(false);
+      symbolTrigger.current?.focus();
+    }
+    window.addEventListener("pointerdown", closeOutside);
+    window.addEventListener("keydown", dismiss);
+    return () => {
+      window.removeEventListener("pointerdown", closeOutside);
+      window.removeEventListener("keydown", dismiss);
+    };
+  }, [symbolOpen]);
+
+  useEffect(() => {
+    setSymbolOpen(false);
+    setSelectionPrompt(null);
+  }, [displayedFile, activeStep?.id]);
+
+  useEffect(() => {
+    const pane = reader.current;
+    if (!pane) return;
+    setScrollState({ scrollTop: pane.scrollTop, height: pane.clientHeight || 600 });
+    const observer = new ResizeObserver(() => {
+      setScrollState({ scrollTop: pane.scrollTop, height: pane.clientHeight || 600 });
+    });
+    observer.observe(pane);
+    return () => observer.disconnect();
+  }, [fileContent, tokenizedLines.length]);
+
   useEffect(() => {
     if (!fileContent || !reader.current) return;
     const pane = reader.current;
     const changedFile = fileContent !== lastScrolledFile.current;
     lastScrolledFile.current = fileContent;
+    if (!anchorLine) {
+      if (changedFile) {
+        pane.scrollTop = 0;
+        setScrollState((prev) => ({ ...prev, scrollTop: 0 }));
+      }
+      return;
+    }
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (isVirtualized) {
+      const targetTop = Math.max(
+        0,
+        CODE_TOP_PAD + (anchorLine - 1) * LINE_HEIGHT - pane.clientHeight * 0.34
+      );
+      pane.scrollTo({ top: targetTop, behavior: reduced ? "instant" : "smooth" });
+      setScrollState((prev) => ({ ...prev, scrollTop: targetTop }));
+      return;
+    }
     if (!anchor.current) {
       if (changedFile) pane.scrollTop = 0;
       return;
@@ -152,20 +297,72 @@ export function CodeViewer({
       pane.scrollTop;
     pane.scrollTo({
       top: Math.max(0, top - pane.clientHeight * 0.34),
-      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches
-        ? "instant"
-        : "smooth"
+      behavior: reduced ? "instant" : "smooth"
     });
-  }, [fileContent, anchorLine, activeStep?.id]);
+  }, [fileContent, anchorLine, activeStep?.id, isVirtualized]);
+
+  useEffect(() => {
+    if (!selectionPrompt) return;
+    function onDocSelectionChange() {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !sel.toString().trim()) {
+        setSelectionPrompt(null);
+      }
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") setSelectionPrompt(null);
+    }
+    document.addEventListener("selectionchange", onDocSelectionChange);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("selectionchange", onDocSelectionChange);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [selectionPrompt]);
+
+  const inspectSelection = useCallback(() => {
+    if (!onAskSelection || !displayedFile || !reader.current || !viewerRef.current) return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      setSelectionPrompt(null);
+      return;
+    }
+    const selectedText = sel.toString().trim();
+    if (!selectedText) {
+      setSelectionPrompt(null);
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    if (
+      !reader.current.contains(range.startContainer) ||
+      !reader.current.contains(range.endContainer)
+    ) {
+      setSelectionPrompt(null);
+      return;
+    }
+    const lineA = findLineNumber(range.startContainer);
+    const lineB = findLineNumber(range.endContainer);
+    if (!lineA || !lineB) {
+      setSelectionPrompt(null);
+      return;
+    }
+    const startLine = Math.min(lineA, lineB);
+    const endLine = Math.max(lineA, lineB);
+    const rect = range.getBoundingClientRect();
+    const hostRect = viewerRef.current.getBoundingClientRect();
+    const midX = (rect.left + rect.right) / 2 - hostRect.left;
+    const left = Math.max(12, Math.min(hostRect.width - 178, midX - 78));
+    const aboveTop = rect.top - hostRect.top - 36;
+    const top =
+      aboveTop >= 52
+        ? aboveTop
+        : Math.min(hostRect.height - 44, rect.bottom - hostRect.top + 8);
+    setSelectionPrompt({ startLine, endLine, selectedText, top, left });
+  }, [displayedFile, onAskSelection]);
 
   useEffect(() => {
     setFocusSweepParity((v) => !v);
   }, [activeStep?.id, anchorLine, displayedFile]);
-
-  const tokenizedLines = useMemo(() => {
-    if (!fileContent?.content) return [];
-    return tokenizeDocument(fileContent.content, fileContent.language);
-  }, [fileContent]);
 
   const touchingSteps = useMemo(() => {
     if (!displayedFile || !session || isViewingStepPrimary) return [];
@@ -194,7 +391,7 @@ export function CodeViewer({
   }
 
   return (
-    <section className="code-viewer" aria-label="代码文件查看器">
+    <section className="code-viewer" ref={viewerRef} aria-label="代码文件查看器">
       <div className="pane-header code-viewer-header">
         <div className="file-picker" ref={picker}>
           <button
@@ -285,6 +482,67 @@ export function CodeViewer({
               </button>
             </div>
           )}
+          {fileSymbols.length > 0 && displayedFile && (
+            <div className="symbol-picker" ref={symbolPicker}>
+              <button
+                type="button"
+                className={`symbol-trigger${symbolOpen ? " open" : ""}`}
+                ref={symbolTrigger}
+                aria-expanded={symbolOpen}
+                aria-haspopup="dialog"
+                title="查看当前文件符号大纲并跳转"
+                onClick={() => {
+                  setSymbolQuery("");
+                  setSymbolOpen((v) => !v);
+                }}
+              >
+                <Braces size={12} />
+                <span>符号 ({fileSymbols.length})</span>
+              </button>
+              {symbolOpen && (
+                <div className="symbol-popover" role="dialog" aria-label="文件符号大纲">
+                  {fileSymbols.length > 6 && (
+                    <input
+                      className="input input-mono"
+                      type="search"
+                      placeholder="筛选函数 / 类 / 类型…"
+                      autoFocus
+                      value={symbolQuery}
+                      onChange={(e) => setSymbolQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && filteredSymbols[0]) {
+                          onSelectFile(displayedFile, filteredSymbols[0].startLine);
+                          setSymbolOpen(false);
+                        }
+                      }}
+                    />
+                  )}
+                  <div className="symbol-list">
+                    {filteredSymbols.map((sym) => (
+                      <button
+                        key={`${sym.kind}:${sym.name}:${sym.startLine}`}
+                        type="button"
+                        className="symbol-row"
+                        onClick={() => {
+                          onSelectFile(displayedFile, sym.startLine);
+                          setSymbolOpen(false);
+                        }}
+                      >
+                        <span className={`symbol-kind is-${sym.kind}`}>
+                          {SYMBOL_KIND_SHORT[sym.kind]}
+                        </span>
+                        <span className="symbol-name">{sym.name}</span>
+                        <span className="symbol-ln">L{sym.startLine}</span>
+                      </button>
+                    ))}
+                    {!filteredSymbols.length && (
+                      <div className="symbol-empty">没有匹配的符号</div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
           {vscodeHref && (
             <a
               className="code-external"
@@ -330,9 +588,25 @@ export function CodeViewer({
               : "选择一个本地仓库以查看代码。"}
         </div>
       ) : (
-        <div className="code-scroll" ref={reader} tabIndex={0} aria-label={`源码 ${displayedFile}`}>
-          {tokenizedLines.map((tokens, idx) => {
-            const ln = idx + 1;
+        <div
+          className="code-scroll"
+          ref={reader}
+          tabIndex={0}
+          aria-label={`源码 ${displayedFile}`}
+          onScroll={(e) => {
+            if (selectionPrompt) setSelectionPrompt(null);
+            if (!isVirtualized) return;
+            const target = e.currentTarget;
+            setScrollState({ scrollTop: target.scrollTop, height: target.clientHeight || 600 });
+          }}
+          onMouseUp={inspectSelection}
+          onKeyUp={inspectSelection}
+        >
+          {isVirtualized && visibleStart > 0 && (
+            <div style={{ height: visibleStart * LINE_HEIGHT }} aria-hidden="true" />
+          )}
+          {renderedLines.map((tokens, idx) => {
+            const ln = visibleStart + idx + 1;
             const inFocus =
               targetRange !== undefined &&
               ln >= targetRange.startLine &&
@@ -355,6 +629,7 @@ export function CodeViewer({
             return (
               <div
                 key={ln}
+                data-line={ln}
                 ref={ln === anchorLine ? anchor : undefined}
                 className={`code-line${inFocus ? " focus" : ""}${
                   focusStart ? " focus-start" : ""
@@ -381,7 +656,40 @@ export function CodeViewer({
               </div>
             );
           })}
+          {isVirtualized && visibleEnd < tokenizedLines.length && (
+            <div
+              style={{ height: (tokenizedLines.length - visibleEnd) * LINE_HEIGHT }}
+              aria-hidden="true"
+            />
+          )}
         </div>
+      )}
+
+      {selectionPrompt && displayedFile && onAskSelection && (
+        <button
+          type="button"
+          className="code-selection-ask-pill"
+          style={{ top: selectionPrompt.top, left: selectionPrompt.left }}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            onAskSelection({
+              relPath: displayedFile,
+              startLine: selectionPrompt.startLine,
+              endLine: selectionPrompt.endLine,
+              selectedText: selectionPrompt.selectedText
+            });
+            setSelectionPrompt(null);
+            window.getSelection()?.removeAllRanges();
+          }}
+        >
+          <Sparkles size={12} />
+          <span>
+            问拆解助手 L{selectionPrompt.startLine}
+            {selectionPrompt.endLine > selectionPrompt.startLine
+              ? `–${selectionPrompt.endLine}`
+              : ""}
+          </span>
+        </button>
       )}
 
       {touchingSteps.length > 0 && (

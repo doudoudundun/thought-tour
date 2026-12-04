@@ -6,7 +6,7 @@ import { WebSocketServer } from "ws";
 import { detectLanguage, scanCodeGraph } from "@thought-tour/code-graph";
 import type { NarratorChatInput } from "@thought-tour/narrator";
 import {
-  discoverDshSessions, DSH_LOG_NAME, DshSessionWatcher, listWorkspaceFiles, parseDshSessionFile, readRepositoryText,
+  discoverDshSessions, DSH_LOG_NAME, DshSessionWatcher, parseDshSessionFile, readRepositoryText,
   RepositoryPathError, runLocalGuidedTask, runOpenCotTask
 } from "@thought-tour/trace-ingest";
 import type { ChatMessage, CodeGraph, FileContentResponse, TourSession, TourStep } from "@thought-tour/shared";
@@ -188,7 +188,7 @@ async function serveWeb(pathname: string, root: string, res: ServerResponse, sta
 
 export async function startServer(options: ServerOptions = {}): Promise<ThoughtTourServer> {
   const state = await WorkbenchState.create(options);
-  if (options.repoRoot) state.setGraph(await workspace(options.repoRoot));
+  if (options.repoRoot) await state.setGraph(await workspace(options.repoRoot));
   let workspaceBusy = false;
   let startingTask = false;
   let taskTicket = 0;
@@ -212,17 +212,20 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
     const method = req.method ?? "GET";
     if (method === "OPTIONS" && path.startsWith("/api/")) {
       res.writeHead(204, {
-        "Access-Control-Allow-Methods": "GET, POST, OPTIONS", "Access-Control-Allow-Headers": "Content-Type"
+        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS", "Access-Control-Allow-Headers": "Content-Type"
       });
       res.end();
       return;
     }
     if (method === "GET" && path === "/api/health") return json(200, { ok: true });
     if (method === "GET" && path === "/api/state") {
-      await state.refreshProviders();
+      await Promise.all([state.refreshProviders(), state.refreshSkills()]);
       return json(200, state.snapshot());
     }
-    if (method === "GET" && path === "/api/skills") return json(200, { skills: state.skillSummaries() });
+    if (method === "GET" && path === "/api/skills") {
+      await state.refreshSkills();
+      return json(200, { skills: state.skillSummaries() });
+    }
     if (path === "/api/config") {
       if (method === "POST") {
         const body = await readJson(req);
@@ -238,7 +241,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       if (searchParams.has("path") || searchParams.has("relPath")) {
         throw new InputError("The file list covers the selected workspace");
       }
-      const response = await listWorkspaceFiles(graph).catch(() => {
+      const response = await state.workspaceFiles(graph).catch(() => {
         throw new InputError("Workspace directory is unavailable", 404);
       });
       return json(200, response);
@@ -268,16 +271,33 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0 || limit > 1000)) throw new InputError("Invalid limit");
       return json(200, { sessions: await discoverDshSessions(state.dshHome, { includeEmpty, limit }) });
     }
+    if (method === "GET" && path === "/api/sessions") {
+      return json(200, { sessions: await state.listSavedSessions() });
+    }
+    const savedSession = /^\/api\/sessions\/([^/]+)(\/load)?$/.exec(req.url?.split("?", 1)[0] ?? "");
+    if (savedSession && method === "POST" && savedSession[2]) {
+      if (workspaceBusy || startingTask || state.session?.status === "running") throw new InputError("An operation is already running", 409);
+      workspaceBusy = true;
+      try {
+        return json(200, await state.loadSavedSession(savedSession[1]));
+      } finally {
+        workspaceBusy = false;
+      }
+    }
+    if (savedSession && method === "DELETE" && !savedSession[2]) {
+      await state.deleteSavedSession(savedSession[1]);
+      return json(200, { ok: true });
+    }
     if (method === "POST" && (path === "/api/workspace/scan" || path === "/api/dsh/import")) {
       if (workspaceBusy || startingTask) throw new InputError("A workspace operation is already in progress", 409);
       workspaceBusy = true;
       try {
         const body = await readJson(req);
-        await state.refreshProviders();
+        await state.refreshProviders(path === "/api/dsh/import");
         if (path === "/api/workspace/scan") {
           const graph = await workspace(requiredText(body.repoRoot, "repoRoot"));
           if (closing) throw new InputError("Server is closing", 503);
-          state.setGraph(graph);
+          await state.setGraph(graph);
           return json(200, { graph });
         }
         const liveWatch = body.liveWatch ?? false;
@@ -293,9 +313,8 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         if (importGraph) ({ meta, steps, userPrompts } = await parseDshSessionFile(logPath, importGraph)
           .catch(() => { throw new InputError("Could not parse DSH session log", 422); }));
         if (closing) throw new InputError("Server is closing", 503);
-        if (importGraph) state.setGraph(importGraph);
-        else state.graph = null;
-        const session = state.newSession({
+        await state.setGraph(importGraph);
+        const session = await state.newSession({
           title: meta.title, task: userPrompts[0] || meta.title, repoRoot: importGraph?.repoRoot ?? meta.cwd,
           sourceKind: liveWatch ? "dsh-live" : "dsh-replay", status: liveWatch ? "watching" : "completed",
           actorModel: meta.model, dshLogPath: logPath
@@ -348,16 +367,20 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         const mode = body.mode === undefined ? "auto" : body.mode;
         if (mode !== "auto" && mode !== "open-cot-api" && mode !== "local-guided") throw new InputError("Invalid task mode");
         const maxSteps = optionalInteger(body.maxSteps, "maxSteps", 1, 40);
-        await state.refreshProviders();
+        await Promise.all([state.refreshProviders(), state.refreshSkills()]);
         const endpoint = mode === "local-guided" ? null : await state.endpoint("actor");
         if (mode === "open-cot-api" && !endpoint) throw new InputError("Configure the actor endpoint first", 409);
         if (closing || ticket !== taskTicket) throw new InputError("Task start was cancelled", 409);
         const sourceKind = endpoint ? "open-cot-api" : "local-guided";
         const priorSession = !reset && state.session?.repoRoot === graph.repoRoot ? state.session : null;
-        const session = priorSession ?? state.newSession({
+        const session = priorSession ?? await state.newSession({
           title: task.split(/\r?\n/, 1)[0].slice(0, 120), task, repoRoot: graph.repoRoot,
           sourceKind, status: "running", actorModel: endpoint?.model
         });
+        if (closing || ticket !== taskTicket) {
+          if (!priorSession) state.setStatus(session, "stopped");
+          throw new InputError("Task start was cancelled", 409);
+        }
         const priorMessages = session.actorMessages?.filter(({ status }) => status !== "pending" && status !== "error")
           .slice(-10).map(({ role, content }) => ({ role, content }));
         const priorExploredSummary = priorExploration(session);
@@ -380,10 +403,17 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         };
         json(202, { session, userMessage, assistantMessage });
         const run = endpoint
-          ? runOpenCotTask({ ...input, endpoint, redact: state.redact })
+          ? runOpenCotTask({
+            ...input, endpoint, redact: state.redact,
+            onDelta: ({ textDelta, reasoningDelta }) => {
+              if (!controller.signal.aborted) {
+                state.appendChatDelta(session, "actor", assistantMessage.id, { contentDelta: textDelta, reasoningDelta });
+              }
+            }
+          })
           : runLocalGuidedTask(input);
         function finish(error?: string) {
-          if (state.session !== session) return;
+          if (closing || state.session !== session) return;
           const result = actorResult(turnSteps);
           if (controller.signal.aborted) error = "Actor turn stopped";
           state.updateChatMessage(session, "actor", assistantMessage.id, {
@@ -406,9 +436,11 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
     }
     if (method === "POST" && path === "/api/session/analyze") {
       const body = await readJson(req);
+      await state.refreshSkills();
+      if (workspaceBusy) throw new InputError("A workspace operation is already in progress", 409);
       const skillId = body.skillId === undefined ? undefined : state.validateSkillId(body.skillId);
       const forceLlm = optionalBoolean(body.forceLlm, "forceLlm");
-      const session = state.session ?? state.ensureIdleSession(state.graph?.repoRoot ?? "");
+      const session = state.session ?? await state.ensureIdleSession(state.graph?.repoRoot ?? "");
       if (skillId) state.selectSkill(session, skillId);
       await state.analyzeSession(session, forceLlm);
       if (state.session !== session) throw new InputError("Session changed during analysis", 409);
@@ -416,6 +448,8 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
     }
     if (method === "POST" && path === "/api/chat/narrator") {
       const body = await readJson(req);
+      await state.refreshSkills();
+      if (workspaceBusy) throw new InputError("A workspace operation is already in progress", 409);
       const question = requiredText(body.message, "message", 8_000);
       const skillId = body.skillId === undefined ? undefined : state.validateSkillId(body.skillId);
       const stepIndex = optionalInteger(body.stepIndex, "stepIndex", -1);
@@ -428,7 +462,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       if (stepIndex !== undefined && stepIndex >= 0 && !idleStep && !current?.steps[stepIndex]) {
         throw new InputError("Step not found", 404);
       }
-      const session = current ?? state.ensureIdleSession(graph.repoRoot);
+      const session = current ?? await state.ensureIdleSession(graph.repoRoot);
       if (skillId) state.selectSkill(session, skillId);
       const activeStep = session.steps[stepIndex ?? session.activeStepIndex];
       const skill = state.skill(session.activeSkillId);
@@ -445,9 +479,15 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         ) : undefined
       ]);
       if (signal.aborted || state.session !== session) throw new InputError("Session changed during chat", 409);
-      const reply = await state.narrator.chat(state.safe({
+      const context = state.safe({
         question, skill, dossier, activeStep, currentFile, history, recentSteps: session.steps.slice(-8)
-      }), config, signal);
+      });
+      const reply = await state.narrator.chat({
+        ...context,
+        onDelta: (delta) => {
+          if (!signal.aborted) state.appendChatDelta(session, "narrator", pending.id, { contentDelta: delta });
+        }
+      }, config, signal);
       if (signal.aborted || state.session !== session) throw new InputError("Session changed during chat", 409);
       const assistantMessage = state.updateChatMessage(session, "narrator", pending.id, {
         content: reply.content, model: reply.model, status: "ready"
@@ -461,8 +501,13 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
     }
     if (method === "POST" && path === "/api/session/clear") {
       if (workspaceBusy || startingTask) throw new InputError("An operation is already in progress", 409);
-      state.clearSession();
-      return json(200, { ok: true, session: null });
+      workspaceBusy = true;
+      try {
+        await state.clearSession();
+        return json(200, { ok: true, session: null });
+      } finally {
+        workspaceBusy = false;
+      }
     }
     const step = /^\/api\/steps\/(\d+)\/(select|narrate)$/.exec(path);
     if (method === "POST" && step) {
@@ -490,7 +535,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       res.end(JSON.stringify(state.safe({ error: message })));
     });
   });
-  server.requestTimeout = 30_000;
+  server.requestTimeout = 120_000;
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 16_384 });
   server.on("upgrade", (req, socket, head) => {
@@ -557,7 +602,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
     });
   } catch (error) {
     wss.close();
-    state.close();
+    await state.close();
     throw error;
   }
   const address = server.address();
@@ -569,10 +614,11 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
     close() {
       if (closed) return closed;
       closing = true;
-      state.close();
+      const persistence = state.close();
       for (const socket of wss.clients) socket.terminate();
       wss.close();
-      closed = new Promise<void>((accept, reject) => server.close((error) => error ? reject(error) : accept()));
+      const http = new Promise<void>((accept, reject) => server.close((error) => error ? reject(error) : accept()));
+      closed = Promise.all([persistence, http]).then(() => undefined);
       server.closeAllConnections();
       return closed;
     }

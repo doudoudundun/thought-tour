@@ -1,11 +1,12 @@
 import { appendFile, mkdir, mkdtemp, readFile, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { once } from "node:events";
-import { createServer, request } from "node:http";
+import { createServer, request, type ServerResponse } from "node:http";
 import { WebSocket } from "ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
-  ChatMessage, CodeGraph, DshSessionSummary, DualModelConfigSummary, ServerWsEvent, TourSession, WorkbenchStateResponse, WorkspaceFilesResponse
+  ChatMessage, CodeGraph, DshSessionSummary, DualModelConfigSummary, SavedSessionSummary, ServerWsEvent, TourSession, TourStep,
+  WorkbenchStateResponse, WorkspaceFilesResponse
 } from "@thought-tour/shared";
 import { startServer, type ThoughtTourServer } from "./server.js";
 
@@ -60,6 +61,14 @@ async function socket(role: "vscode" | "web") {
   await once(conn, "open");
   conn.send(JSON.stringify({ type: "client.hello", role }));
   return { conn, events };
+}
+
+function testSteps(count: number): TourStep[] {
+  return Array.from({ length: count }, (_, index) => ({
+    id: "step:" + index, index, timestamp: new Date().toISOString(), phase: "read", actionKind: "read",
+    toolSummary: "Read step " + index, rawReasoning: "", targetFiles: ["load.ts"], primaryFile: "load.ts",
+    blastRadiusFiles: [], narrator: { source: "heuristic", status: "pending", title: "", why: "", whatFound: "" }
+  }));
 }
 
 describe("ThoughtTour server", () => {
@@ -142,10 +151,11 @@ describe("ThoughtTour server", () => {
     expect(files.map((file) => file.relPath)).toEqual([".gitignore", "app.yaml", "assets/base.css", "assets/view.htm", "index.ts", "load.ts", "README"]);
     expect(files).toEqual(expect.arrayContaining([
       expect.objectContaining({ relPath: "index.ts", dir: "", language: "typescript", inGraph: true, lineCount: 3, isEntryPoint: true }),
-      expect.objectContaining({ relPath: "assets/base.css", name: "base.css", dir: "assets", size: 8, language: "css", inGraph: false, lineCount: 2, isEntryPoint: false }),
+      expect.objectContaining({ relPath: "assets/base.css", name: "base.css", dir: "assets", size: 8, language: "css", inGraph: false, isEntryPoint: false }),
       expect.objectContaining({ relPath: "assets/view.htm", language: "html" }),
       expect.objectContaining({ relPath: "app.yaml", language: "yaml" })
     ]));
+    expect(files.find(({ relPath }) => relPath === "assets/base.css")).not.toHaveProperty("lineCount");
     expect((await get("/api/files?path=..%2Foutside.ts")).status).toBe(400);
     expect((await get("/api/file?relPath=alias.css")).status).toBe(403);
 
@@ -154,7 +164,7 @@ describe("ThoughtTour server", () => {
     expect((await get("/api/files")).status).toBe(404);
   });
 
-  it("caps the workspace file list at 2000 and flags actual overflow", async () => {
+  it("caches the workspace file list until a scan and flags actual overflow at 2000 files", async () => {
     expect((await post("/api/workspace/scan", { repoRoot: repo })).status).toBe(200);
     const filename = (i: number) => join(repo, `text-${String(i).padStart(4, "0")}.txt`);
     for (let start = 0; start < 1998; start += 50) {
@@ -165,9 +175,243 @@ describe("ThoughtTour server", () => {
     expect(listing.truncated).toBe(false);
     await writeFile(filename(1998), "");
     listing = await (await get("/api/files")).json() as WorkspaceFilesResponse;
+    expect(listing.truncated).toBe(false);
+    expect((await post("/api/workspace/scan", { repoRoot: repo })).status).toBe(200);
+    listing = await (await get("/api/files")).json() as WorkspaceFilesResponse;
     expect(listing.files).toHaveLength(2000);
     expect(listing.truncated).toBe(true);
     expect(listing.files.at(-1)?.relPath).toBe("text-1997.txt");
+  });
+
+  it("caches provider discovery for five seconds and forces a refresh for config writes", async () => {
+    const credentials = join(dshHome, ".credentials.yaml");
+    const credentialStatus = async () => {
+      const { dshProviders } = await (await get("/api/config")).json() as WorkbenchStateResponse;
+      return dshProviders.find(({ providerId }) => providerId === "deepseek")?.hasCredential;
+    };
+    expect(await credentialStatus()).toBe(false);
+    await writeFile(credentials, "refs:\n  DEEPSEEK_API_KEY: " + DSH_FIXTURE + "\n");
+    expect(await credentialStatus()).toBe(false);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5_001);
+    try {
+      expect(await credentialStatus()).toBe(true);
+      await rm(credentials);
+      expect(await credentialStatus()).toBe(true);
+      expect((await post("/api/config", { narrator: { enabled: false } })).status).toBe(200);
+      expect(await credentialStatus()).toBe(false);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("streams actor and narrator WebSocket deltas before their final messages and redacts across deltas", async () => {
+    const streams = new Map<string, ServerResponse>();
+    const requestBodies: Array<{ model: string; stream: boolean }> = [];
+    const part = MANUAL_FIXTURE.slice(0, 9);
+    const rest = MANUAL_FIXTURE.slice(9);
+    const event = (delta: object) => "data: " + JSON.stringify({ choices: [{ delta }] }) + "\n\n";
+    const upstream = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      requestBodies.push(body);
+      if (!body.stream) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ message: { content: "{}" } }] }));
+        return;
+      }
+      streams.set(body.model, res);
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(event(body.model === "actor-stream"
+        ? { content: "Actor " + part, reasoning_content: "Reasoning " }
+        : { content: "<th" }));
+      if (body.model === "narrator-stream") res.write(event({ content: "ink>internal</think> Narrator " + part }));
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    try {
+      const address = upstream.address();
+      if (!address || typeof address === "string") throw new Error("Fixture upstream failed to bind");
+      const base = { source: "manual", baseUrl: "http://127.0.0.1:" + address.port + "/v1", apiKey: MANUAL_FIXTURE };
+      await post("/api/config", {
+        actor: { ...base, model: "actor-stream" },
+        narrator: { ...base, model: "narrator-stream", enabled: true }
+      });
+      await post("/api/workspace/scan", { repoRoot: repo });
+      expect(app.server.requestTimeout).toBe(120_000);
+      const { events } = await socket("web");
+      const opening = await post("/api/tasks/run", { task: "Explore with streaming" });
+      expect(opening.status).toBe(202);
+      const { assistantMessage } = await opening.json() as { assistantMessage: ChatMessage };
+      await vi.waitFor(() => expect(events).toContainEqual({
+        type: "chat.delta", channel: "actor", messageId: assistantMessage.id, contentDelta: "Actor ", reasoningDelta: "Reasoning "
+      }));
+      expect(app.state.session?.status).toBe("running");
+      expect((await post("/api/sessions/example-id/load")).status).toBe(409);
+
+      const narrator = post("/api/chat/narrator", { message: "Explain the task" });
+      await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({
+        type: "chat.delta", channel: "narrator", contentDelta: "Narrator "
+      })));
+      const narratorId = events.find((ev) => ev.type === "chat.delta" && ev.channel === "narrator");
+      if (narratorId?.type !== "chat.delta") throw new Error("Missing narrator chat delta");
+      expect(events.some((ev) => ev.type === "chat.message" && ev.message.id === narratorId.messageId && ev.message.status === "ready")).toBe(false);
+      streams.get("narrator-stream")?.end(event({ content: rest + " done." }) + "data: [DONE]\n\n");
+      streams.get("actor-stream")?.end(event({ content: rest + " done.", reasoning_content: "done." }) + "data: [DONE]\n\n");
+      expect(await (await narrator).json()).toMatchObject({ assistantMessage: { content: "Narrator [redacted] done.", status: "ready" } });
+      await vi.waitFor(() => expect(app.state.session?.status).toBe("completed"));
+
+      for (const [id, content] of [[assistantMessage.id, "Actor"], [narratorId.messageId, "Narrator"]]) {
+        await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({
+          type: "chat.message", message: expect.objectContaining({ id, status: "ready" })
+        })));
+        const readyIndex = events.findIndex((ev) => ev.type === "chat.message" && ev.message.id === id && ev.message.status === "ready");
+        expect(readyIndex).toBeGreaterThan(0);
+        const matching = events.filter((ev) => ev.type === "chat.delta" && ev.messageId === id);
+        expect(matching.map((ev) => ev.type === "chat.delta" && ev.contentDelta).join("")).toBe(content + " [redacted] done.");
+        expect(events.slice(readyIndex + 1).some((ev) => ev.type === "chat.delta" && ev.messageId === id)).toBe(false);
+      }
+      expect(JSON.stringify(events)).not.toContain(part);
+      expect(JSON.stringify(events)).not.toContain(rest);
+      expect(JSON.stringify(events)).not.toContain("internal");
+      expect(requestBodies.filter(({ stream }) => stream).map(({ model }) => model)).toEqual(["actor-stream", "narrator-stream"]);
+    } finally {
+      const done = new Promise<void>((resolve) => upstream.close(() => resolve()));
+      upstream.closeAllConnections();
+      await done;
+    }
+  });
+
+  it("uses both narration workers and chooses the active step and its successor before queued indices", async () => {
+    await post("/api/workspace/scan", { repoRoot: repo });
+    await post("/api/config", { narrator: {
+      source: "manual", baseUrl: "http://127.0.0.1:8123/v1", model: "fixture", apiKey: MANUAL_FIXTURE, enabled: true
+    } });
+    const starts: number[] = [];
+    const finish = new Map<number, () => void>();
+    vi.spyOn(app.state.narrator, "narrateWithLlm").mockImplementation((input, _config, signal) => new Promise((resolve) => {
+      starts.push(input.stepIndex);
+      const complete = () => resolve({ ...app.state.narrator.narrateInstant(input), source: "llm" });
+      finish.set(input.stepIndex, complete);
+      signal?.addEventListener("abort", complete, { once: true });
+    }));
+    const session = await app.state.newSession({ title: "Priority", task: "Priority", repoRoot: repo, sourceKind: "local-guided", status: "completed" }, testSteps(8));
+    await vi.waitFor(() => expect(starts).toEqual([0, 1]));
+    app.state.select(6);
+    expect(starts).toEqual([0, 1]);
+    finish.get(0)?.();
+    await vi.waitFor(() => expect(starts).toEqual([0, 1, 6]));
+    finish.get(1)?.();
+    await vi.waitFor(() => expect(starts).toEqual([0, 1, 6, 7]));
+    finish.get(6)?.();
+    await vi.waitFor(() => expect(starts).toEqual([0, 1, 6, 7, 2]));
+    expect(session.steps[6].narrator.source).toBe("llm");
+  });
+
+  it("persists sessions in the config sibling, restores history after restart and deletes a saved session safely", async () => {
+    await post("/api/workspace/scan", { repoRoot: repo });
+    await post("/api/config", { actor: { apiKey: MANUAL_FIXTURE } });
+    const first = await app.state.newSession({ title: "First", task: "Original " + MANUAL_FIXTURE, repoRoot: repo, sourceKind: "dsh-live", status: "watching" }, testSteps(2));
+    app.state.follow(true);
+    first.activeStepIndex = 40;
+    const directory = join(root, "config", "sessions");
+    const firstFile = join(directory, first.id + ".json");
+    await vi.waitFor(async () => expect(JSON.parse(await readFile(firstFile, "utf8"))).toMatchObject({
+      id: first.id, task: "Original [redacted]", liveFollow: true, activeStepIndex: 40
+    }));
+    expect((await stat(firstFile)).mode & 0o777).toBe(0o600);
+    const next = await post("/api/session/clear");
+    expect(next.status).toBe(200);
+    await post("/api/session/analyze");
+    expect(await (await get("/api/sessions")).json()).toMatchObject({ sessions: [{ id: first.id }] });
+    const chat = await post("/api/chat/narrator", { message: "Workspace question" });
+    const { session: second } = await chat.json() as { session: TourSession };
+    await app.close();
+    app = await startServer({ port: 0, configPath, dshHome });
+    const list = async () => (await (await get("/api/sessions")).json() as { sessions: SavedSessionSummary[] }).sessions;
+    expect(await list()).toMatchObject([{ id: second.id, stepCount: 0 }, { id: first.id, stepCount: 2 }]);
+    const { events } = await socket("web");
+    const loaded = await post("/api/sessions/" + first.id + "/load");
+    expect(loaded.status).toBe(200);
+    expect(await loaded.json()).toMatchObject({
+      session: { id: first.id, status: "stopped", liveFollow: false, activeStepIndex: 1, steps: JSON.parse(JSON.stringify(first.steps)) },
+      graph: { repoRoot: repo }
+    });
+    await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({
+      type: "session.state", session: expect.objectContaining({ id: first.id })
+    })));
+    await rename(repo, join(root, "moved-repo"));
+    expect(await (await post("/api/sessions/" + first.id + "/load")).json()).toMatchObject({ graph: null });
+    expect(await (await post("/api/sessions/" + second.id + "/load")).json()).toMatchObject({
+      session: { activeStepIndex: -1, narratorMessages: [{ role: "user" }, { role: "assistant" }] }
+    });
+
+    const outside = join(root, "outside-session.json");
+    await writeFile(outside, '{"sentinel":true}');
+    await symlink(outside, join(directory, "linked-session.json"));
+    const remove = (id: string) => fetch(app.url + "/api/sessions/" + id, { method: "DELETE" });
+    expect((await remove("linked-session")).status).toBe(404);
+    expect((await post("/api/sessions/linked-session/load")).status).toBe(404);
+    expect(await readFile(outside, "utf8")).toBe('{"sentinel":true}');
+    expect((await remove("short")).status).toBe(400);
+    expect((await post("/api/sessions/%2funsafe/load")).status).toBe(400);
+    expect((await remove("missing-session")).status).toBe(404);
+    expect((await fetch(app.url + "/api/sessions/" + second.id, { method: "OPTIONS" })).headers.get("access-control-allow-methods")).toContain("DELETE");
+    expect(await (await remove(second.id)).json()).toEqual({ ok: true });
+    expect((await post("/api/sessions/" + second.id + "/load")).status).toBe(404);
+    expect(await list()).toMatchObject([{ id: first.id }]);
+    await app.close();
+    await expect(stat(join(directory, second.id + ".json"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("keeps the 30 newest saved sessions by updatedAt in an explicit sessions directory", async () => {
+    const sessionsDir = join(root, "history");
+    await mkdir(sessionsDir);
+    await app.close();
+    app = await startServer({ port: 0, configPath, dshHome, sessionsDir, repoRoot: repo });
+    const current = await app.state.newSession({
+      title: "Newest", task: "Newest", repoRoot: repo, sourceKind: "local-guided", status: "completed"
+    }, testSteps(1));
+    for (let index = 0; index < 32; index++) {
+      const id = "fixture-" + String(index).padStart(2, "0");
+      await writeFile(join(sessionsDir, id + ".json"), JSON.stringify({
+        ...current, id, updatedAt: new Date(Date.UTC(2024, 0, 1, 0, index)).toISOString()
+      }));
+    }
+    const { sessions } = await (await get("/api/sessions")).json() as { sessions: SavedSessionSummary[] };
+    expect(sessions).toHaveLength(30);
+    expect(sessions.slice(0, 2).map(({ id }) => id)).toEqual([current.id, "fixture-31"]);
+    expect(sessions.at(-1)?.id).toBe("fixture-03");
+    await expect(stat(join(sessionsDir, "fixture-02.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(join(root, "config", "sessions"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("hot reloads workspace skills after scan and applies edits to state, analysis and narrator chat", async () => {
+    const skillsDir = join(root, "skills");
+    const workspaceSkills = join(repo, ".thought-tour", "skills");
+    await Promise.all([mkdir(skillsDir), mkdir(workspaceSkills, { recursive: true })]);
+    const skillFile = (name: string) => ["---", "id: architecture-tour", "name: " + name, "description: A fixture", "---", name + " instructions"].join("\n");
+    await writeFile(join(skillsDir, "architecture.md"), skillFile("Global"));
+    await app.close();
+    app = await startServer({ port: 0, configPath, dshHome, skillsDir });
+    const architecture = async () => ((await (await get("/api/skills")).json()) as WorkbenchStateResponse).skills
+      ?.find(({ id }) => id === "architecture-tour")?.name;
+    expect(await architecture()).toBe("Global");
+    await writeFile(join(workspaceSkills, "architecture.md"), skillFile("Workspace"));
+    expect((await post("/api/workspace/scan", { repoRoot: repo })).status).toBe(200);
+    expect(await architecture()).toBe("Workspace");
+    await writeFile(join(workspaceSkills, "architecture.md"), skillFile("Updated"));
+    expect((await (await get("/api/state")).json() as WorkbenchStateResponse).skills?.find(({ id }) => id === "architecture-tour")?.name).toBe("Updated");
+    await writeFile(join(workspaceSkills, "architecture.md"), skillFile("Analyzed"));
+    expect((await post("/api/session/analyze", { skillId: "architecture-tour" })).status).toBe(200);
+    expect(app.state.skill("architecture-tour").name).toBe("Analyzed");
+    await writeFile(join(workspaceSkills, "architecture.md"), skillFile("Used in chat"));
+    const chat = vi.spyOn(app.state.narrator, "chat");
+    expect((await post("/api/chat/narrator", { message: "Explain the architecture" })).status).toBe(200);
+    expect(chat.mock.calls[0][0].skill.name).toBe("Used in chat");
+    await rm(workspaceSkills, { recursive: true });
+    await symlink(skillsDir, workspaceSkills);
+    expect(await architecture()).toBe("Global");
   });
 
   it("masks manual and DSH credential data in config, keeps blank updates and restores from disk", async () => {

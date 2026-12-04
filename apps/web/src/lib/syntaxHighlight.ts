@@ -1071,3 +1071,35 @@ export function tokenizeDocument(
     }
   });
 }
+
+const TOKEN_CACHE_MAX = 24;
+const tokenCache: Array<{
+  language: LanguageKind;
+  content: string;
+  lines: SyntaxToken[][];
+}> = [];
+
+/**
+ * Bounded LRU cache for document tokenization to keep file switching and auto-play instant.
+ */
+export function tokenizeDocumentCached(
+  content: string,
+  language: LanguageKind = "other"
+): SyntaxToken[][] {
+  for (let i = tokenCache.length - 1; i >= 0; i--) {
+    const entry = tokenCache[i];
+    if (entry.language === language && entry.content === content) {
+      if (i !== tokenCache.length - 1) {
+        tokenCache.splice(i, 1);
+        tokenCache.push(entry);
+      }
+      return entry.lines;
+    }
+  }
+  const lines = tokenizeDocument(content, language);
+  if (tokenCache.length >= TOKEN_CACHE_MAX) {
+    tokenCache.shift();
+  }
+  tokenCache.push({ language, content, lines });
+  return lines;
+}

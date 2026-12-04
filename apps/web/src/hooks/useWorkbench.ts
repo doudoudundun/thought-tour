@@ -10,6 +10,7 @@ import type {
   DualModelConfigSummary,
   FileContentResponse,
   ReasoningEffort,
+  SavedSessionSummary,
   ServerWsEvent,
   SessionDossier,
   TourSession,
@@ -66,6 +67,31 @@ function upsertChatMessage(
   return [...base, incoming];
 }
 
+function mergeMessageLists(
+  prevList?: ChatMessage[],
+  incList?: ChatMessage[]
+): ChatMessage[] | undefined {
+  if (!incList) return prevList;
+  if (!prevList) return incList;
+  if (prevList.length > incList.length) return prevList;
+  const prevById = new Map(prevList.map((m) => [m.id, m]));
+  return incList.map((inc) => {
+    const old = prevById.get(inc.id);
+    if (!old) return inc;
+    if (inc.status === "pending" && old.status === "pending") {
+      return {
+        ...inc,
+        content: old.content.length > inc.content.length ? old.content : inc.content,
+        reasoning:
+          (old.reasoning?.length ?? 0) > (inc.reasoning?.length ?? 0)
+            ? old.reasoning
+            : inc.reasoning
+      };
+    }
+    return old.status !== "pending" && inc.status === "pending" ? old : inc;
+  });
+}
+
 function mergeSessionFromHttp(
   prev: TourSession | null,
   incoming: TourSession
@@ -74,14 +100,8 @@ function mergeSessionFromHttp(
   return {
     ...incoming,
     steps: incoming.steps.length >= prev.steps.length ? incoming.steps : prev.steps,
-    actorMessages:
-      (incoming.actorMessages?.length ?? 0) >= (prev.actorMessages?.length ?? 0)
-        ? incoming.actorMessages
-        : prev.actorMessages,
-    narratorMessages:
-      (incoming.narratorMessages?.length ?? 0) >= (prev.narratorMessages?.length ?? 0)
-        ? incoming.narratorMessages
-        : prev.narratorMessages,
+    actorMessages: mergeMessageLists(prev.actorMessages, incoming.actorMessages),
+    narratorMessages: mergeMessageLists(prev.narratorMessages, incoming.narratorMessages),
     dossier: incoming.dossier ?? prev.dossier
   };
 }
@@ -141,6 +161,8 @@ export function useWorkbench() {
   const [analyzingDossier, setAnalyzingDossier] = useState(false);
   const [dshSessions, setDshSessions] = useState<DshSessionSummary[]>([]);
   const [loadingDshSessions, setLoadingDshSessions] = useState(false);
+  const [savedSessions, setSavedSessions] = useState<SavedSessionSummary[]>([]);
+  const [loadingSavedSessions, setLoadingSavedSessions] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -269,6 +291,28 @@ export function useWorkbench() {
                 [field]: upsertChatMessage(prev[field], parsed.message),
                 updatedAt: parsed.message.timestamp
               };
+            });
+            break;
+          case "chat.delta":
+            setSession((prev) => {
+              if (!prev) return prev;
+              const field =
+                parsed.channel === "actor" ? "actorMessages" : "narratorMessages";
+              const list = prev[field];
+              if (!list?.length) return prev;
+              let touched = false;
+              const next = list.map((msg) => {
+                if (msg.id !== parsed.messageId || msg.status !== "pending") return msg;
+                touched = true;
+                return {
+                  ...msg,
+                  content: parsed.contentDelta ? msg.content + parsed.contentDelta : msg.content,
+                  reasoning: parsed.reasoningDelta
+                    ? (msg.reasoning ?? "") + parsed.reasoningDelta
+                    : msg.reasoning
+                };
+              });
+              return touched ? { ...prev, [field]: next } : prev;
             });
             break;
           case "session.dossier":
@@ -660,6 +704,46 @@ export function useWorkbench() {
     }
   }, []);
 
+  const fetchSavedSessions = useCallback(async () => {
+    setLoadingSavedSessions(true);
+    try {
+      const res = await apiFetch<{ sessions: SavedSessionSummary[] }>("/api/sessions");
+      setSavedSessions(res.sessions);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "读取历史导览失败");
+    } finally {
+      setLoadingSavedSessions(false);
+    }
+  }, []);
+
+  const loadSavedSession = useCallback(async (sessionId: string) => {
+    setError(null);
+    try {
+      const res = await apiFetch<{ session: TourSession; graph: CodeGraph | null }>(
+        `/api/sessions/${encodeURIComponent(sessionId)}/load`,
+        { method: "POST" }
+      );
+      setGraph(res.graph);
+      setSession(res.session);
+      setInspection(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "加载历史导览失败");
+      throw err;
+    }
+  }, []);
+
+  const deleteSavedSession = useCallback(async (sessionId: string) => {
+    setError(null);
+    try {
+      await apiFetch<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+        method: "DELETE"
+      });
+      setSavedSessions((prev) => prev.filter((item) => item.id !== sessionId));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "删除历史导览失败");
+    }
+  }, []);
+
   const importDsh = useCallback(
     async (logPath: string, liveWatch: boolean, repoRootOverride?: string) => {
       setError(null);
@@ -741,6 +825,8 @@ export function useWorkbench() {
     analyzingDossier,
     dshSessions,
     loadingDshSessions,
+    savedSessions,
+    loadingSavedSessions,
     error,
     setError,
     scanRepo,
@@ -751,6 +837,9 @@ export function useWorkbench() {
     sendNarratorMessage,
     analyzeSession,
     fetchDshSessions,
+    fetchSavedSessions,
+    loadSavedSession,
+    deleteSavedSession,
     importDsh,
     updateConfig,
     renarrateStep,

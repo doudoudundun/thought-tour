@@ -137,10 +137,10 @@ async function readSkill(filePath: string): Promise<DissectionSkill | undefined>
   }
 }
 
-export async function loadDissectionSkills(skillsDir?: string): Promise<DissectionSkill[]> {
+export async function loadDissectionSkills(skillsDir?: string, extraDirs: readonly string[] = []): Promise<DissectionSkill[]> {
   const skills = new Map(BUILTINS.map((skill) => [skill.id, structuredClone(skill)]));
-  if (skillsDir) {
-    const directory = resolve(skillsDir);
+  for (const path of [...(skillsDir ? [skillsDir] : []), ...extraDirs]) {
+    const directory = resolve(path);
     const info = await lstat(directory).catch(() => undefined);
     const entries = info?.isDirectory() ? await readdir(directory, { withFileTypes: true }).catch(() => []) : [];
     const loaded = new Set<string>();

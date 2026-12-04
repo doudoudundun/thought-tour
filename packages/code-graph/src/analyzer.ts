@@ -1,4 +1,5 @@
-import { basename, posix } from "node:path";
+import { basename, isAbsolute, posix, relative, sep } from "node:path";
+import ts from "typescript";
 import type {
   BlastRadiusResult,
   CodeEdge,
@@ -85,14 +86,66 @@ function buildWorkspacePackageMap(files: ScannedFile[]): Map<string, string> {
   return map;
 }
 
+interface ImportConfig {
+  baseUrl?: string;
+  paths: Array<[string, string[]]>;
+}
+
+function buildImportConfigs(repoRoot: string, files: ScannedFile[]): Map<string, ImportConfig> {
+  const configs = new Map<string, ImportConfig>();
+  const relativeToRepository = (dir: string, target: string) => isAbsolute(target)
+    ? relative(repoRoot, target).split(sep).join("/") || "."
+    : posix.join(dir, target);
+  // In a shared directory the TS config takes precedence over the JS config.
+  for (const file of files.filter(({ relPath }) => /^(?:ts|js)config\.json$/.test(basename(relPath)))
+    .sort((a, b) => basename(a.relPath).localeCompare(basename(b.relPath)))) {
+    const parsed = ts.parseConfigFileTextToJson(file.relPath, file.content);
+    if (parsed.error || !parsed.config || typeof parsed.config !== "object" || Array.isArray(parsed.config)) continue;
+    const dir = posix.dirname(file.relPath);
+    const options = parsed.config.compilerOptions;
+    const baseUrl = typeof options?.baseUrl === "string" ? relativeToRepository(dir, options.baseUrl) : undefined;
+    const rawPaths = options?.paths;
+    const paths: ImportConfig["paths"] = [];
+    if (rawPaths && typeof rawPaths === "object" && !Array.isArray(rawPaths)) {
+      for (const [pattern, targets] of Object.entries(rawPaths)) {
+        if (pattern.split("*").length > 2 || !Array.isArray(targets)) continue;
+        paths.push([pattern, targets.filter((target): target is string => typeof target === "string")
+          .map((target) => relativeToRepository(baseUrl ?? dir, target))]);
+      }
+    }
+    configs.set(dir, { baseUrl, paths });
+  }
+  return configs;
+}
+
+function configCandidates(config: ImportConfig, specifier: string): string[] {
+  const exact = config.paths.find(([pattern]) => pattern === specifier && !pattern.includes("*"));
+  let targets = exact?.[1] ?? [];
+  if (!exact) {
+    let longestPrefix = -1;
+    for (const [pattern, replacements] of config.paths) {
+      const [prefix, suffix] = pattern.split("*");
+      if (suffix === undefined || prefix.length <= longestPrefix || specifier.length < prefix.length + suffix.length
+        || !specifier.startsWith(prefix) || !specifier.endsWith(suffix)) continue;
+      longestPrefix = prefix.length;
+      const matched = specifier.slice(prefix.length, specifier.length - suffix.length);
+      targets = replacements.map((target) => target.replace("*", () => matched));
+    }
+  }
+  const candidates = targets.map((target) => posix.normalize(target));
+  if (config.baseUrl !== undefined) candidates.push(posix.join(config.baseUrl, specifier));
+  return candidates;
+}
+
 function resolveImportTarget(
   fromRelPath: string,
   specifier: string,
   fileSet: Set<string>,
   workspacePkgMap: Map<string, string>,
-  language: ScannedFile["language"]
+  language: ScannedFile["language"],
+  config?: ImportConfig
 ): string | null {
-  if (workspacePkgMap.has(specifier)) {
+  if (!config && workspacePkgMap.has(specifier)) {
     return workspacePkgMap.get(specifier) ?? null;
   }
 
@@ -124,21 +177,21 @@ function resolveImportTarget(
     return null;
   }
 
-  // Handle TypeScript/JavaScript relative imports and @/ alias
-  let baseCandidates: string[] = [];
+  const baseCandidates: string[] = [];
   if (specifier.startsWith(".")) {
     const fromDir = posix.dirname(fromRelPath);
     const rawJoined = posix.normalize(
       fromDir === "." ? specifier : posix.join(fromDir, specifier)
     );
     baseCandidates.push(rawJoined);
-  } else if (specifier.startsWith("@/")) {
-    const sub = specifier.slice(2);
-    const project = /^(?:apps|packages|services)\/[^/]+\//.exec(fromRelPath)?.[0];
-    if (project) baseCandidates.push(posix.normalize(project + "src/" + sub));
-    baseCandidates.push(posix.join("src", sub), posix.normalize(sub));
   } else {
-    return null;
+    if (config) baseCandidates.push(...configCandidates(config, specifier));
+    if (specifier.startsWith("@/")) {
+      const sub = specifier.slice(2);
+      const project = /^(?:apps|packages|services)\/[^/]+\//.exec(fromRelPath)?.[0];
+      if (project) baseCandidates.push(posix.normalize(project + "src/" + sub));
+      baseCandidates.push(posix.join("src", sub), posix.normalize(sub));
+    }
   }
 
   for (const base of baseCandidates) {
@@ -160,7 +213,7 @@ function resolveImportTarget(
     }
   }
 
-  return null;
+  return workspacePkgMap.get(specifier) ?? null;
 }
 
 function computePageRank(
@@ -358,6 +411,7 @@ export async function scanCodeGraph(repoRoot: string): Promise<CodeGraph> {
   const targetFiles = codeFiles.length > 0 ? codeFiles : scan.files.filter((f) => f.language !== "other");
   const fileSet = new Set(targetFiles.map((f) => f.relPath));
   const workspacePkgMap = buildWorkspacePackageMap([...scan.manifests, ...targetFiles]);
+  const importConfigs = buildImportConfigs(repoRoot, scan.manifests);
   const goModules = scan.manifests.filter((file) => basename(file.relPath) === "go.mod").flatMap((file) => {
     const module = /^\s*module\s+(?:"([^"]+)"|([^\s]+))/m.exec(file.content);
     return module ? [{ prefix: module[1] ?? module[2], directory: posix.dirname(file.relPath) }] : [];
@@ -385,6 +439,11 @@ export async function scanCodeGraph(repoRoot: string): Promise<CodeGraph> {
   for (const file of targetFiles) {
     const meta = metadataByFile.get(file.relPath);
     if (!meta) continue;
+    let config: ImportConfig | undefined;
+    if (file.language === "typescript" || file.language === "javascript") {
+      let dir = posix.dirname(file.relPath);
+      while (!(config = importConfigs.get(dir)) && dir !== ".") dir = posix.dirname(dir);
+    }
     for (const imp of meta.imports) {
       let targets: string[];
       if (file.language === "go") {
@@ -394,7 +453,7 @@ export async function scanCodeGraph(repoRoot: string): Promise<CodeGraph> {
           : imp.specifier.startsWith(".") ? posix.join(posix.dirname(file.relPath), imp.specifier) : "";
         targets = goPackages.get(directory) ?? [];
       } else {
-        const resolve = (specifier: string) => resolveImportTarget(file.relPath, specifier, fileSet, workspacePkgMap, file.language);
+        const resolve = (specifier: string) => resolveImportTarget(file.relPath, specifier, fileSet, workspacePkgMap, file.language, config);
         const resolved = resolve(imp.specifier) ?? (imp.fallback ? resolve(imp.fallback) : null);
         targets = resolved ? [resolved] : [];
       }

@@ -22,6 +22,37 @@ afterEach(async () => {
 });
 
 describe("code-graph analyzer", () => {
+  it("resolves TypeScript paths, JS substitutions and baseUrl through the closest config", async () => {
+    const root = await fixture();
+    await mkdir(join(root, "src/lib"), { recursive: true });
+    await mkdir(join(root, "apps/child/lib"), { recursive: true });
+    await mkdir(join(root, "fallback"), { recursive: true });
+    const sources = {
+      "tsconfig.json": '{ // JSON comments and trailing commas are valid here\n "compilerOptions": { "baseUrl": "src", "paths": { "@scope/*/api": ["missing/*", "lib/*.js"], "exact": ["lib/service.ts"], }, }, }',
+      "tsconfig.build.json": "{}",
+      "src/index.ts": 'import { x } from "@scope/service/api"; import { y } from "lib/base"; import { z } from "exact";',
+      "src/lib/service.ts": "export const x = true;",
+      "src/lib/base.ts": "export const y = true;",
+      "apps/child/jsconfig.json": '{"compilerOptions":{"paths":{"@scope/*/api":["lib/*.js"]}}}',
+      "apps/child/index.js": 'import { x } from "@scope/service/api";',
+      "apps/child/lib/service.ts": "export const x = false;",
+      "fallback/tsconfig.json": "{",
+      "fallback/index.ts": 'import { x } from "@scope/service/api";'
+    };
+    await Promise.all(Object.entries(sources).map(([name, content]) => writeFile(join(root, name), content)));
+    const scan = await scanRepositoryFiles(root, 1);
+    expect(scan.manifests.map(({ relPath }) => relPath)).toEqual(expect.arrayContaining([
+      "tsconfig.json", "tsconfig.build.json", "apps/child/jsconfig.json", "fallback/tsconfig.json"
+    ]));
+    const graph = await scanCodeGraph(root);
+    expect(graph.edges.map(({ id }) => id).sort()).toEqual([
+      "apps/child/index.js->apps/child/lib/service.ts",
+      "fallback/index.ts->src/lib/service.ts",
+      "src/index.ts->src/lib/base.ts",
+      "src/index.ts->src/lib/service.ts"
+    ]);
+  });
+
   it("detects stylesheet, markup and configuration languages without indexing them in the graph", async () => {
     const root = await fixture();
     const languages = { "theme.CSS": "css", "index.html": "html", "legacy.htm": "html", "app.yml": "yaml", "app.yaml": "yaml" };
