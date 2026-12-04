@@ -4,6 +4,7 @@ import {
   activeFocusHeight,
   activeFocusWidth,
   buildExplorationGraph,
+  describeExplorationEdge,
   explorationNodeHeight,
   explorationNodeWidth
 } from "./explorationGraph.js";
@@ -268,5 +269,91 @@ describe("exploration graph", () => {
     });
     expect(overlays.domains.map((d) => d.id)).toEqual(["apps/server", "packages/narrator"]);
     expect(explore(1)).toEqual(baseline);
+  });
+
+  it("records trail step spans and summaries on exploration edges", () => {
+    const res = explore(2);
+    const trail = res.edges.find((edge) => edge.kind === "trail");
+    expect(trail).toMatchObject({
+      from: serverEntry,
+      to: loader,
+      fromStepIndex: 1,
+      stepIndex: 2,
+      label: "搜索线索",
+      summary: "定位配置入口",
+      active: true
+    });
+  });
+
+  it("describes dependency, trail, clue, and blast edges cleanly for hover tooltips", () => {
+    const res = explore(3, { showCandidates: true, showBlast: true });
+    const importEdge = res.edges.find((e) => e.kind === "dependency" && e.relationship === "import")!;
+    const exportEdge = res.edges.find((e) => e.kind === "dependency" && e.relationship === "export")!;
+    const trailEdge = res.edges.find((e) => e.kind === "trail" && e.to === loader)!;
+
+    expect(describeExplorationEdge(importEdge, graph)).toEqual({
+      badge: "静态依赖 · import",
+      direction: "index.ts → loader.ts",
+      detail: "index.ts 通过 import 引入了 apps/server/src/loader.ts",
+      symbolsHint: "目标符号：loadConfig"
+    });
+
+    expect(describeExplorationEdge(exportEdge, graph)).toEqual({
+      badge: "静态导出 · export",
+      direction: "loader.ts → heuristic.ts",
+      detail: "loader.ts 重新导出（export）了 packages/narrator/src/heuristic.ts 的模块接口",
+      symbolsHint: "目标符号：splitSentences · extractIntent"
+    });
+
+    expect(
+      describeExplorationEdge(
+        {
+          id: "require:test",
+          from: narratorCore,
+          to: narratorCfg,
+          kind: "dependency",
+          relationship: "require"
+        },
+        graph
+      )
+    ).toEqual({
+      badge: "静态依赖 · require",
+      direction: "heuristic.ts → config.ts",
+      detail: "heuristic.ts 通过 require 加载了 packages/narrator/src/config.ts",
+      symbolsHint: undefined
+    });
+
+    expect(describeExplorationEdge(trailEdge, graph)).toEqual({
+      badge: "探索轨迹 · 第 2→3 步",
+      direction: "index.ts → loader.ts",
+      detail: "搜索线索：定位配置入口"
+    });
+
+    const clueStep = step(1, {
+      phase: "search",
+      actionKind: "grep",
+      primaryFile: serverEntry,
+      discoveredFiles: [
+        { file: serverEntry, role: "focus" },
+        { file: narratorCfg, role: "candidate", reason: "grep hit config" }
+      ]
+    });
+    const clueRes = buildExplorationGraph(graph, session(1, [steps[0], clueStep]), {
+      showCandidates: true
+    });
+    const clueEdge = clueRes.edges.find((e) => e.kind === "clue")!;
+    expect(describeExplorationEdge(clueEdge, graph)).toEqual({
+      badge: "搜索线索 · 第 2 步",
+      direction: "index.ts → config.ts",
+      detail: "探索 index.ts 时顺带发现的候选关联文件（grep hit config），目前无直接静态依赖边"
+    });
+
+    const blastRes = explore(1, { showBlast: true });
+    const blastEdge = blastRes.edges.find((e) => e.kind === "blast" && e.to === loader)!;
+    expect(describeExplorationEdge(blastEdge, graph)).toEqual({
+      badge: "改动影响 · Blast Radius",
+      direction: "index.ts → loader.ts",
+      detail: "修改 index.ts 时，apps/server/src/loader.ts 位于其上游依赖影响半径内，建议联动验证"
+    });
   });
 });

@@ -83,9 +83,18 @@ export interface ExplorationEdge {
   to: string;
   kind: "trail" | "dependency" | "clue" | "blast";
   active?: boolean;
+  fromStepIndex?: number;
   stepIndex?: number;
   label?: string;
+  summary?: string;
   relationship?: CodeEdge["kind"];
+}
+
+export interface ExplorationEdgeDescription {
+  badge: string;
+  direction: string;
+  detail: string;
+  symbolsHint?: string;
 }
 
 export interface ExplorationGraphResult {
@@ -262,6 +271,76 @@ function extractStepSignals(step: TourStep): {
   return { primary, related };
 }
 
+function clipSummary(raw: string | undefined, maxLen = 110): string | undefined {
+  const text = raw?.trim().replace(/\s+/g, " ");
+  if (!text) return undefined;
+  return text.length > maxLen ? `${text.slice(0, maxLen - 1)}…` : text;
+}
+
+export function describeExplorationEdge(
+  edge: ExplorationEdge,
+  graph: CodeGraph | null
+): ExplorationEdgeDescription {
+  const fromName = basename(edge.from);
+  const toName = basename(edge.to);
+  const direction = `${fromName} → ${toName}`;
+
+  if (edge.kind === "dependency") {
+    const rel = edge.relationship ?? "import";
+    const badge =
+      rel === "export"
+        ? "静态导出 · export"
+        : rel === "require"
+          ? "静态依赖 · require"
+          : "静态依赖 · import";
+    const detail =
+      rel === "export"
+        ? `${fromName} 重新导出（export）了 ${edge.to} 的模块接口`
+        : rel === "require"
+          ? `${fromName} 通过 require 加载了 ${edge.to}`
+          : `${fromName} 通过 import 引入了 ${edge.to}`;
+    const targetSymbols = graph?.nodes
+      .find((n) => n.id === edge.to)
+      ?.symbols.slice(0, 3)
+      .map((s) => s.name)
+      .filter(Boolean);
+    const symbolsHint = targetSymbols?.length
+      ? `目标符号：${targetSymbols.join(" · ")}`
+      : undefined;
+    return { badge, direction, detail, symbolsHint };
+  }
+
+  if (edge.kind === "trail") {
+    const stepSpan =
+      typeof edge.fromStepIndex === "number" && typeof edge.stepIndex === "number"
+        ? `第 ${edge.fromStepIndex + 1}→${edge.stepIndex + 1} 步`
+        : typeof edge.stepIndex === "number"
+          ? `第 ${edge.stepIndex + 1} 步`
+          : "探索跳转";
+    const badge = `探索轨迹 · ${stepSpan}`;
+    const label = edge.label?.trim();
+    const summary = edge.summary?.trim();
+    const detail =
+      label && summary && !summary.startsWith(label)
+        ? `${label}：${summary}`
+        : summary || label || "模型按阅读顺序从上一个文件跳转到当前文件";
+    return { badge, direction, detail };
+  }
+
+  if (edge.kind === "clue") {
+    const badge = `搜索线索${typeof edge.stepIndex === "number" ? ` · 第 ${edge.stepIndex + 1} 步` : ""}`;
+    const reasonText = edge.summary?.trim();
+    const detail = `探索 ${fromName} 时顺带发现的候选关联文件${reasonText ? `（${reasonText}）` : ""}，目前无直接静态依赖边`;
+    return { badge, direction, detail };
+  }
+
+  return {
+    badge: "改动影响 · Blast Radius",
+    direction,
+    detail: `修改 ${fromName} 时，${edge.to} 位于其上游依赖影响半径内，建议联动验证`
+  };
+}
+
 interface RawDiscovery {
   file: string;
   moduleId: string;
@@ -298,8 +377,12 @@ export function buildExplorationGraph(
   const discoveries = new Map<string, RawDiscovery>();
   const primaryFiles = new Set<string>();
   const trails = new Map<string, ExplorationEdge>();
-  const clues = new Map<string, { from: string; to: string; stepIndex: number }>();
+  const clues = new Map<
+    string,
+    { from: string; to: string; stepIndex: number; reason?: string }
+  >();
   let previousFile: string | undefined;
+  let previousStepIndex: number | undefined;
 
   function recordDiscovery(
     file: string,
@@ -367,7 +450,12 @@ export function buildExplorationGraph(
       ) {
         const pairKey = `${anchorForClues}=>${rel.file}`;
         if (!clues.has(pairKey)) {
-          clues.set(pairKey, { from: anchorForClues, to: rel.file, stepIndex: index });
+          clues.set(pairKey, {
+            from: anchorForClues,
+            to: rel.file,
+            stepIndex: index,
+            reason: rel.reason
+          });
         }
       }
     }
@@ -375,17 +463,26 @@ export function buildExplorationGraph(
     if (primary && previousFile && primary !== previousFile) {
       const id = `trail:${JSON.stringify([previousFile, primary])}`;
       const label = step.narrator?.transitionLabel || step.transitionLabel;
+      const summary = clipSummary(
+        step.narrator?.why || step.narrator?.title || step.toolSummary,
+        110
+      );
       trails.set(id, {
         id,
         from: previousFile,
         to: primary,
         kind: "trail",
+        fromStepIndex: previousStepIndex,
         stepIndex: index,
         active: index === activeIndex,
-        label
+        label,
+        summary
       });
     }
-    if (primary) previousFile = primary;
+    if (primary) {
+      previousFile = primary;
+      previousStepIndex = index;
+    }
   }
 
   // Spine nodes = non-candidate discoveries or any file anchored as a step's primary focus.
@@ -558,6 +655,7 @@ export function buildExplorationGraph(
       to: clue.to,
       kind: "clue",
       stepIndex: clue.stepIndex,
+      summary: clue.reason,
       active: clue.stepIndex === activeIndex
     });
   }

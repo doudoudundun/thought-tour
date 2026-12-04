@@ -11,6 +11,7 @@ import { Crosshair, HelpCircle, Layers, Maximize, Minus, Plus, RotateCcw } from 
 import type { CodeGraph, TourSession } from "@thought-tour/shared";
 import {
   buildExplorationGraph,
+  describeExplorationEdge,
   type ExplorationEdge,
   type ExplorationNode,
   type ExplorationNodeKind
@@ -164,6 +165,21 @@ function shortName(file: string, width: number) {
   return clipText(basename(file), width, 6.9);
 }
 
+function EdgeLegendGlyph({ kind }: { kind: ExplorationEdge["kind"] }) {
+  return (
+    <svg
+      width="24"
+      height="10"
+      viewBox="0 0 24 10"
+      className={`legend-swatch-svg is-${kind}`}
+      aria-hidden="true"
+    >
+      <line x1="1" y1="5" x2={kind === "clue" ? "23" : "18"} y2="5" />
+      {kind !== "clue" && <path d="M 16 1.5 L 23 5 L 16 8.5 Z" className="legend-swatch-arrow" />}
+    </svg>
+  );
+}
+
 export function CodeGraphView({
   graph,
   session,
@@ -179,6 +195,7 @@ export function CodeGraphView({
   const [size, setSize] = useState<Size>({ width: 0, height: 0 });
   const [manualCamera, setManualCamera] = useState<Camera | null>(null);
   const [hoveredFile, setHoveredFile] = useState<string | null>(null);
+  const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
   const [focusedFile, setFocusedFile] = useState<string | null>(null);
   const [showCandidates, setShowCandidates] = useState(false);
   const [legendOpen, setLegendOpen] = useState(false);
@@ -193,7 +210,23 @@ export function CodeGraphView({
   const byFile = useMemo(() => new Map(nodes.map((node) => [node.file, node])), [nodes]);
   const metadata = useMemo(() => new Map(graph?.nodes.map((node) => [node.id, node])), [graph]);
   const inspectKey = hoveredFile ?? focusedFile;
-  const hoveredNode = byFile.get(inspectKey ?? "");
+  const hoveredNode = hoveredEdgeId ? undefined : byFile.get(inspectKey ?? "");
+  const hoveredEdge =
+    !dragging && hoveredEdgeId
+      ? edges.find((edge) => edge.id === hoveredEdgeId) ?? null
+      : null;
+  const hoveredEdgeFrom = hoveredEdge ? byFile.get(hoveredEdge.from) : undefined;
+  const hoveredEdgeTo = hoveredEdge ? byFile.get(hoveredEdge.to) : undefined;
+  const hoveredEdgeGeom =
+    hoveredEdge && hoveredEdgeFrom && hoveredEdgeTo
+      ? edgeGeometry(hoveredEdgeFrom, hoveredEdgeTo, hoveredEdge.kind)
+      : null;
+  const hoveredEdgeInfo = useMemo(
+    () => (hoveredEdge ? describeExplorationEdge(hoveredEdge, graph) : null),
+    [graph, hoveredEdge]
+  );
+  const hasClueEdges = useMemo(() => edges.some((edge) => edge.kind === "clue"), [edges]);
+  const hasBlastEdges = useMemo(() => edges.some((edge) => edge.kind === "blast"), [edges]);
   const cameraAnchor = (lastStepFile ? byFile.get(lastStepFile) : undefined) ?? nodes[0];
   const fitted = useMemo(() => fit(nodes, domains, size), [domains, nodes, size]);
   const auto =
@@ -218,6 +251,7 @@ export function CodeGraphView({
   useEffect(() => {
     setManualCamera(null);
     setHoveredFile(null);
+    setHoveredEdgeId(null);
   }, [session?.id, session?.activeStepIndex, showBlast, showCandidates]);
 
   useEffect(() => {
@@ -272,6 +306,7 @@ export function CodeGraphView({
   function startPan(event: PointerEvent<SVGSVGElement>) {
     if (event.button !== 0 || (event.target as Element).closest("[data-file]")) return;
     event.currentTarget.setPointerCapture(event.pointerId);
+    setHoveredEdgeId(null);
     drag.current = { x: event.clientX, y: event.clientY, camera };
     setDragging(true);
   }
@@ -454,32 +489,52 @@ export function CodeGraphView({
                 ))}
               </g>
 
-              {/* Edges with Hover Illumination */}
-              <g className="exploration-edges" aria-hidden="true">
+              {/* Edges with Hover Illumination & Arrow Hit Targets */}
+              <g className="exploration-edges">
                 {edges.map((edge) => {
                   const fromNode = byFile.get(edge.from);
                   const toNode = byFile.get(edge.to);
                   if (!fromNode || !toNode) return null;
                   const { d } = edgeGeometry(fromNode, toNode, edge.kind);
-                  const relatedHover =
+                  const isHoveredEdge = hoveredEdge?.id === edge.id;
+                  const relatedNodeHover =
+                    !hoveredEdge &&
                     inspectKey !== null &&
                     (edge.from === inspectKey || edge.to === inspectKey);
-                  const hoverClass = inspectKey
-                    ? relatedHover
+                  const hoverClass = hoveredEdge
+                    ? isHoveredEdge
                       ? " is-lit"
                       : " is-dim"
-                    : "";
+                    : inspectKey
+                      ? relatedNodeHover
+                        ? " is-lit"
+                        : " is-dim"
+                      : "";
+                  const desc = describeExplorationEdge(edge, graph);
                   return (
-                    <path
-                      key={edge.id}
-                      className={`exploration-edge ${edge.kind}${edge.active ? " is-current" : ""}${hoverClass}`}
-                      d={d}
-                      markerEnd={
-                        edge.kind === "clue" ? undefined : `url(#${markerPrefix}-${edge.kind})`
-                      }
-                    >
-                      <title>{edge.label || edge.relationship || edge.kind}</title>
-                    </path>
+                    <g key={edge.id} className="exploration-edge-group">
+                      <path
+                        className={`exploration-edge ${edge.kind}${edge.active ? " is-current" : ""}${hoverClass}`}
+                        d={d}
+                        markerEnd={
+                          edge.kind === "clue" ? undefined : `url(#${markerPrefix}-${edge.kind})`
+                        }
+                      />
+                      <path
+                        className="exploration-edge-hit"
+                        d={d}
+                        aria-label={`${desc.badge}：${desc.direction} — ${desc.detail}`}
+                        onMouseEnter={() => {
+                          setHoveredFile(null);
+                          setHoveredEdgeId(edge.id);
+                        }}
+                        onMouseLeave={() =>
+                          setHoveredEdgeId((current) => (current === edge.id ? null : current))
+                        }
+                      >
+                        <title>{`${desc.badge} · ${desc.direction}\n${desc.detail}`}</title>
+                      </path>
+                    </g>
                   );
                 })}
               </g>
@@ -519,6 +574,10 @@ export function CodeGraphView({
                 const showSymbolRow =
                   entry.active &&
                   (entry.focusedSymbols.length > 0 || Boolean(entry.focusRangeLabel));
+                const isEdgeEndpoint =
+                  hoveredEdge !== null &&
+                  (hoveredEdge.from === entry.file || hoveredEdge.to === entry.file);
+                const isEdgeDim = hoveredEdge !== null && !isEdgeEndpoint;
 
                 return (
                   <g key={entry.file} transform={`translate(${entry.x} ${entry.y})`}>
@@ -528,8 +587,11 @@ export function CodeGraphView({
                       tabIndex={0}
                       aria-label={`打开 ${entry.file}`}
                       aria-current={entry.active ? "step" : undefined}
-                      className={`exploration-node ${entry.kind}${entry.active ? " is-current" : ""}${entry.affected ? " is-affected" : ""}${displayedFile === entry.file ? " is-open" : ""}${entry.newlyDiscovered ? " is-new" : ""}`}
-                      onMouseEnter={() => setHoveredFile(entry.file)}
+                      className={`exploration-node ${entry.kind}${entry.active ? " is-current" : ""}${entry.affected ? " is-affected" : ""}${displayedFile === entry.file ? " is-open" : ""}${entry.newlyDiscovered ? " is-new" : ""}${isEdgeEndpoint ? " is-edge-endpoint" : ""}${isEdgeDim ? " is-edge-dim" : ""}`}
+                      onMouseEnter={() => {
+                        setHoveredEdgeId(null);
+                        setHoveredFile(entry.file);
+                      }}
                       onMouseLeave={() => setHoveredFile(null)}
                       onFocus={() => {
                         setFocusedFile(entry.file);
@@ -646,6 +708,43 @@ export function CodeGraphView({
             </g>
           </svg>
 
+          {hoveredEdge && hoveredEdgeInfo && hoveredEdgeGeom && size.width > 0 && (() => {
+            const rawX = camera.x + hoveredEdgeGeom.midX * camera.scale;
+            const rawY = camera.y + hoveredEdgeGeom.midY * camera.scale;
+            const cardWidth = Math.min(316, Math.max(220, size.width - 24));
+            const left = Math.max(12, Math.min(size.width - cardWidth - 12, rawX - cardWidth / 2));
+            const placeBelow = rawY < 160;
+            const top = placeBelow
+              ? Math.min(Math.max(48, size.height - 96), Math.max(48, rawY + 14))
+              : Math.max(120, Math.min(Math.max(120, size.height - 54), rawY - 14));
+            const showFullPaths =
+              hoveredEdge.from.includes("/") || hoveredEdge.to.includes("/");
+            return (
+              <div
+                className={`exploration-edge-tooltip${placeBelow ? "" : " is-above"}`}
+                style={{ left: `${left}px`, top: `${top}px`, width: `${cardWidth}px` }}
+                role="status"
+              >
+                <div className="edge-tooltip-header">
+                  <EdgeLegendGlyph kind={hoveredEdge.kind} />
+                  <span className={`edge-tooltip-badge is-${hoveredEdge.kind}`}>
+                    {hoveredEdgeInfo.badge}
+                  </span>
+                </div>
+                <div className="edge-tooltip-direction">{hoveredEdgeInfo.direction}</div>
+                {showFullPaths && (
+                  <div className="edge-tooltip-paths">
+                    {hoveredEdge.from} → {hoveredEdge.to}
+                  </div>
+                )}
+                <p className="edge-tooltip-detail">{hoveredEdgeInfo.detail}</p>
+                {hoveredEdgeInfo.symbolsHint && (
+                  <div className="edge-tooltip-symbols">{hoveredEdgeInfo.symbolsHint}</div>
+                )}
+              </div>
+            );
+          })()}
+
           {hoveredNode && (
             <div className="exploration-file-meta" role="status" title={hoveredNode.file}>
               <span>{hoveredNode.file}</span>
@@ -668,22 +767,70 @@ export function CodeGraphView({
             </div>
           )}
 
+          <div className="exploration-legend-bar" aria-label="连线图例摘要">
+            <span className="legend-bar-item" title="import / export / require 静态代码依赖">
+              <EdgeLegendGlyph kind="dependency" />
+              <span>代码依赖</span>
+            </span>
+            <span className="legend-bar-item" title="模型阅读或编辑的先后跳转路径">
+              <EdgeLegendGlyph kind="trail" />
+              <span>探索轨迹</span>
+            </span>
+            {hasClueEdges && (
+              <span className="legend-bar-item" title="探索过程中搜到的候选线索">
+                <EdgeLegendGlyph kind="clue" />
+                <span>搜索线索</span>
+              </span>
+            )}
+            {hasBlastEdges && (
+              <span className="legend-bar-item" title="改动当前文件可能波及的上游文件">
+                <EdgeLegendGlyph kind="blast" />
+                <span>影响范围</span>
+              </span>
+            )}
+            <button
+              type="button"
+              className={`legend-bar-btn${legendOpen ? " active" : ""}`}
+              onClick={() => setLegendOpen((v) => !v)}
+              aria-expanded={legendOpen}
+              title="展开或收起完整图例（节点与箭头）"
+            >
+              图例
+            </button>
+          </div>
+
           {legendOpen && (
             <div className="exploration-legend-popover" role="dialog" aria-label="探索图图例">
+              <div className="legend-section-title">连线箭头（悬停箭头看详情）</div>
+              <div className="legend-row">
+                <EdgeLegendGlyph kind="dependency" />
+                <span>静态依赖（import / export / require）</span>
+              </div>
+              <div className="legend-row">
+                <EdgeLegendGlyph kind="trail" />
+                <span>模型探索轨迹（按步骤跳转）</span>
+              </div>
+              <div className="legend-row">
+                <EdgeLegendGlyph kind="clue" />
+                <span>搜索发现线索（无直接静态依赖）</span>
+              </div>
+              <div className="legend-row">
+                <EdgeLegendGlyph kind="blast" />
+                <span>改动影响范围（开启「线索与影响」）</span>
+              </div>
+              <div className="legend-divider" />
+              <div className="legend-section-title">文件节点</div>
               <div className="legend-row">
                 <i className="legend-dot is-visited" /> <span>实线：已读核心节点（左侧彩条标识模块）</span>
               </div>
               <div className="legend-row">
-                <i className="legend-dot is-candidate" /> <span>虚线：搜索候选线索（默认折叠按需展开）</span>
+                <i className="legend-dot is-candidate" /> <span>虚线：搜索候选线索（默认折叠）</span>
               </div>
               <div className="legend-row">
-                <i className="legend-dot is-dependency" /> <span>紫标：分析到的关联依赖</span>
+                <i className="legend-dot is-dependency" /> <span>紫标：关联依赖文件</span>
               </div>
               <div className="legend-row">
                 <i className="legend-dot is-edited" /> <span>绿标：编辑 / 拟修改文件</span>
-              </div>
-              <div className="legend-row">
-                <i className="legend-line" /> <span>悬停节点高亮关联依赖边与探索轨迹</span>
               </div>
             </div>
           )}
