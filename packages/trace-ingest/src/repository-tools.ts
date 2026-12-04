@@ -135,6 +135,9 @@ export interface TaskBase {
   graph?: CodeGraph | null;
   onStep: (step: TourStep) => void | Promise<void>;
   signal?: AbortSignal;
+  priorMessages?: Array<{ role: "user" | "assistant"; content: string }>;
+  priorExploredSummary?: string;
+  stepOffset?: number;
 }
 
 export interface ToolObservation {

@@ -14,14 +14,15 @@ function keywords(task: string): string[] {
   return [...new Set(words)].slice(0, 30);
 }
 
-export async function runLocalGuidedTask(input: TaskBase): Promise<TourStep[]> {
+export async function runLocalGuidedTask(input: TaskBase & { maxSteps?: number }): Promise<TourStep[]> {
   const graph = await taskGraph(input);
   const steps: TourStep[] = [];
+  const max = Number.isSafeInteger(input.maxSteps) ? Math.max(1, Math.min(input.maxSteps!, 40)) : 40;
   const rank = [...graph.nodes].sort((a, b) => b.pageRank - a.pageRank || Number(b.isEntryPoint) - Number(a.isEntryPoint) || a.id.localeCompare(b.id));
   async function emit(name: string, observation: ToolObservation, reasoning: string, args?: Record<string, unknown>) {
     input.signal?.throwIfAborted();
     if (steps.length) await delay(250, undefined, { signal: input.signal });
-    const step = makeStep(graph, steps.length, observation, { name, args, reasoning });
+    const step = makeStep(graph, (input.stepOffset ?? 0) + steps.length, observation, { name, args, reasoning });
     steps.push(step);
     await input.onStep(step);
   }
@@ -31,6 +32,7 @@ export async function runLocalGuidedTask(input: TaskBase): Promise<TourStep[]> {
     ...listed, output: graph.modules.map((module) => module.name + " (" + module.fileCount + ")").join("\n")
       + "\n\nEntry points:\n" + (graph.entryPoints.join("\n") || "None detected") + "\n\n" + listed.output
   }, "Start with the scanned modules and entry points to identify where to look.");
+  if (steps.length >= max) return steps;
 
   const terms = keywords(input.task);
   const files = rank.map((node) => node.id);
@@ -45,6 +47,7 @@ export async function runLocalGuidedTask(input: TaskBase): Promise<TourStep[]> {
       || "No matching lines in the scanned files",
     files: [], searchHits
   }, "Find textual evidence for the task before ranking locations to read.", { pattern: terms.join(" ") });
+  if (steps.length >= max) return steps;
 
   const readFiles: string[] = [];
   for (const path of chosen) {
@@ -55,12 +58,14 @@ export async function runLocalGuidedTask(input: TaskBase): Promise<TourStep[]> {
     await emit("read_file", observation, matched.has(path)
       ? "Read the surrounding code for the search match." : "Inspect a highly referenced file to understand the adjoining implementation.", args);
     readFiles.push(path);
+    if (steps.length >= max) return steps;
   }
   if (!readFiles.length) {
     await emit("read_file", {
       phase: "read", actionKind: "read", summary: "Check available source files",
       output: "No readable source files were found in the scanned graph.", files: []
     }, "A source read requires a readable file in the workspace graph.");
+    if (steps.length >= max) return steps;
   }
 
   const central = readFiles[0];
@@ -68,6 +73,7 @@ export async function runLocalGuidedTask(input: TaskBase): Promise<TourStep[]> {
     ? await observeTool("inspect_dependencies", { path: central }, graph, input.signal)
     : { phase: "read", actionKind: "deps", summary: "Check dependency availability", output: "No inspected file has a graph node.", files: [] } as const;
   await emit("inspect_dependencies", { ...dependencies, files: [...dependencies.files] }, "Trace imports and callers before outlining a change.");
+  if (steps.length >= max) return steps;
 
   const plan = central
     ? [

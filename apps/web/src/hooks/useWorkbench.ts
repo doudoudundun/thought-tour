@@ -1,15 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  ChatChannel,
+  ChatMessage,
   ClientsStatus,
   CodeGraph,
+  DissectionSkillSummary,
   DshProviderPreset,
   DshSessionSummary,
   DualModelConfigSummary,
   FileContentResponse,
   ReasoningEffort,
   ServerWsEvent,
+  SessionDossier,
   TourSession,
   TourStep,
+  WorkbenchStateResponse,
   WorkspaceFileEntry,
   WorkspaceFilesResponse
 } from "@thought-tour/shared";
@@ -32,6 +37,52 @@ export interface ConfigUpdatePayload {
     apiKey?: string;
     model?: string;
     reasoningEffort?: ReasoningEffort;
+  };
+}
+
+const DEFAULT_SKILLS: DissectionSkillSummary[] = [
+  {
+    id: "intent-dissector",
+    name: "意图拆解",
+    description: "解析先前模型想干什么、阶段脉络与思维转折",
+    source: "builtin",
+    suggestedQuestions: [
+      "之前的模型整体想解决什么问题？",
+      "为什么当前这一步要看这个文件？",
+      "模型在探索过程中走过哪些弯路或换过几次思路？"
+    ]
+  }
+];
+
+function upsertChatMessage(
+  existing: ChatMessage[] | undefined,
+  incoming: ChatMessage
+): ChatMessage[] {
+  const base = (existing ?? []).filter((m) => !m.id.startsWith("optimistic:"));
+  const idx = base.findIndex((m) => m.id === incoming.id);
+  if (idx >= 0) {
+    return base.map((m, i) => (i === idx ? incoming : m));
+  }
+  return [...base, incoming];
+}
+
+function mergeSessionFromHttp(
+  prev: TourSession | null,
+  incoming: TourSession
+): TourSession {
+  if (!prev || prev.id !== incoming.id) return incoming;
+  return {
+    ...incoming,
+    steps: incoming.steps.length >= prev.steps.length ? incoming.steps : prev.steps,
+    actorMessages:
+      (incoming.actorMessages?.length ?? 0) >= (prev.actorMessages?.length ?? 0)
+        ? incoming.actorMessages
+        : prev.actorMessages,
+    narratorMessages:
+      (incoming.narratorMessages?.length ?? 0) >= (prev.narratorMessages?.length ?? 0)
+        ? incoming.narratorMessages
+        : prev.narratorMessages,
+    dossier: incoming.dossier ?? prev.dossier
   };
 }
 
@@ -75,6 +126,7 @@ export function useWorkbench() {
   const [config, setConfig] = useState<DualModelConfigSummary | null>(null);
   const [dshProviders, setDshProviders] = useState<DshProviderPreset[]>([]);
   const [clients, setClients] = useState<ClientsStatus>({ web: 0, vscode: 0 });
+  const [skills, setSkills] = useState<DissectionSkillSummary[]>(DEFAULT_SKILLS);
   const [wsConnected, setWsConnected] = useState(false);
 
   const [inspection, setInspection] = useState<{ scope: string; path: string; line?: number } | null>(null);
@@ -83,6 +135,10 @@ export function useWorkbench() {
 
   const [scanning, setScanning] = useState(false);
   const [runningTask, setRunningTask] = useState(false);
+  const [sendingActor, setSendingActor] = useState(false);
+  const [sendingNarrator, setSendingNarrator] = useState(false);
+  const [pendingNarratorQuestion, setPendingNarratorQuestion] = useState<string | null>(null);
+  const [analyzingDossier, setAnalyzingDossier] = useState(false);
   const [dshSessions, setDshSessions] = useState<DshSessionSummary[]>([]);
   const [loadingDshSessions, setLoadingDshSessions] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -92,13 +148,7 @@ export function useWorkbench() {
 
   const refreshState = useCallback(async () => {
     try {
-      const state = await apiFetch<{
-        graph: CodeGraph | null;
-        session: TourSession | null;
-        config: DualModelConfigSummary;
-        dshProviders: DshProviderPreset[];
-        clients: ClientsStatus;
-      }>("/api/state");
+      const state = await apiFetch<WorkbenchStateResponse>("/api/state");
       if (!receivedWsState.current) {
         setGraph(state.graph);
         setSession(state.session);
@@ -106,6 +156,9 @@ export function useWorkbench() {
       }
       setConfig(state.config);
       setDshProviders(state.dshProviders ?? []);
+      if (state.skills?.length) {
+        setSkills(state.skills);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "加载工作台状态失败");
     }
@@ -204,6 +257,23 @@ export function useWorkbench() {
             break;
           case "clients.status":
             setClients(parsed.clients);
+            break;
+          case "chat.message":
+            setSession((prev) => {
+              if (!prev) return prev;
+              const field =
+                parsed.channel === "actor" ? "actorMessages" : "narratorMessages";
+              return {
+                ...prev,
+                [field]: upsertChatMessage(prev[field], parsed.message),
+                updatedAt: parsed.message.timestamp
+              };
+            });
+            break;
+          case "session.dossier":
+            setSession((prev) =>
+              prev ? { ...prev, dossier: parsed.dossier } : prev
+            );
             break;
         }
       };
@@ -417,6 +487,8 @@ export function useWorkbench() {
   const clearSession = useCallback(async () => {
     setError(null);
     setRunningTask(false);
+    setSendingActor(false);
+    setSendingNarrator(false);
     try {
       await apiFetch<{ ok: boolean; session: null }>("/api/session/clear", { method: "POST" });
     } catch {
@@ -424,6 +496,147 @@ export function useWorkbench() {
     }
     setSession(null);
     setInspection(null);
+  }, []);
+
+  const sendActorMessage = useCallback(
+    async (
+      message: string,
+      mode: "auto" | "open-cot-api" | "local-guided",
+      options?: { reset?: boolean }
+    ) => {
+      const trimmed = message.trim();
+      if (!trimmed) return;
+      setSendingActor(true);
+      setRunningTask(true);
+      setError(null);
+      try {
+        const res = await apiFetch<{
+          session: TourSession;
+          userMessage: ChatMessage;
+          assistantMessage: ChatMessage;
+        }>("/api/chat/actor", {
+          method: "POST",
+          body: JSON.stringify({ message: trimmed, mode, reset: options?.reset })
+        });
+        setSession((prev) => mergeSessionFromHttp(prev, res.session));
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "发送干活消息失败");
+        setRunningTask(false);
+      } finally {
+        setSendingActor(false);
+      }
+    },
+    []
+  );
+
+  const sendNarratorMessage = useCallback(
+    async (
+      message: string,
+      context?: {
+        skillId?: string;
+        stepIndex?: number;
+        relPath?: string;
+        focusLine?: number;
+      }
+    ) => {
+      const trimmed = message.trim();
+      if (!trimmed) return;
+      const now = new Date().toISOString();
+      const optimisticId = `optimistic:user:${Date.now()}`;
+      setSendingNarrator(true);
+      setPendingNarratorQuestion(trimmed);
+      setError(null);
+      setSession((prev) => {
+        if (!prev) return prev;
+        const optimistic: ChatMessage = {
+          id: optimisticId,
+          channel: "narrator" as ChatChannel,
+          role: "user",
+          content: trimmed,
+          timestamp: now,
+          skillId: context?.skillId ?? prev.activeSkillId,
+          contextStepIndex: context?.stepIndex,
+          contextFile: context?.relPath,
+          status: "ready"
+        };
+        return {
+          ...prev,
+          narratorMessages: [...(prev.narratorMessages ?? []), optimistic]
+        };
+      });
+
+      try {
+        const res = await apiFetch<{
+          session: TourSession;
+          userMessage: ChatMessage;
+          assistantMessage: ChatMessage;
+        }>("/api/chat/narrator", {
+          method: "POST",
+          body: JSON.stringify({
+            message: trimmed,
+            skillId: context?.skillId,
+            stepIndex: context?.stepIndex,
+            relPath: context?.relPath,
+            focusLine: context?.focusLine
+          })
+        });
+        setSession((prev) => {
+          const base = res.session;
+          if (!prev || prev.id !== base.id) return base;
+          const clean = (prev.narratorMessages ?? []).filter((m) => m.id !== optimisticId);
+          let nextMsgs = clean;
+          nextMsgs = upsertChatMessage(nextMsgs, res.userMessage);
+          nextMsgs = upsertChatMessage(nextMsgs, res.assistantMessage);
+          return {
+            ...mergeSessionFromHttp(prev, base),
+            narratorMessages: nextMsgs
+          };
+        });
+      } catch (err) {
+        setSession((prev) =>
+          prev
+            ? {
+                ...prev,
+                narratorMessages: (prev.narratorMessages ?? []).filter(
+                  (m) => m.id !== optimisticId
+                )
+              }
+            : prev
+        );
+        setError(err instanceof Error ? err.message : "向拆解助手提问失败");
+      } finally {
+        setSendingNarrator(false);
+        setPendingNarratorQuestion(null);
+      }
+    },
+    []
+  );
+
+  const analyzeSession = useCallback(async (skillId?: string, forceLlm = true) => {
+    setAnalyzingDossier(true);
+    setError(null);
+    try {
+      const res = await apiFetch<{ dossier: SessionDossier | null; activeSkillId: string }>(
+        "/api/session/analyze",
+        {
+          method: "POST",
+          body: JSON.stringify({ skillId, forceLlm })
+        }
+      );
+      setSession((prev) =>
+        prev
+          ? {
+              ...prev,
+              activeSkillId: res.activeSkillId,
+              dossier: res.dossier ?? prev.dossier
+            }
+          : prev
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "会话意图解析失败");
+    } finally {
+      setAnalyzingDossier(false);
+    }
   }, []);
 
   const fetchDshSessions = useCallback(async () => {
@@ -495,6 +708,7 @@ export function useWorkbench() {
     activeStep,
     config,
     dshProviders,
+    skills,
     clients,
     wsConnected,
     lastStepFile,
@@ -504,6 +718,10 @@ export function useWorkbench() {
     loadingFile,
     scanning,
     runningTask,
+    sendingActor,
+    sendingNarrator,
+    pendingNarratorQuestion,
+    analyzingDossier,
     dshSessions,
     loadingDshSessions,
     error,
@@ -512,6 +730,9 @@ export function useWorkbench() {
     runTask,
     stopTask,
     clearSession,
+    sendActorMessage,
+    sendNarratorMessage,
+    analyzeSession,
     fetchDshSessions,
     importDsh,
     updateConfig,

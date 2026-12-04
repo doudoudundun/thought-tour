@@ -5,7 +5,7 @@ import { createServer, request } from "node:http";
 import { WebSocket } from "ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
-  CodeGraph, DshSessionSummary, DualModelConfigSummary, ServerWsEvent, TourSession, WorkbenchStateResponse, WorkspaceFilesResponse
+  ChatMessage, CodeGraph, DshSessionSummary, DualModelConfigSummary, ServerWsEvent, TourSession, WorkbenchStateResponse, WorkspaceFilesResponse
 } from "@thought-tour/shared";
 import { startServer, type ThoughtTourServer } from "./server.js";
 
@@ -180,6 +180,10 @@ describe("ThoughtTour server", () => {
     expect(web.events.filter((event) => event.type === "step.added")).toHaveLength(6);
     const state = await (await get("/api/state")).json() as WorkbenchStateResponse;
     expect(state.session).toMatchObject({ sourceKind: "local-guided", activeStepIndex: 5, status: "completed" });
+    expect(state.session?.actorMessages).toMatchObject([
+      { role: "user", content: "Trace the load function" },
+      { role: "assistant", status: "ready", stepRange: { from: 0, to: 5 } }
+    ]);
     expect(state.session?.steps[0].narrator).toMatchObject({ source: "heuristic", status: "ready" });
     expect((await post("/api/steps/0/select")).status).toBe(200);
     web.conn.send(JSON.stringify({ type: "nav.next" }));
@@ -195,6 +199,131 @@ describe("ThoughtTour server", () => {
       expect(vscode.events.at(-1)).toEqual(previous);
     });
     expect((await post("/api/steps/1/narrate")).status).toBe(200);
+  });
+
+  it("lists skill summaries and saves a skill on an idle session before scanning a workspace", async () => {
+    const response = await get("/api/skills");
+    expect(response.status).toBe(200);
+    const { skills } = await response.json() as Pick<WorkbenchStateResponse, "skills">;
+    expect(skills?.map(({ id }) => id)).toEqual(["intent-dissector", "architecture-tour", "bug-forensics", "change-impact"]);
+    expect(skills?.every((skill) => skill.source === "file" && skill.suggestedQuestions.length)).toBe(true);
+    expect(skills?.[0]).not.toHaveProperty("instructions");
+    expect((await post("/api/session/analyze", { skillId: "missing" })).status).toBe(400);
+    expect((await post("/api/session/analyze", { forceLlm: "yes" })).status).toBe(400);
+    expect((await post("/api/chat/narrator", { message: "Where is the entry?" })).status).toBe(409);
+    expect((await post("/api/chat/actor", { message: "Trace load" })).status).toBe(409);
+    const selected = await post("/api/session/analyze", { skillId: "architecture-tour" });
+    expect(selected.status).toBe(200);
+    expect(await selected.json()).toEqual({ dossier: null, activeSkillId: "architecture-tour" });
+    await post("/api/workspace/scan", { repoRoot: repo });
+    expect(await (await get("/api/state")).json()).toMatchObject({
+      skills, session: { activeSkillId: "architecture-tour", steps: [], activeStepIndex: -1, status: "idle", repoRoot: repo }
+    });
+  });
+
+  it("answers narrator chat with zero steps, redacts messages in HTTP and WS, and ignores unsafe file paths", async () => {
+    await post("/api/workspace/scan", { repoRoot: repo });
+    await post("/api/config", { narrator: { source: "manual", apiKey: MANUAL_FIXTURE, enabled: false } });
+    await writeFile(join(repo, "snippet.ts"), "const top = 1;\nconst visible = \"" + MANUAL_FIXTURE + "\";");
+    const { events } = await socket("web");
+    const first = await post("/api/chat/narrator", {
+      message: "Explain " + MANUAL_FIXTURE, skillId: "change-impact", stepIndex: 0, relPath: "snippet.ts", focusLine: 2
+    });
+    expect(first.status).toBe(200);
+    const body = await first.text();
+    expect(body).not.toContain(MANUAL_FIXTURE);
+    expect(JSON.parse(body)).toMatchObject({
+      session: { steps: [], activeStepIndex: -1, status: "idle", activeSkillId: "change-impact", actorMessages: [] },
+      userMessage: { channel: "narrator", role: "user", content: "Explain [redacted]" },
+      assistantMessage: { channel: "narrator", role: "assistant", status: "ready", content: expect.stringContaining("snippet.ts:2") }
+    });
+    expect(JSON.parse(body).assistantMessage.content).toContain("const visible");
+    const second = await post("/api/chat/narrator", { message: "Check the file", relPath: "escape.ts" });
+    expect(second.status).toBe(200);
+    expect(await second.text()).not.toContain("outside workspace");
+    expect((await post("/api/chat/narrator", { message: "a".repeat(8001) })).status).toBe(400);
+    await vi.waitFor(() => expect(events.filter((event) => event.type === "chat.message")).toHaveLength(6));
+    expect(JSON.stringify(events)).not.toContain(MANUAL_FIXTURE);
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "chat.message", channel: "narrator", message: expect.objectContaining({ role: "assistant", status: "ready" })
+    }));
+  });
+
+  it("continues actor chat with existing steps, narrator history and skill, then resets explicitly", async () => {
+    await post("/api/workspace/scan", { repoRoot: repo });
+    const { events } = await socket("web");
+    const response = await post("/api/chat/actor", { message: "Trace the loader", mode: "local-guided", maxSteps: 2 });
+    expect(response.status).toBe(202);
+    const first = await response.json() as { session: TourSession; assistantMessage: ChatMessage };
+    expect(first.assistantMessage).toMatchObject({ role: "assistant", status: "pending" });
+    await vi.waitFor(() => expect(app.state.session?.status).toBe("completed"));
+    const analyzed = await post("/api/session/analyze", { skillId: "bug-forensics", forceLlm: true });
+    expect(analyzed.status).toBe(200);
+    expect(await analyzed.json()).toMatchObject({
+      activeSkillId: "bug-forensics", dossier: { source: "heuristic", stepCount: 2, goal: "Trace the loader", skillId: "bug-forensics" }
+    });
+    expect((await post("/api/chat/narrator", { message: "What did it find?", stepIndex: 0 })).status).toBe(200);
+    const before = await (await get("/api/state")).json() as WorkbenchStateResponse;
+    const next = await post("/api/chat/actor", { message: "Follow up on its imports", mode: "local-guided", maxSteps: 1 });
+    expect(next.status).toBe(202);
+    expect((await next.json() as { session: TourSession }).session).toMatchObject({
+      id: first.session.id, activeSkillId: "bug-forensics", steps: before.session?.steps, dossier: before.session?.dossier
+    });
+    await vi.waitFor(() => expect(app.state.session?.status).toBe("completed"));
+    const session = app.state.session!;
+    expect(session.steps.map(({ id, index }) => [id, index])).toEqual([["step:0", 0], ["step:1", 1], ["step:2", 2]]);
+    expect(session.narratorMessages).toHaveLength(2);
+    expect(session.actorMessages).toMatchObject([
+      { role: "user", content: "Trace the loader" },
+      { role: "assistant", status: "ready", stepRange: { from: 0, to: 1 } },
+      { role: "user", content: "Follow up on its imports" },
+      { role: "assistant", status: "ready", stepRange: { from: 2, to: 2 } }
+    ]);
+    await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({
+      type: "session.dossier", dossier: expect.objectContaining({ stepCount: 3, skillId: "bug-forensics" })
+    })));
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "chat.message", channel: "actor", message: expect.objectContaining({ id: first.assistantMessage.id, status: "ready" })
+    }));
+    expect((await post("/api/chat/actor", { message: "A new task", reset: true, mode: "local-guided", maxSteps: 1 })).status).toBe(202);
+    expect(app.state.session).toMatchObject({ activeSkillId: "intent-dissector", narratorMessages: [] });
+    expect(app.state.session?.id).not.toBe(first.session.id);
+  });
+
+  it("keeps actor and narrator requests independent and cancels narrator only when the session is cleared", async () => {
+    await post("/api/workspace/scan", { repoRoot: repo });
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    const chat = vi.spyOn(app.state.narrator, "chat").mockImplementation(async (_input, _config, signal) => {
+      await Promise.race([hold, new Promise<void>((resolve) => signal?.addEventListener("abort", () => resolve(), { once: true }))]);
+      return { content: "Narrator reply", source: "heuristic" };
+    });
+    const opening = await post("/api/chat/actor", { message: "Trace load", mode: "local-guided" });
+    expect(opening.status).toBe(202);
+    const actor = app.state.abort;
+    expect(actor).toBeDefined();
+    try {
+      const pending = post("/api/chat/narrator", { message: "What is the actor looking at?" });
+      await vi.waitFor(() => expect(chat).toHaveBeenCalledOnce());
+      const narratorSignal = chat.mock.calls[0][2];
+      expect((await post("/api/chat/actor", { message: "Too soon", mode: "local-guided" })).status).toBe(409);
+      expect(actor?.signal.aborted).toBe(false);
+      expect(narratorSignal?.aborted).toBe(false);
+      await vi.waitFor(() => expect(app.state.session?.status).toBe("completed"), { timeout: 4000 });
+      release();
+      expect((await pending).status).toBe(200);
+      chat.mockImplementationOnce((_input, _config, signal) => new Promise((resolve) => {
+        signal?.addEventListener("abort", () => resolve({ content: "Old reply", source: "heuristic" }), { once: true });
+      }));
+      const stale = post("/api/chat/narrator", { message: "Start an answer that will be cancelled" });
+      await vi.waitFor(() => expect(chat).toHaveBeenCalledTimes(2));
+      await post("/api/session/clear");
+      expect(chat.mock.calls[1][2]?.aborted).toBe(true);
+      expect((await stale).status).toBe(409);
+      expect(app.state.session).toBeNull();
+    } finally {
+      release();
+    }
   });
 
   it("clears the running task and narration and broadcasts an empty session to web and VS Code", async () => {
@@ -256,13 +385,23 @@ describe("ThoughtTour server", () => {
     const logPath = join(folder, "session.jsonl");
     const line = (value: object) => JSON.stringify(value) + "\n";
     await writeFile(logPath, line({ type: "session/header", title: "Fixture", cwd: repo })
+      + line({ type: "user/message", content: "Trace load\nLook at the original goal." })
       + line({ type: "assistant/message", content: "Hidden " + DSH_FIXTURE }));
     const discovered = await (await get("/api/dsh/sessions?includeEmpty=true")).json() as { sessions: DshSessionSummary[] };
     expect(discovered.sessions).toHaveLength(1);
     const ws = await socket("web");
     const imported = await post("/api/dsh/import", { logPath, liveWatch: true });
     expect(imported.status).toBe(200);
-    expect(await imported.text()).not.toContain(DSH_FIXTURE);
+    const importBody = await imported.text();
+    expect(importBody).not.toContain(DSH_FIXTURE);
+    expect(JSON.parse(importBody).session).toMatchObject({
+      task: "Trace load\nLook at the original goal.",
+      dossier: { source: "heuristic", stepCount: 1 },
+      actorMessages: [
+        { role: "user", content: "Trace load\nLook at the original goal." },
+        { role: "assistant", content: "Hidden [redacted]", stepRange: { from: 0, to: 0 }, status: "ready" }
+      ]
+    });
     await appendFile(logPath, line({ type: "assistant/message", content: "Follow-up " + DSH_FIXTURE }));
     await vi.waitFor(() => expect(ws.events.some((event) => event.type === "step.added")).toBe(true), { timeout: 2500 });
     expect(JSON.stringify(ws.events)).not.toContain(DSH_FIXTURE);
@@ -277,10 +416,37 @@ describe("ThoughtTour server", () => {
     expect(app.state.watcher).toBeUndefined();
   });
 
+  it("publishes an imported heuristic dossier immediately and aborts stale synthesis when the session is cleared", async () => {
+    await post("/api/config", { narrator: {
+      source: "manual", baseUrl: "http://127.0.0.1:8123/v1", model: "fixture", apiKey: MANUAL_FIXTURE, enabled: true
+    } });
+    vi.spyOn(app.state.narrator, "narrateWithLlm").mockImplementation(async (note) => app.state.narrator.narrateInstant(note));
+    const synthesize = vi.spyOn(app.state.narrator, "analyzeSessionWithLlm").mockImplementation(async (input, _config, signal) => {
+      await new Promise<void>((resolve) => signal?.addEventListener("abort", () => resolve(), { once: true }));
+      return { ...app.state.narrator.analyzeSessionInstant(input), source: "llm" };
+    });
+    const logPath = join(dshHome, "session.jsonl");
+    await writeFile(logPath, [
+      { type: "session/header", cwd: repo }, { type: "user/message", content: "Explain the loader" },
+      { type: "assistant/message", content: "I found it." }
+    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+    const { events } = await socket("web");
+    const imported = await post("/api/dsh/import", { logPath });
+    expect(imported.status).toBe(200);
+    expect(await imported.json()).toMatchObject({ session: { dossier: { source: "heuristic", goal: "Explain the loader" } } });
+    await vi.waitFor(() => expect(synthesize).toHaveBeenCalledOnce());
+    const [input, , signal] = synthesize.mock.calls[0];
+    expect(input.importedPrompts).toEqual(["Explain the loader"]);
+    expect((await post("/api/session/clear")).status).toBe(200);
+    expect(signal?.aborted).toBe(true);
+    await vi.waitFor(() => expect(events.at(-1)).toMatchObject({ type: "session.state", session: null }));
+    expect(events.filter((event) => event.type === "session.dossier").map((event) => event.dossier.source)).toEqual(["heuristic"]);
+  });
+
   it("uses the selected DSH model for each role and publishes the asynchronous narration", async () => {
     const calls: Array<{
       authorization?: string; custom?: string | string[];
-      body: { model: string; reasoning_effort?: string; messages: unknown[] };
+      body: { model: string; reasoning_effort?: string; messages: Array<{ role: string; content: string }> };
     }> = [];
     const upstream = createServer(async (request, response) => {
       const chunks: Buffer[] = [];
@@ -289,7 +455,10 @@ describe("ThoughtTour server", () => {
       calls.push({ authorization: request.headers.authorization, custom: request.headers["x-fixture-header"], body });
       const content = body.model === "actor-fixture"
         ? "The loader is the entry point. " + DSH_FIXTURE
-        : JSON.stringify({ title: "Fixture upgraded", why: "Fixture reason" });
+        : body.messages[0].content.includes("synthesize the actor's intent")
+          ? JSON.stringify({ goal: "Trace load", summary: "The loader is the entry point.",
+              phases: [{ title: "Report", startStep: 0, endStep: 0, summary: "Identified the loader." }], pivots: [], keyFiles: [] })
+          : JSON.stringify({ title: "Fixture upgraded", why: "Fixture reason" });
       response.writeHead(200, { "Content-Type": "application/json" });
       response.end(JSON.stringify({ choices: [{ message: { content } }] }));
     });
@@ -315,18 +484,26 @@ describe("ThoughtTour server", () => {
       const { events } = await socket("web");
       expect((await post("/api/tasks/run", { task: "Trace load" })).status).toBe(202);
       await vi.waitFor(() => expect(events.some((event) => event.type === "step.narrated")).toBe(true), { timeout: 4000 });
+      await vi.waitFor(() => expect(app.state.session?.dossier?.source).toBe("llm"));
       expect(events.find((event) => event.type === "step.added")).toMatchObject({ step: { narrator: { source: "heuristic" } } });
       expect(events.find((event) => event.type === "step.narrated")).toMatchObject({
         narrator: { source: "llm", model: "narrator-fixture", title: "Fixture upgraded" }
       });
       expect(JSON.stringify(events)).not.toContain(DSH_FIXTURE);
-      expect(calls).toHaveLength(2);
+      expect(calls).toHaveLength(3);
       expect(calls[0]).toMatchObject({
         authorization: "Bearer " + DSH_FIXTURE, custom: HEADER_FIXTURE,
         body: { model: "actor-fixture", reasoning_effort: "medium" }
       });
       expect(calls[1].body.reasoning_effort).toBeUndefined();
-      expect(JSON.stringify(calls[1].body.messages)).not.toContain(DSH_FIXTURE);
+      expect(JSON.stringify(calls.slice(1).map(({ body }) => body.messages))).not.toContain(DSH_FIXTURE);
+      const analysis = await post("/api/session/analyze", { skillId: "architecture-tour", forceLlm: true });
+      expect(analysis.status).toBe(200);
+      expect(await analysis.json()).toMatchObject({
+        activeSkillId: "architecture-tour", dossier: { source: "llm", skillId: "architecture-tour", goal: "Trace load" }
+      });
+      expect(calls).toHaveLength(4);
+      expect(calls[3].body.messages[0].content).toContain(app.state.skill("architecture-tour").instructions);
     } finally {
       await new Promise<void>((resolve) => upstream.close(() => resolve()));
     }

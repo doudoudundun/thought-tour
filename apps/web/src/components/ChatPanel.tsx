@@ -1,0 +1,774 @@
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import {
+  Brain,
+  ChevronRight,
+  Columns2,
+  Compass,
+  Play,
+  Plus,
+  RefreshCw,
+  Rows2,
+  Send,
+  Sparkles,
+  Square,
+  Wrench,
+  X
+} from "lucide-react";
+import type {
+  ChatChannel,
+  ChatMessage,
+  DissectionSkillSummary,
+  SessionDossier,
+  TourSession,
+  TourStep
+} from "@thought-tour/shared";
+
+export type ChatLayoutMode = "tabs" | "split";
+
+interface ChatPanelProps {
+  open: boolean;
+  mode: ChatLayoutMode;
+  activeTab: ChatChannel;
+  focusTrigger: number;
+  session: TourSession | null;
+  activeStep: TourStep | null;
+  displayedFile: string | null;
+  inspectedLine: number | null;
+  hasGraph: boolean;
+  actorModelName?: string;
+  narratorModelName?: string;
+  skills: DissectionSkillSummary[];
+  runningTask: boolean;
+  sendingActor: boolean;
+  sendingNarrator: boolean;
+  pendingNarratorQuestion: string | null;
+  analyzingDossier: boolean;
+  onChangeMode: (mode: ChatLayoutMode) => void;
+  onChangeTab: (tab: ChatChannel) => void;
+  onClose: () => void;
+  onSendActor: (message: string, reset?: boolean) => Promise<void>;
+  onStopActor: () => Promise<void>;
+  onSendNarrator: (message: string, skillId: string) => Promise<void>;
+  onAnalyzeSession: (skillId: string, forceLlm?: boolean) => Promise<void>;
+  onSelectStep: (stepIndex: number) => void;
+  onInspectFile: (relPath: string, line?: number) => void;
+  onResetSession: () => Promise<void>;
+}
+
+function basename(path?: string | null): string {
+  if (!path) return "";
+  const idx = path.lastIndexOf("/");
+  return idx >= 0 ? path.slice(idx + 1) : path;
+}
+
+function renderInlineFormatting(line: string): ReactNode {
+  const parts = line.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+  return parts.map((part, idx) => {
+    if (!part) return null;
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      return (
+        <code key={idx} className="chat-inline-code">
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return <strong key={idx}>{part.slice(2, -2)}</strong>;
+    }
+    return <span key={idx}>{part}</span>;
+  });
+}
+
+function renderSimpleMarkdown(content: string): ReactNode {
+  const lines = content.split(/\r?\n/);
+  return (
+    <div className="chat-md">
+      {lines.map((line, i) => {
+        const trimmed = line.trim();
+        if (!trimmed) return <div key={i} className="chat-md-gap" />;
+        if (/^[-*•]\s+/.test(trimmed)) {
+          return (
+            <div key={i} className="chat-md-bullet">
+              <span aria-hidden="true">·</span>
+              <span>{renderInlineFormatting(trimmed.replace(/^[-*•]\s+/, ""))}</span>
+            </div>
+          );
+        }
+        if (/^\d+[.)]\s+/.test(trimmed)) {
+          const match = /^(\d+[.)])\s+(.*)$/.exec(trimmed)!;
+          return (
+            <div key={i} className="chat-md-bullet">
+              <span className="chat-md-num">{match[1]}</span>
+              <span>{renderInlineFormatting(match[2])}</span>
+            </div>
+          );
+        }
+        return (
+          <p key={i} className="chat-md-p">
+            {renderInlineFormatting(trimmed)}
+          </p>
+        );
+      })}
+    </div>
+  );
+}
+
+export function ChatPanel({
+  open,
+  mode,
+  activeTab,
+  focusTrigger,
+  session,
+  activeStep,
+  displayedFile,
+  hasGraph,
+  actorModelName,
+  narratorModelName,
+  skills,
+  runningTask,
+  sendingActor,
+  sendingNarrator,
+  pendingNarratorQuestion,
+  analyzingDossier,
+  onChangeMode,
+  onChangeTab,
+  onClose,
+  onSendActor,
+  onStopActor,
+  onSendNarrator,
+  onAnalyzeSession,
+  onSelectStep,
+  onInspectFile,
+  onResetSession
+}: ChatPanelProps) {
+  const [selectedSkillId, setSelectedSkillId] = useState<string>(
+    session?.activeSkillId || skills[0]?.id || "intent-dissector"
+  );
+  const [dossierOpen, setDossierOpen] = useState(false);
+
+  useEffect(() => {
+    if (session?.activeSkillId) {
+      setSelectedSkillId(session.activeSkillId);
+    }
+  }, [session?.activeSkillId]);
+
+  if (!open) return null;
+
+  const isRunning =
+    runningTask || session?.status === "running" || session?.status === "watching";
+  const actorMessages = session?.actorMessages ?? [];
+  const narratorMessages = session?.narratorMessages ?? [];
+  const activeSkill =
+    skills.find((s) => s.id === selectedSkillId) ?? skills[0];
+
+  return (
+    <aside className="chat-panel" aria-label="双模型工作台对话">
+      <div className="pane-header chat-panel-header">
+        {mode === "tabs" ? (
+          <div className="chat-tabs" role="tablist" aria-label="对话频道切换">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "actor"}
+              className={`chat-tab-btn${activeTab === "actor" ? " active" : ""}`}
+              onClick={() => onChangeTab("actor")}
+            >
+              <Wrench size={13} />
+              <span>干活模型</span>
+              {(isRunning || sendingActor) && <i className="chat-pulse-dot" />}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "narrator"}
+              className={`chat-tab-btn${activeTab === "narrator" ? " active" : ""}`}
+              onClick={() => onChangeTab("narrator")}
+            >
+              <Sparkles size={13} />
+              <span>拆解对话</span>
+              {sendingNarrator && <i className="chat-pulse-dot" />}
+            </button>
+          </div>
+        ) : (
+          <div className="chat-split-heading">
+            <Sparkles size={14} />
+            <span>干活 + 拆解双框</span>
+          </div>
+        )}
+
+        <div className="chat-header-actions">
+          <button
+            type="button"
+            className={`btn-icon${mode === "split" ? " active" : ""}`}
+            onClick={() => onChangeMode(mode === "tabs" ? "split" : "tabs")}
+            title={mode === "tabs" ? "切换上下双框同时对话" : "切换为单页签模式"}
+            aria-label={mode === "tabs" ? "切换上下双框" : "切换单页签"}
+          >
+            {mode === "tabs" ? <Rows2 size={14} /> : <Columns2 size={14} />}
+          </button>
+          <button
+            type="button"
+            className="btn-icon"
+            onClick={onClose}
+            title="收起对话面板 (Esc)"
+            aria-label="收起对话面板"
+          >
+            <X size={15} />
+          </button>
+        </div>
+      </div>
+
+      <div className={`chat-channels${mode === "split" ? " is-split" : ""}`}>
+        {(mode === "split" || activeTab === "actor") && (
+          <ActorBox
+            session={session}
+            messages={actorMessages}
+            hasGraph={hasGraph}
+            isRunning={isRunning}
+            sending={sendingActor}
+            modelName={session?.actorModel || actorModelName}
+            onSend={onSendActor}
+            onStop={onStopActor}
+            onSelectStep={onSelectStep}
+            onResetSession={onResetSession}
+          />
+        )}
+
+        {(mode === "split" || activeTab === "narrator") && (
+          <NarratorBox
+            session={session}
+            activeStep={activeStep}
+            displayedFile={displayedFile}
+            messages={narratorMessages}
+            hasGraph={hasGraph}
+            skills={skills}
+            activeSkill={activeSkill}
+            selectedSkillId={selectedSkillId}
+            dossierOpen={dossierOpen}
+            analyzingDossier={analyzingDossier}
+            sending={sendingNarrator}
+            pendingQuestion={pendingNarratorQuestion}
+            modelName={session?.narratorModel || narratorModelName}
+            focusTrigger={focusTrigger}
+            onChangeSkill={(id) => {
+              setSelectedSkillId(id);
+              if (session?.steps.length) {
+                void onAnalyzeSession(id, false);
+              }
+            }}
+            onToggleDossier={() => {
+              const next = !dossierOpen;
+              setDossierOpen(next);
+              if (next && session?.steps.length && !session.dossier) {
+                void onAnalyzeSession(selectedSkillId, false);
+              }
+            }}
+            onReanalyze={() => void onAnalyzeSession(selectedSkillId, true)}
+            onSend={(text) => onSendNarrator(text, selectedSkillId)}
+            onSelectStep={onSelectStep}
+            onInspectFile={onInspectFile}
+          />
+        )}
+      </div>
+    </aside>
+  );
+}
+
+function ActorBox({
+  session,
+  messages,
+  hasGraph,
+  isRunning,
+  sending,
+  modelName,
+  onSend,
+  onStop,
+  onSelectStep,
+  onResetSession
+}: {
+  session: TourSession | null;
+  messages: ChatMessage[];
+  hasGraph: boolean;
+  isRunning: boolean;
+  sending: boolean;
+  modelName?: string;
+  onSend: (message: string, reset?: boolean) => Promise<void>;
+  onStop: () => Promise<void>;
+  onSelectStep: (stepIndex: number) => void;
+  onResetSession: () => Promise<void>;
+}) {
+  const [input, setInput] = useState("");
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages.length, messages[messages.length - 1]?.status, messages[messages.length - 1]?.content]);
+
+  const submit = () => {
+    const trimmed = input.trim();
+    if (!trimmed || !hasGraph || isRunning || sending) return;
+    setInput("");
+    void onSend(trimmed, false);
+  };
+
+  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      submit();
+    }
+  };
+
+  return (
+    <section className="chat-channel-box" aria-label="干活模型聊天框">
+      <div className="chat-subbar">
+        <div className="chat-subbar-meta">
+          <Wrench size={12} />
+          <span className="chat-subbar-title">干活模型</span>
+          {modelName && <span className="chat-model-tag">{modelName}</span>}
+        </div>
+        {(messages.length > 0 || (session?.steps.length ?? 0) > 0) && (
+          <button
+            type="button"
+            className="chat-mini-btn"
+            disabled={isRunning}
+            onClick={() => void onResetSession()}
+            title="开启全新空白探索会话"
+          >
+            <Plus size={11} />
+            <span>新会话</span>
+          </button>
+        )}
+      </div>
+
+      <div className="chat-scroll" ref={scrollRef}>
+        {messages.length === 0 ? (
+          <div className="chat-empty-hint">
+            <p>向执行模型下达探索或排查指令。</p>
+            <span>在同一会话继续追问，右侧探索图会沿着既有发现继续向外生长。</span>
+          </div>
+        ) : (
+          messages.map((msg) => {
+            const rangeCount = msg.stepRange
+              ? msg.stepRange.to - msg.stepRange.from + 1
+              : 0;
+            return (
+              <div
+                key={msg.id}
+                className={`chat-bubble is-${msg.role}${
+                  msg.status === "pending" ? " is-pending" : ""
+                }${msg.status === "error" ? " is-error" : ""}`}
+              >
+                <div className="chat-bubble-body">
+                  {msg.status === "pending" && !msg.content ? (
+                    <span className="chat-typing">正在阅读代码并执行步骤…</span>
+                  ) : (
+                    renderSimpleMarkdown(msg.content)
+                  )}
+                </div>
+
+                {msg.stepRange && msg.stepRange.to >= msg.stepRange.from && (
+                  <div className="chat-step-chips">
+                    {rangeCount <= 5 ? (
+                      Array.from({ length: rangeCount }, (_, i) => {
+                        const idx = msg.stepRange!.from + i;
+                        const active = session?.activeStepIndex === idx;
+                        return (
+                          <button
+                            key={idx}
+                            type="button"
+                            className={`chat-step-pill${active ? " active" : ""}`}
+                            onClick={() => onSelectStep(idx)}
+                          >
+                            #{idx + 1}
+                          </button>
+                        );
+                      })
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="chat-step-pill"
+                          onClick={() => onSelectStep(msg.stepRange!.from)}
+                        >
+                          查看步骤 #{msg.stepRange.from + 1}–#{msg.stepRange.to + 1}
+                        </button>
+                        <button
+                          type="button"
+                          className="chat-step-pill"
+                          onClick={() => onSelectStep(msg.stepRange!.to)}
+                        >
+                          跳到 #{msg.stepRange.to + 1}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {msg.reasoning && (
+                  <details className="chat-reasoning-fold">
+                    <summary>
+                      <Brain size={11} />
+                      <span>思维过程摘录</span>
+                    </summary>
+                    <pre>{msg.reasoning}</pre>
+                  </details>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      <div className="chat-composer">
+        <textarea
+          className="chat-textarea"
+          rows={2}
+          value={input}
+          disabled={!hasGraph}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={onKeyDown}
+          placeholder={
+            !hasGraph
+              ? "请先在左上角选择本地仓库…"
+              : session?.steps.length
+                ? "继续追问或下达下一步探索要求 (Enter 发送)…"
+                : "输入探索任务 (Enter 发送)…"
+          }
+          aria-label="向干活模型发送消息"
+        />
+        {isRunning ? (
+          <button
+            type="button"
+            className="btn btn-danger chat-send-btn"
+            onClick={() => void onStop()}
+            title="停止当前执行"
+            aria-label="停止执行"
+          >
+            <Square size={12} />
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn btn-primary chat-send-btn"
+            disabled={!hasGraph || !input.trim() || sending}
+            onClick={submit}
+            title="发送给干活模型 (Enter)"
+            aria-label="发送给干活模型"
+          >
+            <Play size={12} />
+          </button>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function NarratorBox({
+  session,
+  activeStep,
+  displayedFile,
+  messages,
+  hasGraph,
+  skills,
+  activeSkill,
+  selectedSkillId,
+  dossierOpen,
+  analyzingDossier,
+  sending,
+  pendingQuestion,
+  modelName,
+  focusTrigger,
+  onChangeSkill,
+  onToggleDossier,
+  onReanalyze,
+  onSend,
+  onSelectStep,
+  onInspectFile
+}: {
+  session: TourSession | null;
+  activeStep: TourStep | null;
+  displayedFile: string | null;
+  messages: ChatMessage[];
+  hasGraph: boolean;
+  skills: DissectionSkillSummary[];
+  activeSkill?: DissectionSkillSummary;
+  selectedSkillId: string;
+  dossierOpen: boolean;
+  analyzingDossier: boolean;
+  sending: boolean;
+  pendingQuestion: string | null;
+  modelName?: string;
+  focusTrigger: number;
+  onChangeSkill: (skillId: string) => void;
+  onToggleDossier: () => void;
+  onReanalyze: () => void;
+  onSend: (message: string) => Promise<void>;
+  onSelectStep: (stepIndex: number) => void;
+  onInspectFile: (relPath: string, line?: number) => void;
+}) {
+  const [input, setInput] = useState("");
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (focusTrigger > 0) {
+      textareaRef.current?.focus();
+    }
+  }, [focusTrigger]);
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [messages.length, pendingQuestion, sending]);
+
+  const submit = () => {
+    const trimmed = input.trim();
+    if (!trimmed || !hasGraph || sending) return;
+    setInput("");
+    void onSend(trimmed);
+  };
+
+  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      submit();
+    }
+  };
+
+  const dossier: SessionDossier | undefined = session?.dossier;
+  const hasSteps = (session?.steps.length ?? 0) > 0;
+  const showOrphanPending =
+    sending &&
+    Boolean(pendingQuestion) &&
+    !messages.some((m) => m.id.startsWith("optimistic:") || m.status === "pending");
+  const suggested =
+    activeSkill?.suggestedQuestions?.length
+      ? activeSkill.suggestedQuestions
+      : [
+          "之前的模型整体想解决什么问题？",
+          "为什么当前这一步要看这个文件？",
+          "这段逻辑有什么依赖或边界风险？"
+        ];
+
+  return (
+    <section className="chat-channel-box" aria-label="拆解对话聊天框">
+      <div className="chat-subbar">
+        <div className="chat-subbar-meta">
+          <Sparkles size={12} />
+          <span className="chat-subbar-title">拆解对话</span>
+          {modelName && <span className="chat-model-tag">{modelName}</span>}
+        </div>
+
+        <div className="chat-skill-controls">
+          <select
+            className="chat-skill-select"
+            value={selectedSkillId}
+            onChange={(e) => onChangeSkill(e.target.value)}
+            aria-label="选择拆解剧本 (Skill)"
+            title={activeSkill?.description ?? "选择拆解思路与 Workflow 剧本"}
+          >
+            {skills.map((skill) => (
+              <option key={skill.id} value={skill.id}>
+                {skill.name}
+              </option>
+            ))}
+          </select>
+
+          {hasSteps && (
+            <button
+              type="button"
+              className={`chat-mini-btn${dossierOpen ? " active" : ""}`}
+              onClick={onToggleDossier}
+              title="查看基于 Skill + Workflow 解析的模型全局意图与阶段脉络"
+            >
+              <Compass size={11} />
+              <span>{analyzingDossier ? "解析中…" : "意图总览"}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Anchored Step / File Context Strip */}
+      {(activeStep || displayedFile) && (
+        <div className="chat-anchor-strip">
+          <span>
+            {activeStep
+              ? `锚点 #${activeStep.index + 1}${displayedFile ? ` · ${basename(displayedFile)}` : ""}`
+              : `浏览 · ${basename(displayedFile)}`}
+          </span>
+          {dossier && (
+            <button
+              type="button"
+              className="chat-anchor-link"
+              onClick={onToggleDossier}
+              title={dossier.goal}
+            >
+              <span>总意图：{dossier.goal}</span>
+              <ChevronRight size={11} />
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* On-Demand Session Intent Workflow Dossier */}
+      {dossierOpen && hasSteps && (
+        <div className="chat-dossier-drawer">
+          <div className="chat-dossier-head">
+            <span>
+              会话意图解析 · {dossier?.source === "llm" ? "Skill 模型复盘" : "即时脉络解析"}
+            </span>
+            <button
+              type="button"
+              className="chat-mini-btn"
+              disabled={analyzingDossier}
+              onClick={onReanalyze}
+              title="结合当前 Skill 重新解析模型全程意图"
+            >
+              <RefreshCw size={10} className={analyzingDossier ? "spin" : ""} />
+              <span>{analyzingDossier ? "解析中…" : "深度复盘"}</span>
+            </button>
+          </div>
+          {dossier ? (
+            <>
+              <p className="chat-dossier-summary">{dossier.summary || dossier.goal}</p>
+              {dossier.phases.length > 0 && (
+                <div className="chat-dossier-phases">
+                  {dossier.phases.map((phase, idx) => (
+                    <button
+                      key={`${phase.startStep}-${idx}`}
+                      type="button"
+                      className="chat-phase-row"
+                      onClick={() => onSelectStep(phase.startStep)}
+                    >
+                      <span className="chat-step-pill">
+                        #{phase.startStep + 1}
+                        {phase.endStep > phase.startStep ? `–${phase.endStep + 1}` : ""}
+                      </span>
+                      <span className="chat-phase-text">
+                        <strong>{phase.title}</strong>
+                        <small>{phase.summary}</small>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {dossier.pivots.length > 0 && (
+                <div className="chat-dossier-pivots">
+                  <strong>关键转折：</strong>
+                  {dossier.pivots.join("；")}
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="chat-dossier-summary">正在整理历史步骤意图…</div>
+          )}
+        </div>
+      )}
+
+      <div className="chat-scroll" ref={scrollRef}>
+        {messages.length === 0 && !showOrphanPending ? (
+          <div className="chat-empty-hint">
+            <p>{activeSkill?.description ?? "随时追问任何步骤动机、依赖或代码细节。"}</p>
+            {hasGraph && (
+              <div className="chat-starter-list">
+                {suggested.map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    className="chat-starter-btn"
+                    onClick={() => void onSend(q)}
+                  >
+                    {q}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : (
+          <>
+            {messages.map((msg) => (
+              <div
+                key={msg.id}
+                className={`chat-bubble is-${msg.role}${
+                  msg.status === "pending" ? " is-pending" : ""
+                }${msg.status === "error" ? " is-error" : ""}`}
+              >
+                <div className="chat-bubble-body">
+                  {msg.status === "pending" && !msg.content ? (
+                    <span className="chat-typing">正在结合上下文与剧本拆解…</span>
+                  ) : (
+                    renderSimpleMarkdown(msg.content)
+                  )}
+                </div>
+                {msg.role === "assistant" &&
+                  (msg.contextStepIndex !== undefined || msg.contextFile) && (
+                    <div className="chat-step-chips">
+                      {msg.contextStepIndex !== undefined && (
+                        <button
+                          type="button"
+                          className="chat-step-pill"
+                          onClick={() => onSelectStep(msg.contextStepIndex!)}
+                        >
+                          基于 #{msg.contextStepIndex + 1}
+                        </button>
+                      )}
+                      {msg.contextFile && (
+                        <button
+                          type="button"
+                          className="chat-step-pill"
+                          onClick={() => onInspectFile(msg.contextFile!)}
+                        >
+                          {basename(msg.contextFile)}
+                        </button>
+                      )}
+                    </div>
+                  )}
+              </div>
+            ))}
+            {showOrphanPending && (
+              <div className="chat-bubble is-user">
+                <div className="chat-bubble-body">{pendingQuestion}</div>
+              </div>
+            )}
+            {sending && !messages.some((m) => m.status === "pending") && (
+              <div className="chat-bubble is-assistant is-pending">
+                <div className="chat-bubble-body">
+                  <span className="chat-typing">正在结合上下文与剧本拆解…</span>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+
+      <div className="chat-composer">
+        <textarea
+          ref={textareaRef}
+          className="chat-textarea"
+          rows={2}
+          value={input}
+          disabled={!hasGraph}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={onKeyDown}
+          placeholder={
+            !hasGraph
+              ? "请先选择本地仓库…"
+              : "问拆解助手：模型为什么这么做 / 某行代码的作用 (Enter)…"
+          }
+          aria-label="向拆解助手提问"
+        />
+        <button
+          type="button"
+          className="btn btn-primary chat-send-btn"
+          disabled={!hasGraph || !input.trim() || sending}
+          onClick={submit}
+          title="发送问题 (Enter)"
+          aria-label="发送给拆解助手"
+        >
+          <Send size={12} />
+        </button>
+      </div>
+    </section>
+  );
+}

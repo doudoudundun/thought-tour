@@ -8,7 +8,7 @@ import { describeExploration, MAX_DISCOVERED_CANDIDATES, relativeRepositoryPath 
 import { readSessionText } from "./zstd.js";
 
 type Data = Record<string, unknown>;
-type ParsedSession = { meta: DshSessionSummary; steps: TourStep[] };
+type ParsedSession = { meta: DshSessionSummary; steps: TourStep[]; userPrompts: string[] };
 
 export const DSH_LOG_NAME = /^session(?:\.v(\d+))?\.jsonl(\.zstd)?$/;
 const PACKED = new Set(["assistant/chunk", "reasoning-chunks", "text-chunks", "tool-call-chunks"]);
@@ -114,7 +114,7 @@ export async function parseDshSessionFile(logPath: string, graph?: CodeGraph | n
   const completed = new Set<string>();
   let reasoning = "";
   let assistant = "";
-  let userTitle = "";
+  const userPrompts: string[] = [];
 
   function normalize(candidate: string): string | undefined {
     const clean = candidate.trim().replace(/^["']|["']$/g, "");
@@ -303,7 +303,12 @@ export async function parseDshSessionFile(logPath: string, graph?: CodeGraph | n
     const content = msg.content ?? body.content;
     const role = first(msg.role, body.role);
     if (type === "user/message" || type === "user" || role === "user") {
-      userTitle ||= first(text(content), body.text).trim().split(/\r?\n/)[0]?.slice(0, 120);
+      const prompt = first(text(content), body.text).trim();
+      if (prompt) {
+        // Keep the original goal and the most recent questions for session analysis.
+        if (userPrompts.length === 10) userPrompts.splice(1, 1);
+        userPrompts.push(prompt.slice(0, 12_000));
+      }
       continue;
     }
     if (type === "assistant/message" || type === "assistant" || role === "assistant") {
@@ -332,9 +337,9 @@ export async function parseDshSessionFile(logPath: string, graph?: CodeGraph | n
     }
   }
 
-  meta.title ||= userTitle || meta.sessionId;
+  meta.title ||= userPrompts[0]?.split(/\r?\n/, 1)[0].slice(0, 120) || meta.sessionId;
   meta.stepCountHint = steps.length;
-  return { meta, steps };
+  return { meta, steps, userPrompts };
 }
 
 export interface DshSessionWatcherOptions {

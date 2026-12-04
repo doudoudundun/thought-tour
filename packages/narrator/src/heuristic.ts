@@ -4,6 +4,7 @@ import type {
   DiscoveredFileSignal,
   FocusRange,
   NarratorNote,
+  SessionDossier,
   SearchHit,
   StepActionKind,
   StepPhase
@@ -28,6 +29,8 @@ export interface NarratorInput {
   transitionLabel?: string;
   graph?: CodeGraph | null;
   priorStepSummaries?: string[];
+  skillInstructions?: string;
+  dossier?: Pick<SessionDossier, "goal" | "summary">;
   language?: "zh" | "en";
 }
 
@@ -50,7 +53,7 @@ function extractIntentSnippet(rawReasoning: string): string | null {
   return chosen.length > 180 ? `${chosen.slice(0, 177)}...` : chosen;
 }
 
-function extractPivotOrDiscarded(rawReasoning: string): string | undefined {
+export function extractPivotOrDiscarded(rawReasoning: string): string | undefined {
   const sentences = splitSentences(rawReasoning);
   const pivotCue =
     /(?:但是|不过|换个思路|排除|不是这里|不对|其实|实际上|wait|actually|instead|however|not here|wrong|pivot|rather than)/i;

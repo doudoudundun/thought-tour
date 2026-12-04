@@ -93,7 +93,8 @@ describe("DSH sessions", () => {
     await mkdir(dir, { recursive: true });
     const log = join(dir, "session.v4.jsonl.zstd");
     const header = { type: "session/header", cwd: repo, id: "id", title: "Load config", model: "fixture-model" };
-    const a = jsonl(header, { type: "assistant/chunk", text: "discard" }, { type: "assistant/message", content: [
+    const a = jsonl(header, { type: "user/message", content: "Trace startup.\nExplain the loader." },
+      { type: "assistant/chunk", text: "discard" }, { type: "assistant/message", content: [
       { type: "reasoning", text: "Locate the loader" },
       { type: "tool-call", id: "read-1", name: "read", arguments: { path: "loader.ts", offset: 1, limit: 2 } },
       { type: "tool-call", id: "grep-1", name: "grep", arguments: { pattern: "load" } },
@@ -109,8 +110,9 @@ describe("DSH sessions", () => {
     await writeFile(join(dir, "session.v3.jsonl"), jsonl(header));
     await writeFile(join(dir, "session.v4.jsonl"), jsonl(header));
     await writeFile(log, Buffer.concat([zlib.zstdCompressSync(a), zlib.zstdCompressSync(b)]));
-    const { meta, steps } = await parseDshSessionFile(log, await scanCodeGraph(repo));
+    const { meta, steps, userPrompts } = await parseDshSessionFile(log, await scanCodeGraph(repo));
     expect(meta).toMatchObject({ title: "Load config", model: "fixture-model", stepCountHint: 4 });
+    expect(userPrompts).toEqual(["Trace startup.\nExplain the loader."]);
     expect(steps[0]).toMatchObject({
       actionKind: "read", rawReasoning: "Locate the loader", primaryFile: "loader.ts",
       focusRange: { startLine: 1, endLine: 2 }, blastRadiusFiles: ["index.ts"], transitionLabel: "精读 load",
@@ -232,6 +234,45 @@ describe("task runners", () => {
       discoveredFiles: [{ file: "loader.ts", role: "focus", line: 1, reason: "load" }]
     });
     expect(onStep).toHaveBeenCalledTimes(6);
+  });
+
+  it("continues local step numbering and caps the number of new steps", async () => {
+    const repo = await sourceFixture(await fixture());
+    const emitted = vi.fn();
+    const steps = await runLocalGuidedTask({ task: "Trace load", repoRoot: repo, stepOffset: 6, maxSteps: 2, onStep: emitted });
+    expect(steps.map(({ id, index }) => [id, index])).toEqual([["step:6", 6], ["step:7", 7]]);
+    expect(emitted).toHaveBeenCalledTimes(2);
+  });
+
+  it("starts a follow-up with bounded, redacted chat and prior exploration before numbering new steps", async () => {
+    const repo = await sourceFixture(await fixture());
+    const completion = (message: object) => new Response(JSON.stringify({ choices: [{ message }] }));
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(completion({ reasoning_content: "Read remaining evidence", tool_calls: [
+        { id: "read", type: "function", function: { name: "read_file", arguments: '{"path":"loader.ts"}' } }
+      ] }))
+      .mockResolvedValueOnce(completion({ content: "The loader exports load." }));
+    vi.stubGlobal("fetch", fetchMock);
+    const priorMessages = Array.from({ length: 12 }, (_, index) => ({
+      role: index % 2 ? "assistant" as const : "user" as const, content: "turn-" + index + " private-fixture"
+    }));
+    const steps = await runOpenCotTask({
+      task: "Show the other branch", repoRoot: repo, stepOffset: 8, priorMessages, onStep: vi.fn(),
+      priorExploredSummary: "Previously visited loader.ts while checking private-fixture.",
+      endpoint: { baseUrl: "http://localhost/v1", apiKey: KEY, model: "fixture" },
+      redact: (value) => value.replaceAll("private-fixture", "[redacted]")
+    });
+    const first = JSON.parse(fetchMock.mock.calls[0][1].body);
+    expect(first.messages).toHaveLength(13);
+    expect(first.messages[1].content).toContain("Previously visited loader.ts");
+    expect(first.messages[2]).toEqual({ role: "user", content: "turn-2 [redacted]" });
+    expect(first.messages.at(-1)).toEqual({ role: "user", content: "Show the other branch" });
+    expect(JSON.stringify(first.messages)).not.toContain("private-fixture");
+    expect(first.tools.map((entry: { function: { name: string } }) => entry.function.name))
+      .toEqual(["list_files", "search_code", "read_file", "inspect_dependencies", "propose_edit"]);
+    const second = JSON.parse(fetchMock.mock.calls[1][1].body);
+    expect(second.messages[13]).toMatchObject({ role: "assistant", reasoning_content: "Read remaining evidence" });
+    expect(steps.map(({ id, index }) => [id, index])).toEqual([["step:8", 8], ["step:9", 9]]);
   });
 
   it("preserves the full Open CoT listing while bounding discoveries by tool", async () => {

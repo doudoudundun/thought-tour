@@ -3,15 +3,20 @@ import { constants } from "node:fs";
 import { mkdir, open, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
-import { NarratorEngine, type NarratorInput } from "@thought-tour/narrator";
+import {
+  DEFAULT_DISSECTION_SKILL_ID, loadDissectionSkills, NarratorEngine, resolveDissectionSkill,
+  type DissectionSkill, type NarratorInput, type NarratorLlmConfig, type SessionDossierInput
+} from "@thought-tour/narrator";
 import {
   discoverDshProviders, getDefaultDshConfig, getDshRedactions, resolveDshEndpoint,
   type DshEndpoint, type DshSessionWatcher
 } from "@thought-tour/trace-ingest";
 import type {
-  ClientsStatus, CodeGraph, DshProviderPreset, DualModelConfig, DualModelConfigSummary, ModelEndpointConfig,
-  ModelEndpointConfigSummary, ReasoningEffort, ServerWsEvent, TourSession, TourSourceKind, TourStep, WorkbenchStateResponse
+  ChatChannel, ChatMessage, ClientsStatus, CodeGraph, DissectionSkillSummary, DshProviderPreset, DualModelConfig,
+  DualModelConfigSummary, ModelEndpointConfig, ModelEndpointConfigSummary, ReasoningEffort, ServerWsEvent, SessionDossier,
+  TourSession, TourSourceKind, TourStep, WorkbenchStateResponse
 } from "@thought-tour/shared";
 
 type Data = Record<string, unknown>;
@@ -19,10 +24,12 @@ type ClientRole = keyof ClientsStatus;
 type EffectiveEndpoint = ModelEndpointConfig & { apiStyle?: DshEndpoint["apiStyle"] };
 
 const EFFORTS = new Set<ReasoningEffort>(["off", "low", "medium", "high", "xhigh", "max"]);
+const DEFAULT_SKILLS_DIR = fileURLToPath(new URL("../../../skills/", import.meta.url));
 
 export interface StateOptions {
   configPath?: string;
   dshHome?: string;
+  skillsDir?: string;
 }
 
 export class InputError extends Error {
@@ -130,18 +137,23 @@ export class WorkbenchState {
   private narrationQueue: Promise<void> = Promise.resolve();
   private narrationAbort = new AbortController();
   private readonly queuedNarrations = new Set<number>();
+  private dossierAbort?: AbortController;
+  narratorChatAbort = new AbortController();
+  private importedPrompts: string[] = [];
 
   private constructor(
     private readonly configPath: string,
     readonly dshHome: string | undefined,
     private config: DualModelConfig,
-    private providers: DshProviderPreset[]
+    private providers: DshProviderPreset[],
+    private readonly skills: DissectionSkill[]
   ) {}
 
   static async create(options: StateOptions = {}): Promise<WorkbenchState> {
     const path = options.configPath ?? join(homedir(), ".thought-tour", "config.json");
-    const [initial, providers] = await Promise.all([
-      getDefaultDshConfig(options.dshHome), discoverDshProviders(options.dshHome)
+    const [initial, providers, skills] = await Promise.all([
+      getDefaultDshConfig(options.dshHome), discoverDshProviders(options.dshHome),
+      loadDissectionSkills(options.skillsDir ?? DEFAULT_SKILLS_DIR)
     ]);
     let config = initial;
     let saved: string | undefined;
@@ -182,7 +194,7 @@ export class WorkbenchState {
     } else {
       await writeConfig(path, initial);
     }
-    const state = new WorkbenchState(path, options.dshHome, config, providers);
+    const state = new WorkbenchState(path, options.dshHome, config, providers, skills);
     await state.refreshProviders();
     return state;
   }
@@ -250,7 +262,21 @@ export class WorkbenchState {
   }
 
   snapshot(): WorkbenchStateResponse {
-    return { graph: this.graph, session: this.session, ...this.configResponse(), clients: this.clientsStatus };
+    return { graph: this.graph, session: this.session, ...this.configResponse(), clients: this.clientsStatus, skills: this.skillSummaries() };
+  }
+
+  skillSummaries(): DissectionSkillSummary[] {
+    return this.skills.map(({ id, name, description, source, filePath, suggestedQuestions }) =>
+      ({ id, name, description, source, filePath, suggestedQuestions }));
+  }
+
+  skill(skillId?: string): DissectionSkill {
+    return resolveDissectionSkill(this.skills, skillId);
+  }
+
+  validateSkillId(raw: unknown): string {
+    if (typeof raw !== "string" || !this.skills.some((skill) => skill.id === raw)) throw new InputError("Unknown dissection skill");
+    return raw;
   }
 
   update(raw: unknown): Promise<void> {
@@ -262,10 +288,8 @@ export class WorkbenchState {
         this.addSecrets([endpoint.apiKey, ...Object.values(endpoint.headers ?? {})]);
       }
       this.config = next;
-      this.narrationAbort.abort();
-      this.narrationAbort = new AbortController();
-      this.narrationQueue = Promise.resolve();
-      this.queuedNarrations.clear();
+      this.cancelNarration();
+      this.cancelDossier();
     });
     this.configQueue = update.catch(() => undefined);
     return update;
@@ -303,21 +327,41 @@ export class WorkbenchState {
     this.broadcast({ type: "clients.status", clients: this.clientsStatus });
   }
 
-  private cancel(): void {
+  private cancelActor(): void {
     this.abort?.abort();
     this.abort = undefined;
     this.watcher?.stop();
     this.watcher = undefined;
+  }
+
+  private cancelNarration(): void {
     this.narrationAbort.abort();
     this.narrationAbort = new AbortController();
     this.narrationQueue = Promise.resolve();
     this.queuedNarrations.clear();
   }
 
+  private cancelDossier(): void {
+    this.dossierAbort?.abort();
+    this.dossierAbort = undefined;
+  }
+
+  private cancel(): void {
+    this.cancelActor();
+    this.cancelNarration();
+    this.cancelDossier();
+    this.narratorChatAbort.abort();
+    this.narratorChatAbort = new AbortController();
+    this.importedPrompts = [];
+  }
+
   setGraph(graph: CodeGraph): void {
     if (this.session && this.session.repoRoot !== graph.repoRoot) {
-      this.cancel();
-      this.session = null;
+      if (this.session.status === "idle" && !this.session.repoRoot) this.session.repoRoot = graph.repoRoot;
+      else {
+        this.cancel();
+        this.session = null;
+      }
     }
     this.graph = graph;
     this.broadcast({ type: "graph.ready", graph });
@@ -327,23 +371,134 @@ export class WorkbenchState {
   newSession(options: {
     title: string; task: string; repoRoot: string; sourceKind: TourSourceKind;
     status: TourSession["status"]; actorModel?: string; dshLogPath?: string;
-  }, steps: TourStep[] = []): TourSession {
+  }, steps: TourStep[] = [], importedPrompts: string[] = []): TourSession {
     this.cancel();
     const now = new Date().toISOString();
     const session: TourSession = {
       ...options, id: randomUUID(), steps: [], activeStepIndex: steps.length ? 0 : -1,
       liveFollow: options.status === "running" || options.status === "watching", createdAt: now, updatedAt: now,
+      activeSkillId: DEFAULT_DISSECTION_SKILL_ID, dossier: undefined, actorMessages: [], narratorMessages: [],
       narratorModel: this.config.narrator.enabled ? this.config.narrator.model || undefined : undefined
     };
     this.session = session;
+    this.importedPrompts = importedPrompts;
     for (const step of steps) this.addStep(session, step, false);
     this.broadcast(this.sessionEvent());
     for (const step of session.steps.slice(0, 5)) this.queueNarration(session, step.index);
     return session;
   }
 
+  ensureIdleSession(repoRoot: string): TourSession {
+    if (this.session?.repoRoot === repoRoot) return this.session;
+    return this.newSession({ title: "Untitled session", task: "", repoRoot, sourceKind: "local-guided", status: "idle" });
+  }
+
+  startActorTurn(session: TourSession, task: string, source: "open-cot-api" | "local-guided", actorModel?: string): void {
+    this.cancelActor();
+    this.cancelDossier();
+    if (session.status === "idle") {
+      session.task = task;
+      session.title = task.split(/\r?\n/, 1)[0].slice(0, 120);
+      session.sourceKind = source;
+      session.liveFollow = true;
+    }
+    session.actorModel = actorModel;
+    this.setStatus(session, "running");
+    this.broadcast(this.sessionEvent());
+  }
+
+  appendChatMessage(session: TourSession, entry: Omit<ChatMessage, "id" | "timestamp">): ChatMessage {
+    const message = { ...entry, id: randomUUID(), timestamp: new Date().toISOString() };
+    if (this.session !== session) return message;
+    const messages = entry.channel === "actor" ? (session.actorMessages ??= []) : (session.narratorMessages ??= []);
+    messages.push(message);
+    session.updatedAt = message.timestamp;
+    this.broadcast({ type: "chat.message", channel: entry.channel, message });
+    return message;
+  }
+
+  updateChatMessage(
+    session: TourSession, channel: ChatChannel, id: string, patch: Partial<Omit<ChatMessage, "channel" | "id" | "role" | "timestamp">>
+  ): ChatMessage | undefined {
+    if (this.session !== session) return;
+    const messages = channel === "actor" ? session.actorMessages : session.narratorMessages;
+    const message = messages?.find((entry) => entry.id === id);
+    if (!message) return;
+    Object.assign(message, patch);
+    session.updatedAt = new Date().toISOString();
+    this.broadcast({ type: "chat.message", channel, message });
+    return message;
+  }
+
+  setDossier(session: TourSession, dossier: SessionDossier): void {
+    if (this.session !== session || session.activeSkillId !== dossier.skillId || session.steps.length !== dossier.stepCount) return;
+    session.dossier = dossier;
+    session.updatedAt = new Date().toISOString();
+    this.broadcast({ type: "session.dossier", dossier });
+  }
+
+  selectSkill(session: TourSession, skillId: string): void {
+    if (this.session !== session || session.activeSkillId === skillId) return;
+    this.cancelDossier();
+    this.cancelNarration();
+    session.activeSkillId = skillId;
+    session.dossier = undefined;
+    session.updatedAt = new Date().toISOString();
+    this.broadcast(this.sessionEvent());
+  }
+
+  private dossierInput(session: TourSession): SessionDossierInput {
+    return {
+      session: { task: session.task, steps: session.steps, actorMessages: session.actorMessages },
+      skill: this.skill(session.activeSkillId), language: this.config.narrator.language, importedPrompts: this.importedPrompts
+    };
+  }
+
+  analyzeInstant(session: TourSession): SessionDossier | undefined {
+    if (!session.steps.length || this.session !== session) return;
+    const dossier = this.narrator.analyzeSessionInstant(this.dossierInput(session));
+    this.setDossier(session, dossier);
+    return dossier;
+  }
+
+  async narratorConfig(): Promise<NarratorLlmConfig> {
+    const configured = this.config.narrator;
+    const endpoint = configured.enabled ? await this.endpoint("narrator").catch(() => null) : null;
+    return { ...configured, ...endpoint, enabled: Boolean(endpoint) };
+  }
+
+  async analyzeSession(session: TourSession, forceLlm = false): Promise<SessionDossier | undefined> {
+    if (!session.steps.length || this.session !== session) return;
+    if (!forceLlm && session.dossier?.source === "llm" && session.dossier.stepCount === session.steps.length) return session.dossier;
+    const fallback = session.dossier?.stepCount === session.steps.length ? session.dossier : this.analyzeInstant(session);
+    if (!this.config.narrator.enabled) return fallback;
+    this.cancelDossier();
+    const controller = new AbortController();
+    this.dossierAbort = controller;
+    const input = this.safe(this.dossierInput(session));
+    const stepCount = session.steps.length;
+    try {
+      const config = await this.narratorConfig();
+      if (!config.enabled || controller.signal.aborted) return session.dossier;
+      const result = await this.narrator.analyzeSessionWithLlm(input, config, controller.signal);
+      if (!controller.signal.aborted && this.session === session && session.steps.length === stepCount && result.source === "llm") {
+        // Keep the selected ID stable even when a configured redaction overlaps its text.
+        this.setDossier(session, { ...result, skillId: session.activeSkillId ?? DEFAULT_DISSECTION_SKILL_ID });
+      }
+      return session.dossier;
+    } finally {
+      if (this.dossierAbort === controller) this.dossierAbort = undefined;
+    }
+  }
+
+  refreshDossier(session: TourSession): void {
+    this.analyzeInstant(session);
+    void this.analyzeSession(session).catch(() => undefined);
+  }
+
   stop(): void {
-    this.cancel();
+    this.cancelActor();
+    this.cancelNarration();
     if (this.session && ["running", "watching"].includes(this.session.status)) this.setStatus(this.session, "stopped");
   }
 
@@ -401,7 +556,9 @@ export class WorkbenchState {
   private narratorInput(session: TourSession, step: TourStep): NarratorInput {
     return {
       ...step, task: session.task, stepIndex: step.index, graph: this.graph, language: this.config.narrator.language,
-      priorStepSummaries: session.steps.slice(Math.max(0, step.index - 4), step.index).map((entry) => entry.toolSummary)
+      priorStepSummaries: session.steps.slice(Math.max(0, step.index - 4), step.index).map((entry) => entry.toolSummary),
+      skillInstructions: this.skill(session.activeSkillId).instructions,
+      dossier: session.dossier && { goal: session.dossier.goal, summary: session.dossier.summary }
     };
   }
 

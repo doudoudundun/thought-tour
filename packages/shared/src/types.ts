@@ -169,6 +169,53 @@ export type TourSessionStatus =
   | "stopped"
   | "error";
 
+export type ChatChannel = "actor" | "narrator";
+
+export interface ChatMessage {
+  id: string;
+  channel: ChatChannel;
+  role: "user" | "assistant";
+  content: string;
+  timestamp: string;
+  model?: string;
+  skillId?: string;
+  stepRange?: { from: number; to: number };
+  contextStepIndex?: number;
+  contextFile?: string;
+  reasoning?: string;
+  status?: "pending" | "ready" | "error";
+}
+
+export interface DissectionSkillSummary {
+  id: string;
+  name: string;
+  description: string;
+  source: "builtin" | "file";
+  filePath?: string;
+  suggestedQuestions: string[];
+}
+
+export interface SessionPhase {
+  title: string;
+  startStep: number;
+  endStep: number;
+  summary: string;
+}
+
+export interface SessionDossier {
+  source: "llm" | "heuristic";
+  status: "ready" | "pending" | "error";
+  model?: string;
+  skillId: string;
+  generatedAt: string;
+  stepCount: number;
+  goal: string;
+  summary: string;
+  phases: SessionPhase[];
+  pivots: string[];
+  keyFiles: Array<{ file: string; role: string }>;
+}
+
 export interface TourSession {
   id: string;
   title: string;
@@ -185,6 +232,10 @@ export interface TourSession {
   updatedAt: string;
   dshLogPath?: string;
   error?: string;
+  activeSkillId?: string;
+  dossier?: SessionDossier;
+  actorMessages?: ChatMessage[];
+  narratorMessages?: ChatMessage[];
 }
 
 export type ReasoningEffort =
@@ -273,6 +324,7 @@ export interface WorkbenchStateResponse {
   config: DualModelConfigSummary;
   dshProviders: DshProviderPreset[];
   clients: ClientsStatus;
+  skills?: DissectionSkillSummary[];
 }
 
 export interface FileContentResponse {
@@ -334,6 +386,15 @@ export type ServerWsEvent =
   | {
       type: "clients.status";
       clients: ClientsStatus;
+    }
+  | {
+      type: "chat.message";
+      channel: ChatChannel;
+      message: ChatMessage;
+    }
+  | {
+      type: "session.dossier";
+      dossier: SessionDossier;
     };
 
 export type ClientWsCommand =

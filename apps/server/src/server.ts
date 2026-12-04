@@ -4,11 +4,12 @@ import { basename, extname, isAbsolute, relative, resolve, sep } from "node:path
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { detectLanguage, scanCodeGraph } from "@thought-tour/code-graph";
+import type { NarratorChatInput } from "@thought-tour/narrator";
 import {
   discoverDshSessions, DSH_LOG_NAME, DshSessionWatcher, listWorkspaceFiles, parseDshSessionFile, readRepositoryText,
   RepositoryPathError, runLocalGuidedTask, runOpenCotTask
 } from "@thought-tour/trace-ingest";
-import type { CodeGraph, FileContentResponse } from "@thought-tour/shared";
+import type { ChatMessage, CodeGraph, FileContentResponse, TourSession, TourStep } from "@thought-tour/shared";
 import { dataObject, InputError, WorkbenchState, type StateOptions } from "./state.js";
 
 const DEFAULT_PORT = 4318;
@@ -76,6 +77,66 @@ function requiredText(value: unknown, key: string, max = 4096): string {
     throw new InputError("Invalid " + key);
   }
   return value.trim();
+}
+
+function optionalInteger(value: unknown, field: string, min: number, max = Number.MAX_SAFE_INTEGER): number | undefined {
+  if (value === undefined) return;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
+    throw new InputError(`Invalid ${field}: expected an integer between ${min} and ${max}`);
+  }
+  return value;
+}
+
+function optionalBoolean(value: unknown, field: string): boolean {
+  if (value === undefined) return false;
+  if (typeof value !== "boolean") throw new InputError("Invalid " + field);
+  return value;
+}
+
+function actorResult(steps: readonly TourStep[]): Pick<ChatMessage, "content" | "reasoning" | "stepRange"> {
+  const latest = [...steps].reverse();
+  const summary = latest.find((step) => step.actionKind === "summary" && step.assistantText)?.assistantText;
+  const plan = latest.find((step) => step.toolName === "propose_edit")?.toolOutputPreview;
+  const evidence = steps.slice(-5).map((step) => step.toolSummary).join("\n");
+  return {
+    content: (summary || plan || evidence || "No exploration steps were recorded.").slice(0, 8_000),
+    reasoning: latest.find((step) => step.rawReasoning)?.rawReasoning.slice(0, 4_000),
+    stepRange: steps.length ? { from: steps[0].index, to: steps[steps.length - 1].index } : undefined
+  };
+}
+
+function priorExploration(session: TourSession): string {
+  if (!session.steps.length) return "";
+  return [
+    session.dossier?.goal || session.task,
+    session.dossier?.summary,
+    session.dossier?.keyFiles.slice(0, 8).map(({ file }) => file).join(", "),
+    ...session.steps.slice(-8).map((step) => [
+      `Step ${step.index + 1}`, step.primaryFile, (step.narrator.whatFound || step.toolSummary).slice(0, 260)
+    ].filter(Boolean).join(" · "))
+  ].filter(Boolean).join("\n");
+}
+
+async function narratorFile(repoRoot: string, relPath: string, focusLine?: number): Promise<NarratorChatInput["currentFile"]> {
+  try {
+    const file = await readRepositoryText(repoRoot, relPath);
+    const lines = file.content.split(/\r?\n/);
+    const focus = Math.min(lines.length, focusLine ?? 1);
+    const first = Math.max(1, Math.min(focus - 45, lines.length - 119));
+    const last = Math.min(lines.length, first + 119);
+    const snippet = lines.slice(first - 1, last).map((line) => line.slice(0, 1000));
+    let size = snippet.reduce((total, line) => total + line.length + 1, 0);
+    let start = 0;
+    let end = snippet.length;
+    while (size > 10_000) {
+      if (focus - first - start > first + end - 1 - focus) size -= snippet[start++].length + 1;
+      else size -= snippet[--end].length + 1;
+    }
+    return { relPath: file.relPath, startLine: first + start, focusLine: focus, content: snippet.slice(start, end).join("\n") };
+  } catch {
+    // Dissection can proceed from the trace if the path is unsafe or the file is unavailable.
+    return undefined;
+  }
 }
 
 async function workspace(path: string): Promise<CodeGraph> {
@@ -153,6 +214,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       await state.refreshProviders();
       return json(200, state.snapshot());
     }
+    if (method === "GET" && path === "/api/skills") return json(200, { skills: state.skillSummaries() });
     if (path === "/api/config") {
       if (method === "POST") {
         const body = await readJson(req);
@@ -215,21 +277,33 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         const override = body.repoRootOverride === undefined || body.repoRootOverride === ""
           ? undefined : requiredText(body.repoRootOverride, "repoRootOverride");
         const logPath = await sessionPath(requiredText(body.logPath, "logPath"));
-        let { meta, steps } = await parseDshSessionFile(logPath)
+        let { meta, steps, userPrompts } = await parseDshSessionFile(logPath)
           .catch(() => { throw new InputError("Could not parse DSH session log", 422); });
         const graph = override ? await workspace(override) : meta.cwd && isAbsolute(meta.cwd)
           ? await workspace(meta.cwd).catch(() => null) : null;
         const importGraph = graph ?? (!meta.cwd ? state.graph : null);
-        if (importGraph) ({ meta, steps } = await parseDshSessionFile(logPath, importGraph)
+        if (importGraph) ({ meta, steps, userPrompts } = await parseDshSessionFile(logPath, importGraph)
           .catch(() => { throw new InputError("Could not parse DSH session log", 422); }));
         if (closing) throw new InputError("Server is closing", 503);
         if (importGraph) state.setGraph(importGraph);
         else state.graph = null;
         const session = state.newSession({
-          title: meta.title, task: meta.title, repoRoot: importGraph?.repoRoot ?? meta.cwd,
+          title: meta.title, task: userPrompts[0] || meta.title, repoRoot: importGraph?.repoRoot ?? meta.cwd,
           sourceKind: liveWatch ? "dsh-live" : "dsh-replay", status: liveWatch ? "watching" : "completed",
           actorModel: meta.model, dshLogPath: logPath
-        }, steps);
+        }, steps, userPrompts);
+        let importedAssistant: ChatMessage | undefined;
+        function refreshImportedRun() {
+          if (!session.steps.length) return;
+          const summary = { ...actorResult(session.steps), model: session.actorModel, status: "ready" as const };
+          if (importedAssistant) state.updateChatMessage(session, "actor", importedAssistant.id, summary);
+          else {
+            state.appendChatMessage(session, { channel: "actor", role: "user", content: session.task });
+            importedAssistant = state.appendChatMessage(session, { channel: "actor", role: "assistant", ...summary });
+          }
+          state.refreshDossier(session);
+        }
+        refreshImportedRun();
         if (liveWatch) {
           let publishPending = Promise.resolve();
           const watcher = new DshSessionWatcher(logPath, {
@@ -240,6 +314,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
                 await state.refreshProviders();
                 if (state.session !== session || state.watcher !== watcher) return;
                 for (const step of added) state.addStep(session, step);
+                refreshImportedRun();
               }).catch(() => undefined);
             }
           });
@@ -251,7 +326,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         workspaceBusy = false;
       }
     }
-    if (method === "POST" && path === "/api/tasks/run") {
+    if (method === "POST" && (path === "/api/tasks/run" || path === "/api/chat/actor")) {
       if (workspaceBusy || startingTask || state.session?.status === "running") throw new InputError("An operation is already running", 409);
       const graph = state.graph;
       if (!graph) throw new InputError("Select a workspace first", 409);
@@ -259,45 +334,117 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       startingTask = true;
       try {
         const body = await readJson(req);
-        const task = requiredText(body.task, "task", 12_000);
-        const mode = body.mode ?? "auto";
+        const isChat = path === "/api/chat/actor";
+        const task = isChat ? requiredText(body.message, "message", 8_000) : requiredText(body.task, "task", 12_000);
+        const reset = !isChat || optionalBoolean(body.reset, "reset");
+        const mode = body.mode === undefined ? "auto" : body.mode;
         if (mode !== "auto" && mode !== "open-cot-api" && mode !== "local-guided") throw new InputError("Invalid task mode");
-        const maxSteps = body.maxSteps;
-        if (maxSteps !== undefined && (typeof maxSteps !== "number" || !Number.isSafeInteger(maxSteps) || maxSteps < 1 || maxSteps > 40)) {
-          throw new InputError("maxSteps must be an integer between 1 and 40");
-        }
+        const maxSteps = optionalInteger(body.maxSteps, "maxSteps", 1, 40);
         await state.refreshProviders();
         const endpoint = mode === "local-guided" ? null : await state.endpoint("actor");
         if (mode === "open-cot-api" && !endpoint) throw new InputError("Configure the actor endpoint first", 409);
         if (closing || ticket !== taskTicket) throw new InputError("Task start was cancelled", 409);
-        const session = state.newSession({
+        const sourceKind = endpoint ? "open-cot-api" : "local-guided";
+        const priorSession = !reset && state.session?.repoRoot === graph.repoRoot ? state.session : null;
+        const session = priorSession ?? state.newSession({
           title: task.split(/\r?\n/, 1)[0].slice(0, 120), task, repoRoot: graph.repoRoot,
-          sourceKind: endpoint ? "open-cot-api" : "local-guided", status: "running", actorModel: endpoint?.model
+          sourceKind, status: "running", actorModel: endpoint?.model
+        });
+        const priorMessages = session.actorMessages?.filter(({ status }) => status !== "pending" && status !== "error")
+          .slice(-10).map(({ role, content }) => ({ role, content }));
+        const priorExploredSummary = priorExploration(session);
+        if (priorSession) state.startActorTurn(session, task, sourceKind, endpoint?.model);
+        const userMessage = state.appendChatMessage(session, { channel: "actor", role: "user", content: task });
+        const assistantMessage = state.appendChatMessage(session, {
+          channel: "actor", role: "assistant", content: "", status: "pending", model: endpoint?.model
         });
         const controller = new AbortController();
         state.abort = controller;
+        const turnSteps: TourStep[] = [];
         const input = {
-          task, repoRoot: graph.repoRoot, graph, signal: controller.signal,
-          onStep: (step: Parameters<WorkbenchState["addStep"]>[1]) => {
-            if (!controller.signal.aborted) state.addStep(session, step);
+          task, repoRoot: graph.repoRoot, graph, signal: controller.signal, maxSteps,
+          priorMessages, priorExploredSummary, stepOffset: session.steps.length,
+          onStep: (step: TourStep) => {
+            if (controller.signal.aborted || state.session !== session) return;
+            turnSteps.push(step);
+            state.addStep(session, step);
           }
         };
-        json(202, { session });
+        json(202, { session, userMessage, assistantMessage });
         const run = endpoint
-          ? runOpenCotTask({ ...input, endpoint, maxSteps, redact: state.redact })
+          ? runOpenCotTask({ ...input, endpoint, redact: state.redact })
           : runLocalGuidedTask(input);
-        void run.then(() => {
-          if (!controller.signal.aborted) state.setStatus(session, "completed");
-        }, () => {
-          if (!controller.signal.aborted) state.setStatus(session, "error",
-            endpoint ? "The actor endpoint could not complete the task" : "The local explorer could not complete the task");
-        }).finally(() => {
+        function finish(error?: string) {
+          if (state.session !== session) return;
+          const result = actorResult(turnSteps);
+          if (controller.signal.aborted) error = "Actor turn stopped";
+          state.updateChatMessage(session, "actor", assistantMessage.id, {
+            ...result, content: error || result.content, status: error ? "error" : "ready"
+          });
+          if (!controller.signal.aborted) {
+            state.setStatus(session, error ? "error" : "completed", error);
+            state.refreshDossier(session);
+          } else if (session.status === "stopped" && turnSteps.length) state.refreshDossier(session);
+        }
+        void run.then(() => finish(), () => finish(
+          endpoint ? "The actor endpoint could not complete the task" : "The local explorer could not complete the task"
+        )).finally(() => {
           if (state.abort === controller) state.abort = undefined;
-        });
+        }).catch(() => undefined);
         return;
       } finally {
         startingTask = false;
       }
+    }
+    if (method === "POST" && path === "/api/session/analyze") {
+      const body = await readJson(req);
+      const skillId = body.skillId === undefined ? undefined : state.validateSkillId(body.skillId);
+      const forceLlm = optionalBoolean(body.forceLlm, "forceLlm");
+      const session = state.session ?? state.ensureIdleSession(state.graph?.repoRoot ?? "");
+      if (skillId) state.selectSkill(session, skillId);
+      await state.analyzeSession(session, forceLlm);
+      if (state.session !== session) throw new InputError("Session changed during analysis", 409);
+      return json(200, { dossier: session.dossier ?? null, activeSkillId: session.activeSkillId });
+    }
+    if (method === "POST" && path === "/api/chat/narrator") {
+      const body = await readJson(req);
+      const question = requiredText(body.message, "message", 8_000);
+      const skillId = body.skillId === undefined ? undefined : state.validateSkillId(body.skillId);
+      const stepIndex = optionalInteger(body.stepIndex, "stepIndex", -1);
+      const focusLine = optionalInteger(body.focusLine, "focusLine", 1);
+      const relPath = body.relPath === undefined ? undefined : requiredText(body.relPath, "relPath");
+      const graph = state.graph;
+      if (!graph) throw new InputError("Select a workspace first", 409);
+      const current = state.session?.repoRoot === graph.repoRoot ? state.session : undefined;
+      const idleStep = stepIndex === 0 && !current?.steps.length;
+      if (stepIndex !== undefined && stepIndex >= 0 && !idleStep && !current?.steps[stepIndex]) {
+        throw new InputError("Step not found", 404);
+      }
+      const session = current ?? state.ensureIdleSession(graph.repoRoot);
+      if (skillId) state.selectSkill(session, skillId);
+      const activeStep = session.steps[stepIndex ?? session.activeStepIndex];
+      const skill = state.skill(session.activeSkillId);
+      const dossier = session.dossier ?? state.analyzeInstant(session);
+      const contextPath = relPath ?? activeStep?.primaryFile;
+      const signal = state.narratorChatAbort.signal;
+      const history = session.narratorMessages?.slice();
+      const messageContext = { skillId: skill.id, contextStepIndex: activeStep?.index, contextFile: contextPath };
+      const userMessage = state.appendChatMessage(session, { ...messageContext, channel: "narrator", role: "user", content: question });
+      const pending = state.appendChatMessage(session, { ...messageContext, channel: "narrator", role: "assistant", content: "", status: "pending" });
+      const [config, currentFile] = await Promise.all([
+        state.narratorConfig(), contextPath ? narratorFile(
+          graph.repoRoot, contextPath, focusLine ?? (contextPath === activeStep?.primaryFile ? activeStep?.focusRange?.startLine : undefined)
+        ) : undefined
+      ]);
+      if (signal.aborted || state.session !== session) throw new InputError("Session changed during chat", 409);
+      const reply = await state.narrator.chat(state.safe({
+        question, skill, dossier, activeStep, currentFile, history, recentSteps: session.steps.slice(-8)
+      }), config, signal);
+      if (signal.aborted || state.session !== session) throw new InputError("Session changed during chat", 409);
+      const assistantMessage = state.updateChatMessage(session, "narrator", pending.id, {
+        content: reply.content, model: reply.model, status: "ready"
+      });
+      return json(200, { session, userMessage, assistantMessage });
     }
     if (method === "POST" && path === "/api/tasks/stop") {
       ++taskTicket;

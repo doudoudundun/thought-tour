@@ -3,13 +3,15 @@ import {
   ChevronDown,
   FolderGit2,
   History,
+  MessageSquare,
   Moon,
   Play,
+  Send,
   SlidersHorizontal,
   Square,
   Sun
 } from "lucide-react";
-import type { ClientsStatus, CodeGraph, TourSession } from "@thought-tour/shared";
+import type { ChatChannel, ClientsStatus, CodeGraph, TourSession } from "@thought-tour/shared";
 
 interface TopBarProps {
   graph: CodeGraph | null;
@@ -18,12 +20,15 @@ interface TopBarProps {
   clients: ClientsStatus;
   scanning: boolean;
   runningTask: boolean;
-  runMode: "auto" | "open-cot-api" | "local-guided";
+  chatOpen: boolean;
+  hasChatActivity: boolean;
   theme: "dark" | "light";
   onToggleTheme: () => void;
   onScanRepo: (repoRoot: string) => Promise<void>;
-  onRunTask: (task: string, mode: "auto" | "open-cot-api" | "local-guided") => Promise<void>;
+  onSendActor: (task: string) => Promise<void>;
+  onSendNarrator: (question: string) => Promise<void>;
   onStopTask: () => Promise<void>;
+  onToggleChat: () => void;
   onOpenDshDrawer: () => void;
   onOpenConfigDrawer: () => void;
 }
@@ -35,18 +40,22 @@ export function TopBar({
   clients,
   scanning,
   runningTask,
-  runMode,
+  chatOpen,
+  hasChatActivity,
   theme,
   onToggleTheme,
   onScanRepo,
-  onRunTask,
+  onSendActor,
+  onSendNarrator,
   onStopTask,
+  onToggleChat,
   onOpenDshDrawer,
   onOpenConfigDrawer
 }: TopBarProps) {
   const [repoOpen, setRepoOpen] = useState(false);
   const [repoInput, setRepoInput] = useState(graph?.repoRoot ?? "");
   const [taskInput, setTaskInput] = useState("");
+  const [promptTarget, setPromptTarget] = useState<ChatChannel>("actor");
   const repoWrapRef = useRef<HTMLDivElement | null>(null);
   const repoTrigger = useRef<HTMLButtonElement>(null);
 
@@ -65,6 +74,7 @@ export function TopBar({
     }
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
+        e.stopPropagation();
         setRepoOpen(false);
         repoTrigger.current?.focus();
       }
@@ -85,15 +95,22 @@ export function TopBar({
     setRepoOpen(false);
   };
 
+  const isActiveSessionRunning =
+    runningTask || session?.status === "running" || session?.status === "watching";
+
   const handleTaskSubmit = (e: FormEvent) => {
     e.preventDefault();
     const trimmed = taskInput.trim();
-    if (!trimmed || isActiveSessionRunning || !graph) return;
-    void onRunTask(trimmed, runMode);
+    if (!trimmed || !graph) return;
+    if (promptTarget === "actor") {
+      if (isActiveSessionRunning) return;
+      setTaskInput("");
+      void onSendActor(trimmed);
+    } else {
+      setTaskInput("");
+      void onSendNarrator(trimmed);
+    }
   };
-
-  const isActiveSessionRunning =
-    runningTask || session?.status === "running" || session?.status === "watching";
 
   return (
     <header className="topbar">
@@ -143,14 +160,37 @@ export function TopBar({
       </div>
 
       <form className="header-pill task-pill" onSubmit={handleTaskSubmit}>
+        <div className="prompt-target-switch" role="group" aria-label="输入目标模型">
+          <button
+            type="button"
+            className={promptTarget === "actor" ? "active" : ""}
+            onClick={() => setPromptTarget("actor")}
+            title="发送给干活模型执行或继续探索"
+          >
+            干活
+          </button>
+          <button
+            type="button"
+            className={promptTarget === "narrator" ? "active" : ""}
+            onClick={() => setPromptTarget("narrator")}
+            title="直接向拆解对话模型提问"
+          >
+            拆解
+          </button>
+        </div>
+
         <input
           className="task-input"
           value={taskInput}
           onChange={(e) => setTaskInput(e.target.value)}
-          placeholder="输入任务，回车开始思维导读…"
-          aria-label="导读任务"
+          placeholder={
+            promptTarget === "actor"
+              ? "输入任务，回车让干活模型探索…"
+              : "问拆解助手：模型在干什么 / 这段代码作用…"
+          }
+          aria-label={promptTarget === "actor" ? "导读任务" : "向拆解助手提问"}
         />
-        {isActiveSessionRunning ? (
+        {promptTarget === "actor" && isActiveSessionRunning ? (
           <button
             type="button"
             className="btn btn-danger task-submit-btn"
@@ -165,10 +205,16 @@ export function TopBar({
             type="submit"
             className="btn btn-primary task-submit-btn"
             disabled={!taskInput.trim() || !graph}
-            title={!graph ? "请先选择代码库" : "开始思维导读 (Enter)"}
-            aria-label="开始思维导读"
+            title={
+              !graph
+                ? "请先选择代码库"
+                : promptTarget === "actor"
+                  ? "发送给干活模型 (Enter)"
+                  : "发送给拆解助手 (Enter)"
+            }
+            aria-label={promptTarget === "actor" ? "开始思维导读" : "提问拆解助手"}
           >
-            <Play size={11} />
+            {promptTarget === "actor" ? <Play size={11} /> : <Send size={11} />}
           </button>
         )}
       </form>
@@ -184,6 +230,17 @@ export function TopBar({
             <span className="emerald-dot" />
           </span>
         )}
+        <button
+          type="button"
+          className={`btn-icon chat-toggle-btn${chatOpen ? " active" : ""}`}
+          onClick={onToggleChat}
+          title="展开或收起双模型聊天面板"
+          aria-label="展开或收起对话面板"
+          aria-pressed={chatOpen}
+        >
+          <MessageSquare size={15} />
+          {hasChatActivity && !chatOpen && <i className="chat-unread-dot" />}
+        </button>
         <button
           type="button"
           className="btn-icon"

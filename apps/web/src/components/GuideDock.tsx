@@ -9,6 +9,7 @@ import {
   FileCode2,
   Flame,
   HelpCircle,
+  MessageSquare,
   PencilLine,
   Radio,
   Search,
@@ -31,6 +32,7 @@ interface GuideDockProps {
   onTogglePin: () => void;
   onRenarrate: (stepIndex: number) => Promise<void>;
   onInspectFile: (relPath: string, line?: number) => void;
+  onAskStep?: () => void;
 }
 
 export type GuidePopover = "none" | "steps" | "context" | "cot";
@@ -77,7 +79,8 @@ export function GuideDock({
   onSetPopover,
   onTogglePin,
   onRenarrate,
-  onInspectFile
+  onInspectFile,
+  onAskStep
 }: GuideDockProps) {
   const [renarrating, setRenarrating] = useState(false);
   const [copiedStep, setCopiedStep] = useState<string | null>(null);
@@ -90,6 +93,7 @@ export function GuideDock({
     if (popover === "none") return;
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
+        e.stopPropagation();
         onSetPopover("none");
       }
     }
@@ -473,6 +477,18 @@ export function GuideDock({
                 <Brain size={12} />
                 <span>原始思考</span>
               </button>
+
+              {onAskStep && (
+                <button
+                  type="button"
+                  className="guide-chip-btn"
+                  onClick={onAskStep}
+                  title="打开拆解对话并针对这一步继续追问"
+                >
+                  <MessageSquare size={12} />
+                  <span>追问这一步</span>
+                </button>
+              )}
             </div>
 
             {isStreaming && (
