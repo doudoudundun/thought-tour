@@ -201,6 +201,22 @@ export function CodeGraphView({
   const [legendOpen, setLegendOpen] = useState(false);
   const drag = useRef<{ x: number; y: number; camera: Camera } | null>(null);
   const [dragging, setDragging] = useState(false);
+  const prevStepRef = useRef<{
+    sessionId?: string;
+    stepIndex?: number;
+    primaryFile?: string;
+  }>({});
+  const fxSeqRef = useRef(0);
+  const [transitionFx, setTransitionFx] = useState<{
+    key: number;
+    fromFile: string;
+    toFile: string;
+    direction: "forward" | "backward";
+  } | null>(null);
+  const [arrivalKey, setArrivalKey] = useState(0);
+  const reducedMotion =
+    typeof window !== "undefined" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   const { nodes, edges, domains, hiddenCandidates } = useMemo(
     () => buildExplorationGraph(graph, session, { showBlast, showCandidates }),
@@ -253,6 +269,62 @@ export function CodeGraphView({
     setHoveredFile(null);
     setHoveredEdgeId(null);
   }, [session?.id, session?.activeStepIndex, showBlast, showCandidates]);
+
+  useEffect(() => {
+    const sessionId = session?.id;
+    const stepIndex = session?.activeStepIndex;
+    const currentPrimary =
+      (stepIndex !== undefined && stepIndex >= 0
+        ? session?.steps[stepIndex]?.primaryFile
+        : undefined) ??
+      lastStepFile ??
+      undefined;
+
+    const prev = prevStepRef.current;
+    if (!sessionId || stepIndex === undefined || stepIndex < 0) {
+      prevStepRef.current = { sessionId, stepIndex, primaryFile: currentPrimary };
+      setTransitionFx(null);
+      return;
+    }
+
+    if (
+      prev.sessionId === sessionId &&
+      prev.stepIndex !== undefined &&
+      prev.stepIndex !== stepIndex
+    ) {
+      const direction = stepIndex > prev.stepIndex ? "forward" : "backward";
+      let fromFile =
+        prev.primaryFile && prev.primaryFile !== currentPrimary
+          ? prev.primaryFile
+          : undefined;
+      if (!fromFile && direction === "forward" && currentPrimary) {
+        const activeTrail = edges.find(
+          (edge) =>
+            edge.kind === "trail" &&
+            edge.active &&
+            edge.to === currentPrimary
+        );
+        fromFile = activeTrail?.from;
+      }
+
+      const nextKey = ++fxSeqRef.current;
+      setArrivalKey(nextKey);
+      if (fromFile && currentPrimary && fromFile !== currentPrimary) {
+        setTransitionFx({
+          key: nextKey,
+          fromFile,
+          toFile: currentPrimary,
+          direction
+        });
+      } else {
+        setTransitionFx(null);
+      }
+    } else if (prev.sessionId !== sessionId) {
+      setTransitionFx(null);
+    }
+
+    prevStepRef.current = { sessionId, stepIndex, primaryFile: currentPrimary };
+  }, [edges, lastStepFile, session]);
 
   useEffect(() => {
     if (!legendOpen) return;
@@ -466,7 +538,11 @@ export function CodeGraphView({
               {/* Emergent Module Domains */}
               <g className="exploration-domains" aria-hidden="true">
                 {domains.map((domain) => (
-                  <g key={domain.id} transform={`translate(${domain.x} ${domain.y})`}>
+                  <g
+                    key={domain.id}
+                    className="exploration-domain-wrap"
+                    style={{ transform: `translate(${domain.x}px, ${domain.y}px)` }}
+                  >
                     <rect
                       className="domain-zone"
                       width={domain.width}
@@ -539,6 +615,52 @@ export function CodeGraphView({
                 })}
               </g>
 
+              {/* Step-to-Step Trail Beam & Comet */}
+              {!reducedMotion &&
+                transitionFx &&
+                byFile.get(transitionFx.fromFile) &&
+                byFile.get(transitionFx.toFile) &&
+                (() => {
+                  const fromNode = byFile.get(transitionFx.fromFile)!;
+                  const toNode = byFile.get(transitionFx.toFile)!;
+                  const { d } = edgeGeometry(fromNode, toNode, "trail");
+                  return (
+                    <g
+                      key={`fx-${transitionFx.key}`}
+                      className="step-transition-fx"
+                      aria-hidden="true"
+                    >
+                      <path
+                        d={d}
+                        pathLength={1}
+                        className={`trail-draw-beam is-${transitionFx.direction}`}
+                      />
+                      <circle r="9" className="trail-comet-glow">
+                        <animateMotion
+                          dur="0.52s"
+                          repeatCount="1"
+                          fill="freeze"
+                          calcMode="spline"
+                          keyTimes="0;1"
+                          keySplines="0.22 1 0.36 1"
+                          path={d}
+                        />
+                      </circle>
+                      <circle r="4" className="trail-comet">
+                        <animateMotion
+                          dur="0.52s"
+                          repeatCount="1"
+                          fill="freeze"
+                          calcMode="spline"
+                          keyTimes="0;1"
+                          keySplines="0.22 1 0.36 1"
+                          path={d}
+                        />
+                      </circle>
+                    </g>
+                  );
+                })()}
+
               {/* Active Trail Micro Label */}
               {activeTrailWithLabel?.label && activeTrailGeom && (
                 <g
@@ -580,7 +702,11 @@ export function CodeGraphView({
                 const isEdgeDim = hoveredEdge !== null && !isEdgeEndpoint;
 
                 return (
-                  <g key={entry.file} transform={`translate(${entry.x} ${entry.y})`}>
+                  <g
+                    key={entry.file}
+                    className="exploration-node-wrap"
+                    style={{ transform: `translate(${entry.x}px, ${entry.y}px)` }}
+                  >
                     <g
                       data-file={entry.file}
                       role="button"
@@ -615,6 +741,17 @@ export function CodeGraphView({
                         }
                       }}
                     >
+                      {entry.active && !reducedMotion && arrivalKey > 0 && (
+                        <rect
+                          key={`ripple-${arrivalKey}`}
+                          className="node-arrival-ripple"
+                          x="-5"
+                          y="-5"
+                          width={entry.width + 10}
+                          height={entry.height + 10}
+                          rx="14"
+                        />
+                      )}
                       <rect
                         className="node-halo"
                         x="-4"

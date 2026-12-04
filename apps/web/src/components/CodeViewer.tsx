@@ -1,14 +1,14 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, CornerUpLeft, ExternalLink, FileCode2, Lightbulb } from "lucide-react";
 import type {
   CodeGraph,
   FileContentResponse,
-  LanguageKind,
   TourSession,
   TourStep,
   WorkspaceFileEntry
 } from "@thought-tour/shared";
 import type { ExplorationNodeKind } from "../lib/explorationGraph.js";
+import { tokenizeDocument } from "../lib/syntaxHighlight.js";
 
 export type FileDiscoveryState = ExplorationNodeKind | "active";
 
@@ -27,56 +27,6 @@ interface CodeViewerProps {
   onSelectStep: (index: number) => void;
 }
 
-const KEYWORDS = new Set([
-  "import",
-  "from",
-  "export",
-  "default",
-  "async",
-  "await",
-  "function",
-  "const",
-  "let",
-  "var",
-  "return",
-  "if",
-  "else",
-  "elif",
-  "for",
-  "while",
-  "switch",
-  "case",
-  "break",
-  "continue",
-  "try",
-  "catch",
-  "except",
-  "finally",
-  "throw",
-  "raise",
-  "new",
-  "class",
-  "interface",
-  "type",
-  "extends",
-  "implements",
-  "def",
-  "True",
-  "False",
-  "None",
-  "true",
-  "false",
-  "null",
-  "undefined",
-  "func",
-  "package",
-  "struct",
-  "defer",
-  "go",
-  "select",
-  "chan"
-]);
-
 const ROLE_LABELS: Record<FileDiscoveryState, string> = {
   active: "当前焦点",
   visited: "已访问",
@@ -85,97 +35,6 @@ const ROLE_LABELS: Record<FileDiscoveryState, string> = {
   dependency: "关联依赖",
   blast: "影响范围"
 };
-
-function highlightTokens(text: string): ReactNode {
-  const tokens = text.split(/(\s+|[(){}[\].,:;=<>\-+*/!&|?]+|"[^"]*"|'[^']*'|`[^`]*`)/g);
-  return tokens.map((tok, i) => {
-    if (!tok) return null;
-    if (
-      (tok.startsWith('"') && tok.endsWith('"')) ||
-      (tok.startsWith("'") && tok.endsWith("'")) ||
-      (tok.startsWith("`") && tok.endsWith("`"))
-    ) {
-      return (
-        <span key={i} className="tok-str">
-          {tok}
-        </span>
-      );
-    }
-    if (KEYWORDS.has(tok)) {
-      return (
-        <span key={i} className="tok-kw">
-          {tok}
-        </span>
-      );
-    }
-    if (/^\d+(?:\.\d+)?$/.test(tok)) {
-      return (
-        <span key={i} className="tok-num">
-          {tok}
-        </span>
-      );
-    }
-    return <span key={i}>{tok}</span>;
-  });
-}
-
-function highlightLine(line: string, language?: LanguageKind): ReactNode {
-  if (!line) return " ";
-  const trimmed = line.trimStart();
-
-  if (
-    trimmed.startsWith("//") ||
-    trimmed.startsWith("/*") ||
-    trimmed.startsWith("* ") ||
-    trimmed === "*/" ||
-    trimmed.startsWith("<!--") ||
-    (language !== "markdown" && language !== "css" && trimmed.startsWith("#"))
-  ) {
-    return <span className="tok-com">{line}</span>;
-  }
-
-  if (language === "yaml" || language === "json") {
-    const kv = /^(\s*(?:"[^"]+"|[A-Za-z0-9_.-]+)\s*:\s*)(.*)$/.exec(line);
-    if (kv) {
-      return (
-        <>
-          <span className="tok-key">{kv[1]}</span>
-          {highlightTokens(kv[2])}
-        </>
-      );
-    }
-  }
-
-  if (language === "css") {
-    const prop = /^(\s*[a-zA-Z-]+\s*:\s*)(.*)$/.exec(line);
-    if (prop) {
-      return (
-        <>
-          <span className="tok-key">{prop[1]}</span>
-          {highlightTokens(prop[2])}
-        </>
-      );
-    }
-  }
-
-  if (language === "markdown" && /^#{1,6}\s/.test(trimmed)) {
-    return <span className="tok-kw">{line}</span>;
-  }
-
-  if (language === "html" && /^<\/?[a-zA-Z]/.test(trimmed)) {
-    const tagMatch = /^(\s*<\/?[a-zA-Z0-9:-]+)(.*)$/.exec(line);
-    if (tagMatch) {
-      return (
-        <>
-          <span className="tok-kw">{tagMatch[1]}</span>
-          {highlightTokens(tagMatch[2])}
-        </>
-      );
-    }
-  }
-
-  return highlightTokens(line);
-}
 
 function basename(path: string): string {
   const idx = path.lastIndexOf("/");
@@ -197,6 +56,7 @@ export function CodeViewer({
   onSelectStep
 }: CodeViewerProps) {
   const [focusMode, setFocusMode] = useState(true);
+  const [focusSweepParity, setFocusSweepParity] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [query, setQuery] = useState("");
   const picker = useRef<HTMLDivElement>(null);
@@ -298,10 +158,13 @@ export function CodeViewer({
     });
   }, [fileContent, anchorLine, activeStep?.id]);
 
-  const lines = useMemo(() => {
+  useEffect(() => {
+    setFocusSweepParity((v) => !v);
+  }, [activeStep?.id, anchorLine, displayedFile]);
+
+  const tokenizedLines = useMemo(() => {
     if (!fileContent?.content) return [];
-    const lang = fileContent.language;
-    return fileContent.content.split(/\r?\n/).map((line) => highlightLine(line, lang));
+    return tokenizeDocument(fileContent.content, fileContent.language);
   }, [fileContent]);
 
   const touchingSteps = useMemo(() => {
@@ -456,7 +319,7 @@ export function CodeViewer({
         <div className="code-placeholder" role="status">
           正在读取源码…
         </div>
-      ) : !fileContent || !lines.length ? (
+      ) : !fileContent || !tokenizedLines.length ? (
         <div className="code-placeholder">
           {displayedFile
             ? fileContent
@@ -468,12 +331,14 @@ export function CodeViewer({
         </div>
       ) : (
         <div className="code-scroll" ref={reader} tabIndex={0} aria-label={`源码 ${displayedFile}`}>
-          {lines.map((line, idx) => {
+          {tokenizedLines.map((tokens, idx) => {
             const ln = idx + 1;
             const inFocus =
               targetRange !== undefined &&
               ln >= targetRange.startLine &&
               ln <= targetRange.endLine;
+            const focusStart = inFocus && ln === targetRange!.startLine;
+            const focusEnd = inFocus && ln === targetRange!.endLine;
             const isHit = hitLines.has(ln);
             const dim =
               focusMode &&
@@ -481,19 +346,38 @@ export function CodeViewer({
               !inFocus &&
               !isHit &&
               Math.abs(ln - anchorLine) > 4;
+            const sweepClass = inFocus
+              ? focusSweepParity
+                ? "sweep-a"
+                : "sweep-b"
+              : "";
 
             return (
               <div
                 key={ln}
                 ref={ln === anchorLine ? anchor : undefined}
-                className={`code-line ${inFocus ? "focus" : ""} ${
-                  isHit ? "hit-line" : ""
-                } ${dim ? "dim" : ""}`}
+                className={`code-line${inFocus ? " focus" : ""}${
+                  focusStart ? " focus-start" : ""
+                }${focusEnd ? " focus-end" : ""}${sweepClass ? ` ${sweepClass}` : ""}${
+                  isHit ? " hit-line" : ""
+                }${dim ? " dim" : ""}`}
               >
                 <span className="code-ln" aria-hidden="true">
                   {ln}
                 </span>
-                <span className="code-src">{line}</span>
+                <span className="code-src">
+                  {tokens.length === 0
+                    ? " "
+                    : tokens.map((tok, tokIdx) =>
+                        tok.kind === "plain" ? (
+                          tok.text
+                        ) : (
+                          <span key={tokIdx} className={`tok-${tok.kind}`}>
+                            {tok.text}
+                          </span>
+                        )
+                      )}
+                </span>
               </div>
             );
           })}

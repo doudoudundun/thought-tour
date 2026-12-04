@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Brain,
   Check,
@@ -88,6 +88,13 @@ export function GuideDock({
   const steps = session?.steps ?? [];
   const activeIndex = session?.activeStepIndex ?? 0;
   const isStreaming = session?.status === "running" || session?.status === "watching";
+  const prevIndexRef = useRef<number>(activeIndex);
+  const stepDirection: "forward" | "backward" =
+    activeIndex < prevIndexRef.current ? "backward" : "forward";
+
+  useEffect(() => {
+    prevIndexRef.current = activeIndex;
+  }, [activeIndex]);
 
   useEffect(() => {
     if (popover === "none") return;
@@ -408,7 +415,11 @@ export function GuideDock({
                   title={isStreaming ? "思考推进中…" : "插件解说精讲中…"}
                 />
               )}
-              <div className="guide-title" title={stepTitle(activeStep)}>
+              <div
+                key={`${activeStep.id}-title`}
+                className={`guide-title guide-step-enter is-${stepDirection}`}
+                title={stepTitle(activeStep)}
+              >
                 {stepTitle(activeStep)}
               </div>
             </div>
@@ -449,7 +460,13 @@ export function GuideDock({
             </div>
           </div>
 
-          <p className="guide-why" aria-live="polite">{activeStep.narrator.why}</p>
+          <p
+            key={`${activeStep.id}-why`}
+            className={`guide-why guide-step-enter is-${stepDirection}`}
+            aria-live="polite"
+          >
+            {activeStep.narrator.why}
+          </p>
 
           <div className="guide-footer">
             <div className="guide-actions">

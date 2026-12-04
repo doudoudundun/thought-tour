@@ -84,3 +84,19 @@ ThoughtTour 独立扩展（[apps/vscode-extension](/Users/chengzi/Code/GitHub/th
    - 在右侧探索图点选节点或步进时通过 `thought-tour:open-file` 与 `ws://127.0.0.1:4318/ws`（`editor.focus` / `step.active`）在左侧编辑器高精度高亮行区间。
    - 编辑器右键菜单 **「ThoughtTour: 问拆解助手这段代码」** 将当前选区文件路径、起止行与代码片段直传「拆解对话」框提问。
 2. **安装包制作**：`pnpm --filter thought-tour-vscode package:vsix` 生成本地 `thought-tour-vscode-0.1.0.vsix`，可直接通过 VS Code「Extensions: Install from VSIX…」本地安装。
+
+---
+
+## 语法高亮与步骤转场动效设计
+
+1. **10 类语义词法高亮（`syntaxHighlight.ts`）**
+   - 零依赖单遍扫描多行状态机词法器（`tokenizeDocument`），严格保持与源码逐行 `1:1` 行号对齐，无正则回溯风险；
+   - 支持跨行块注释（`/* ... */` / `<!-- ... -->`）、行内注释、模板字符串 `${...}` 嵌套插值、Python 三引号文档串、Go 反引号原始串，以及 JSX 标签与属性、函数名（`fn`）、类型名（`type`）、成员/对象属性（`prop`）、关键字（`kw`）、数字与常量（`num`）、运算符（`op`），并适配深/浅双主题对比度。
+2. **代码焦点区聚光灯（`CodeViewer`）**
+   - 为聚焦行区间首尾增加上下边界描边（`focus-start` / `focus-end`），平滑过渡非焦点行暗化；
+   - 切换步骤或焦点区间时交替触发入场扫光动画（`codeSweepA` / `codeSweepB`），无需重建行节点即可清晰感知视线落点变化。
+3. **步骤转场动效编排（Motion Choreography）**
+   - **图谱轨迹推进**：步进切换焦点文件时，沿起止节点贝塞尔曲线渲染推进光束（`trail-draw-beam`）并用 SVG `<animateMotion>` 发射光子彗星滑向目标节点，到达时在目标卡片触发一次脉冲波纹（`node-arrival-ripple`）并平滑展开底部符号聚焦条（`symbolReveal`）；
+   - **节点与域平滑位移**：模块域容器与节点卡片通过 CSS `transform` 过渡滑向新坐标，消除排版硬跳；
+   - **底部精讲卡方向感入场**：前进（左滑入）与回退（右滑入）按方向轻量位移动画，仅刷新文案区而不重挂载步进按钮与菜单；
+   - **无障碍动效降级**：在 `@media (prefers-reduced-motion: reduce)` 下自动停用位移脉冲、光束彗星与到达波纹。
