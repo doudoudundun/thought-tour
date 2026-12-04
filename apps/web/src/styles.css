@@ -974,6 +974,10 @@ textarea {
   padding: 12px;
 }
 
+.workbench-split.is-embed {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 @media (min-width: 1080px) {
   .workbench-split.has-chat {
     grid-template-columns:
@@ -982,6 +986,9 @@ textarea {
       minmax(280px, 1fr)
       12px
       var(--chat-width);
+  }
+  .workbench-split.is-embed.has-chat {
+    grid-template-columns: minmax(280px, 1fr) 12px var(--chat-width);
   }
 }
 
@@ -1425,10 +1432,19 @@ textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   pointer-events: none;
 }
 
+.exploration-hud-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 .exploration-status-pill,
+.exploration-clue-toggle,
 .exploration-clear-btn {
   pointer-events: auto;
   display: inline-flex;
@@ -1440,6 +1456,20 @@ textarea {
   background: var(--bg-surface);
   color: var(--text-muted);
   font-size: 11px;
+}
+
+.exploration-clue-toggle {
+  cursor: pointer;
+  color: var(--teal);
+  border-color: rgba(45, 212, 191, 0.35);
+  background: var(--teal-soft);
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.exploration-clue-toggle:hover,
+.exploration-clue-toggle.active {
+  border-color: var(--teal);
+  color: var(--text-strong);
 }
 
 .hud-sep {
@@ -1461,12 +1491,25 @@ textarea {
 .dragging .exploration-svg { cursor: grabbing; }
 .exploration-camera { transform-origin: 0 0; transition: transform 320ms cubic-bezier(0.22, 0.7, 0.22, 1); }
 .dragging .exploration-camera { transition: none; }
+.exploration-domains { pointer-events: none; }
+.domain-zone {
+  stroke-width: 1;
+  stroke-dasharray: 5 4;
+  transition: width 220ms ease, height 220ms ease;
+  animation: edge-arrive 260ms ease-out;
+}
+.domain-title {
+  font: 600 11px var(--font-mono);
+  opacity: 0.9;
+}
+
 .exploration-edges { pointer-events: none; }
 .exploration-edge {
   fill: none;
   stroke: var(--graph-edge);
   stroke-width: 1.2;
   opacity: 0.45;
+  transition: opacity 160ms ease, stroke-width 160ms ease;
   animation: edge-arrive 280ms ease-out;
 }
 
@@ -1477,6 +1520,8 @@ textarea {
 .exploration-edge.trail.is-current { opacity: 1; stroke-width: 2; animation: edge-arrive 280ms ease-out, trail-flow 1.1s linear infinite; }
 .exploration-edge.clue { stroke: var(--teal); stroke-width: 1.1; stroke-dasharray: 2 5; opacity: 0.42; }
 .exploration-edge.blast { stroke: var(--amber); stroke-dasharray: 2 4; opacity: 0.8; }
+.exploration-edge.is-lit { opacity: 1 !important; stroke-width: 2.2; }
+.exploration-edge.is-dim { opacity: 0.14 !important; }
 
 .edge-transition-pill {
   pointer-events: none;
@@ -1499,6 +1544,10 @@ textarea {
 .node-indicator { fill: var(--graph-edge); }
 .node-name { fill: var(--graph-node-text); font: 11.5px var(--font-mono); }
 .node-sublabel { fill: var(--text-dim); font: 9.5px var(--font-mono); }
+.node-symbol-bar { pointer-events: none; }
+.node-symbol-divider { stroke: var(--border-strong); stroke-width: 1; }
+.node-symbol-text { fill: var(--accent); font: 600 10px var(--font-mono); }
+.node-range-text { fill: var(--text-dim); font: 10px var(--font-mono); }
 .node-step rect { fill: var(--accent-soft); }
 .node-step text { fill: var(--accent); font: 10px var(--font-mono); }
 .exploration-node.candidate .node-body { fill: var(--graph-candidate-bg); stroke: var(--graph-candidate-border); stroke-dasharray: 4 3; }

@@ -40,14 +40,15 @@ function loopback(hostname: string): boolean {
   return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
 }
 
-function requestAllowed(req: IncomingMessage, ws = false): boolean {
+function requestAllowed(req: IncomingMessage): boolean {
   try {
     const host = req.headers.host;
-    if (!host || !loopback(new URL("http://" + host).hostname)) return false;
+    if (!host || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host)
+      || !loopback(new URL("http://" + host).hostname)) return false;
     if (!req.headers.origin) return true;
     const origin = new URL(req.headers.origin);
     return (["http:", "https:"].includes(origin.protocol) && loopback(origin.hostname))
-      || (ws && ["vscode-webview:", "vscode:","vscode-insiders:"].includes(origin.protocol));
+      || ["vscode-webview:", "vscode:", "vscode-insiders:"].includes(origin.protocol);
   } catch { return false; }
 }
 
@@ -84,6 +85,13 @@ function optionalInteger(value: unknown, field: string, min: number, max = Numbe
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
     throw new InputError(`Invalid ${field}: expected an integer between ${min} and ${max}`);
   }
+  return value;
+}
+
+function relativeRepositoryPath(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.trim() || value.length > 4096 || /[\x00-\x1f\\:]/.test(value)) return;
+  const sensitive = /^(?:\.(?:git|dsh|ssh|aws|gnupg)|\.env(?:\..*)?|\.?credentials(?:\..*)?|\.?secrets?(?:\.ya?ml|\.json|\.toml)?|id_(?:rsa|ed25519|ecdsa|dsa)(?:\..*)?|.*\.(?:pem|key|p12|pfx))$/i;
+  if (value.split("/").some((part) => !part || part === "." || part === ".." || sensitive.test(part))) return;
   return value;
 }
 
@@ -486,7 +494,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 16_384 });
   server.on("upgrade", (req, socket, head) => {
-    if (closing || req.url?.split("?")[0] !== "/ws" || !requestAllowed(req, true)) {
+    if (closing || req.url?.split("?")[0] !== "/ws" || !requestAllowed(req)) {
       socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
@@ -523,9 +531,18 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           case "nav.liveFollow":
             if (typeof command.liveFollow === "boolean") state.follow(command.liveFollow);
             break;
+          case "editor.focus": {
+            const relPath = relativeRepositoryPath(command.relPath);
+            if (!relPath) break;
+            const startLine = optionalInteger(command.startLine, "startLine", 1);
+            const endLine = optionalInteger(command.endLine, "endLine", 1);
+            if (startLine !== undefined && endLine !== undefined && endLine < startLine) break;
+            state.broadcast({ type: "editor.focus", relPath, startLine, endLine });
+            break;
+          }
         }
       } catch {
-        // Malformed navigation messages have no effect on shared state.
+        // Ignore malformed commands.
       }
     });
   });

@@ -79,6 +79,46 @@ describe("ThoughtTour server", () => {
     expect((await fetch(app.url + "/api/state", { headers: { Origin: "https://remote.invalid" } })).status).toBe(403);
   });
 
+  it("accepts VS Code HTTP origins only with a loopback Host", async () => {
+    for (const origin of ["vscode-webview://test-panel", "vscode://workbench", "vscode-insiders://workbench"]) {
+      const local = await fetch(app.url + "/api/health", { headers: { Origin: origin } });
+      expect(local.status).toBe(200);
+      expect(local.headers.get("access-control-allow-origin")).toBe(origin);
+
+      const req = request(app.url + "/api/health", { headers: { Origin: origin, Host: "remote.invalid" } });
+      const response = once(req, "response");
+      req.end();
+      const [remote] = await response;
+      remote.resume();
+      expect(remote.statusCode).toBe(403);
+    }
+  });
+
+  it("relays only valid editor focus events to both workbench clients", async () => {
+    const web = await socket("web");
+    const vscode = await socket("vscode");
+    const first = { type: "editor.focus", relPath: "src/load.ts", startLine: 2, endLine: 4 };
+    const last = { type: "editor.focus", relPath: "index.ts" };
+
+    web.conn.send(JSON.stringify({ ...first, ignored: "not relayed" }));
+    for (const overrides of [
+      { relPath: 42 }, { relPath: "/outside.ts" }, { relPath: "../outside.ts" },
+      { relPath: "src/../index.ts" }, { relPath: "src\\..\\index.ts" }, { relPath: "a\0.ts" },
+      { relPath: ".dsh/profiles/config.yaml" }, { relPath: "fixtures/.env.local" },
+      { relPath: "fixtures/.credentials.yaml" }, { relPath: "fixtures/key.pem" },
+      { startLine: 0 }, { startLine: 1.5 }, { endLine: "5" }, { endLine: 1 }
+    ]) {
+      web.conn.send(JSON.stringify({ ...first, ...overrides }));
+    }
+    web.conn.send(JSON.stringify(last));
+
+    await vi.waitFor(() => {
+      for (const { events } of [web, vscode]) {
+        expect(events.filter((event) => event.type === "editor.focus")).toEqual([first, last]);
+      }
+    });
+  });
+
   it("lists readable workspace files with graph metadata and excludes sensitive paths and symlinks", async () => {
     expect((await get("/api/files")).status).toBe(409);
     for (const dir of ["assets", ".hidden", ".git", ".dsh", "node_modules", "dist", "build", ".next", "coverage"]) {

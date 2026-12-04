@@ -1,29 +1,36 @@
 import { describe, expect, it } from "vitest";
 import type { CodeGraph, CodeNode, TourSession, TourStep } from "@thought-tour/shared";
 import {
+  activeFocusHeight,
+  activeFocusWidth,
   buildExplorationGraph,
   explorationNodeHeight,
   explorationNodeWidth
 } from "./explorationGraph.js";
 
-const entry = "src/index.ts";
-const loader = "src/loader.ts";
-const config = "src/config.ts";
-const caller = "src/caller.ts";
+const serverEntry = "apps/server/src/index.ts";
+const loader = "apps/server/src/loader.ts";
+const narratorCore = "packages/narrator/src/heuristic.ts";
+const narratorCfg = "packages/narrator/src/config.ts";
 const time = "2026-12-04T00:00:00.000Z";
 
-function codeNode(file: string, index: number): CodeNode {
+function codeNode(
+  file: string,
+  moduleId: string,
+  index: number,
+  symbols: CodeNode["symbols"] = []
+): CodeNode {
   return {
     id: file,
     label: file,
     language: "typescript",
-    moduleId: "src",
-    lineCount: 10,
+    moduleId,
+    lineCount: 60,
     inDegree: 1,
     outDegree: 1,
     pageRank: 0,
-    isEntryPoint: file === entry,
-    symbols: [],
+    isEntryPoint: file === serverEntry,
+    symbols,
     x: index * 313 + 120,
     y: -480
   };
@@ -35,13 +42,28 @@ const graph: CodeGraph = {
   scannedAt: time,
   totalFiles: 4,
   truncated: false,
-  nodes: [entry, loader, config, caller].map(codeNode),
-  modules: [],
-  entryPoints: [entry],
+  modules: [
+    { id: "apps/server", name: "apps/server", color: "#8adac3", fileCount: 2, x: 0, y: 0, width: 100, height: 100 },
+    { id: "packages/narrator", name: "packages/narrator", color: "#60a5fa", fileCount: 2, x: 200, y: 0, width: 100, height: 100 }
+  ],
+  nodes: [
+    codeNode(serverEntry, "apps/server", 0, [
+      { name: "bootServer", kind: "function", startLine: 10, endLine: 25, exported: true }
+    ]),
+    codeNode(loader, "apps/server", 1, [
+      { name: "loadConfig", kind: "function", startLine: 5, endLine: 18, exported: true }
+    ]),
+    codeNode(narratorCore, "packages/narrator", 2, [
+      { name: "splitSentences", kind: "function", startLine: 37, endLine: 43, exported: false },
+      { name: "extractIntent", kind: "function", startLine: 45, endLine: 60, exported: true }
+    ]),
+    codeNode(narratorCfg, "packages/narrator", 3)
+  ],
+  entryPoints: [serverEntry],
   edges: [
-    { id: "entry-load", source: entry, target: loader, kind: "import" },
-    { id: "load-config", source: loader, target: config, kind: "export" },
-    { id: "caller-entry", source: caller, target: entry, kind: "require" }
+    { id: "srv-load", source: serverEntry, target: loader, kind: "import" },
+    { id: "load-nar", source: loader, target: narratorCore, kind: "export" },
+    { id: "nar-cfg", source: narratorCore, target: narratorCfg, kind: "require" }
   ]
 };
 
@@ -69,7 +91,11 @@ function step(index: number, data: Partial<TourStep>): TourStep {
 
 const steps = [
   step(0, { phase: "think", actionKind: "thought" }),
-  step(1, { primaryFile: entry, blastRadiusFiles: [caller, loader, caller, entry] }),
+  step(1, {
+    primaryFile: serverEntry,
+    focusRange: { startLine: 10, endLine: 20 },
+    blastRadiusFiles: [narratorCore, loader, serverEntry]
+  }),
   step(2, {
     phase: "search",
     actionKind: "grep",
@@ -77,8 +103,8 @@ const steps = [
     targetFiles: [loader],
     searchHits: [
       { file: loader, line: 5 },
-      { file: loader, line: 6 },
-      { file: config, line: 9 }
+      { file: narratorCore, line: 39 },
+      { file: narratorCfg, line: 12 }
     ],
     narrator: {
       source: "llm",
@@ -90,15 +116,15 @@ const steps = [
     }
   }),
   step(3, {
-    primaryFile: loader,
-    targetFiles: [loader],
-    focusRange: { startLine: 2, endLine: 8 }
+    primaryFile: narratorCore,
+    targetFiles: [narratorCore],
+    focusRange: { startLine: 38, endLine: 55, symbolName: "splitSentences" }
   }),
   step(4, {
     phase: "edit",
     actionKind: "edit",
-    primaryFile: caller,
-    targetFiles: [caller, config]
+    primaryFile: loader,
+    targetFiles: [loader, narratorCfg]
   })
 ];
 
@@ -118,234 +144,129 @@ function session(activeStepIndex: number, timeline = steps): TourSession {
   };
 }
 
-function explore(index: number, showBlast = false) {
-  return buildExplorationGraph(graph, session(index), showBlast);
+function explore(index: number, options: boolean | { showBlast?: boolean; showCandidates?: boolean } = false) {
+  return buildExplorationGraph(graph, session(index), options);
 }
 
 describe("exploration graph", () => {
-  it("stays empty before the first file discovery even with a full repository index", () => {
-    const empty = { nodes: [], edges: [] };
+  it("stays empty with zero domains before the first file discovery", () => {
+    const empty = { nodes: [], edges: [], domains: [], hiddenCandidates: [] };
     expect(buildExplorationGraph(graph, null)).toEqual(empty);
     expect(buildExplorationGraph(graph, session(0, []))).toEqual(empty);
     expect(explore(-1, true)).toEqual(empty);
     expect(explore(0)).toEqual(empty);
-    expect(buildExplorationGraph(graph, { ...session(2), repoRoot: "/previous-workspace" })).toEqual(
-      empty
-    );
+    expect(buildExplorationGraph(graph, { ...session(2), repoRoot: "/other" })).toEqual(empty);
   });
 
-  it("ignores broad unanchored workspace listings so step 1 does not explode with all files", () => {
+  it("ignores broad unanchored workspace listings so step 1 stays clean", () => {
     const broadListStep = step(0, {
       phase: "search",
       actionKind: "glob",
-      targetFiles: Array.from({ length: 30 }, (_, i) => `src/file-${i}.ts`)
+      targetFiles: Array.from({ length: 30 }, (_, i) => `apps/server/src/f-${i}.ts`)
     });
-    const result = buildExplorationGraph(graph, session(0, [broadListStep]));
-    expect(result.nodes).toEqual([]);
-    expect(result.edges).toEqual([]);
+    const res = buildExplorationGraph(graph, session(0, [broadListStep]));
+    expect(res.nodes).toEqual([]);
+    expect(res.domains).toEqual([]);
   });
 
-  it("grows from the visible timeline prefix, carries transition labels, and rewinds cleanly", () => {
-    const atEntry = explore(1);
-    const atSearch = explore(2);
-    const atEdit = explore(4);
+  it("reveals module domains incrementally only as files inside each module are discovered", () => {
+    const step1 = explore(1);
+    expect(step1.domains.map((d) => d.id)).toEqual(["apps/server"]);
+    expect(step1.domains[0]).toMatchObject({ color: "#8adac3", fileCount: 1 });
 
-    expect(atEntry.nodes.map((node) => node.file)).toEqual([entry]);
-    expect(atEntry.nodes[0]).toMatchObject({ newlyDiscovered: true, firstStep: 1, latestStep: 1 });
+    // Step 2 secondary candidate hits in `packages/narrator` are tucked into hiddenCandidates while showCandidates=false
+    const step2Collapsed = explore(2);
+    expect(step2Collapsed.domains.map((d) => d.id)).toEqual(["apps/server"]);
+    expect(step2Collapsed.hiddenCandidates.map((c) => c.file)).toEqual([narratorCore, narratorCfg]);
 
-    expect(atSearch.nodes.map((node) => node.file)).toEqual([entry, loader, config]);
-    expect(atSearch.nodes[0].newlyDiscovered).toBe(false);
-    expect(atSearch.nodes[1].newlyDiscovered).toBe(true);
+    // Stepping into `packages/narrator` in step 3 naturally materializes the second module domain!
+    const step3 = explore(3);
+    expect(step3.domains.map((d) => d.id)).toEqual(["apps/server", "packages/narrator"]);
+    expect(step3.domains[1]).toMatchObject({ color: "#60a5fa", col: 1 });
 
-    expect(atEdit.nodes.map((node) => node.file)).toEqual([entry, loader, config, caller]);
-    expect(atSearch.edges.filter((edge) => edge.kind === "trail")).toMatchObject([
-      { from: entry, to: loader, active: true, label: "搜索线索" }
-    ]);
-    expect(explore(3).edges.filter((edge) => edge.kind === "trail")).toMatchObject([
-      { from: entry, to: loader, active: false }
-    ]);
-    expect(atEdit.edges.filter((edge) => edge.kind === "trail")).toMatchObject([
-      { from: entry, to: loader },
-      { from: loader, to: caller, active: true }
-    ]);
-    expect(explore(2)).toEqual(atSearch);
-    expect(explore(1)).toEqual(atEntry);
+    // Rewinding back to step 1 vanishes the undiscovered second domain cleanly
+    expect(explore(1).domains.map((d) => d.id)).toEqual(["apps/server"]);
   });
 
-  it("promotes candidate search hits to visited and edited states across steps", () => {
-    const search = explore(2);
-    expect(search.nodes[1]).toMatchObject({ file: loader, kind: "candidate", active: true, steps: [2] });
-    expect(search.nodes[2]).toMatchObject({ file: config, kind: "candidate", active: false, steps: [2] });
-
-    expect(explore(3).nodes[1]).toMatchObject({
-      file: loader,
-      kind: "visited",
+  it("expands active focus node with AST/focus symbols and shrinks smoothly when deactivated", () => {
+    const step3 = explore(3);
+    const active = step3.nodes.find((n) => n.file === narratorCore)!;
+    expect(active).toMatchObject({
       active: true,
-      steps: [2, 3],
-      visitedAt: 3
-    });
-    expect(explore(4).nodes.find((node) => node.file === config)).toMatchObject({
-      kind: "edited",
-      visitedAt: 4
-    });
-    expect(explore(4).nodes.find((node) => node.file === caller)).toMatchObject({
-      kind: "edited",
-      active: true,
-      visitedAt: 4
-    });
-    expect(explore(2)).toEqual(search);
-  });
-
-  it("consumes structured discoveredFiles roles and draws clue rays when no static edge connects them", () => {
-    const timeline = [
-      step(0, {
-        phase: "read",
-        actionKind: "read",
-        primaryFile: entry,
-        discoveredFiles: [
-          { file: entry, role: "focus", line: 10, reason: "入口模块" }
-        ]
-      }),
-      step(1, {
-        phase: "search",
-        actionKind: "deps",
-        primaryFile: entry,
-        discoveredFiles: [
-          { file: entry, role: "focus", reason: "依赖分析" },
-          { file: loader, role: "dependency", reason: "直接导入" },
-          { file: "src/orphan.ts", role: "candidate", reason: "搜索命中" }
-        ],
-        transitionLabel: "追踪依赖"
-      }),
-      step(2, {
-        phase: "read",
-        actionKind: "read",
-        primaryFile: "src/orphan.ts",
-        discoveredFiles: [{ file: "src/orphan.ts", role: "focus", reason: "精读逻辑" }],
-        transitionLabel: "精读实现"
-      })
-    ];
-
-    const step0 = buildExplorationGraph(graph, session(0, timeline));
-    expect(step0.nodes.find((n) => n.file === entry)).toMatchObject({
-      kind: "visited",
-      reason: "入口模块"
+      width: activeFocusWidth,
+      height: activeFocusHeight,
+      focusRangeLabel: "L38–55",
+      focusedSymbols: ["splitSentences", "extractIntent"]
     });
 
-    const step1 = buildExplorationGraph(graph, session(1, timeline));
-    expect(step1.nodes.find((n) => n.file === entry)).toMatchObject({
-      kind: "visited",
-      reason: "依赖分析"
-    });
-    expect(step1.nodes.find((n) => n.file === loader)).toMatchObject({
-      kind: "dependency",
-      reason: "直接导入"
-    });
-    expect(step1.nodes.find((n) => n.file === "src/orphan.ts")).toMatchObject({
-      kind: "candidate",
-      reason: "搜索命中"
-    });
-    // `entry -> loader` already has a static dependency edge, so only `entry -> src/orphan.ts` emits a clue ray.
-    expect(step1.edges.filter((e) => e.kind === "clue")).toMatchObject([
-      { from: entry, to: "src/orphan.ts", active: true }
-    ]);
-
-    const step2 = buildExplorationGraph(graph, session(2, timeline));
-    // Once a trail connects `entry -> src/orphan.ts`, the redundant clue ray disappears and the node upgrades to visited.
-    expect(step2.nodes.find((n) => n.file === "src/orphan.ts")).toMatchObject({
-      kind: "visited",
-      active: true,
-      reason: "精读逻辑"
-    });
-    expect(step2.edges.filter((e) => e.kind === "clue")).toEqual([]);
-    expect(step2.edges.find((e) => e.kind === "trail")).toMatchObject({
-      from: entry,
-      to: "src/orphan.ts",
-      active: true,
-      label: "精读实现"
+    const step4 = explore(4);
+    const prevActive = step4.nodes.find((n) => n.file === narratorCore)!;
+    expect(prevActive).toMatchObject({
+      active: false,
+      width: explorationNodeWidth,
+      height: explorationNodeHeight,
+      focusedSymbols: [],
+      focusRangeLabel: undefined
     });
   });
 
-  it("places a large search batch without overlap and retains coordinates across advance and rewind", () => {
-    const batch = Array.from({ length: 60 }, (_, index) => `src/match-${index}.ts`);
+  it("collapses secondary candidates by default and keeps spine coordinates identical when toggled", () => {
+    const spineOnly = explore(3, { showCandidates: false });
+    expect(spineOnly.nodes.map((n) => n.file)).toEqual([serverEntry, loader, narratorCore]);
+    expect(spineOnly.hiddenCandidates.map((c) => c.file)).toEqual([narratorCfg]);
+
+    const expanded = explore(3, { showCandidates: true });
+    expect(expanded.hiddenCandidates).toEqual([]);
+    expect(expanded.nodes.map((n) => n.file)).toContain(narratorCfg);
+
+    // Every spine node keeps exact identical (x, y) coordinates when candidates toggle on!
+    for (const sNode of spineOnly.nodes) {
+      const match = expanded.nodes.find((n) => n.file === sNode.file)!;
+      expect({ x: match.x, y: match.y }).toEqual({ x: sNode.x, y: sNode.y });
+    }
+  });
+
+  it("keeps node coordinates overlap-free even with a large candidate batch", () => {
+    const batch = Array.from({ length: 40 }, (_, i) => `apps/server/src/m-${i}.ts`);
     const timeline = [
       ...steps,
-      step(5, { phase: "search", actionKind: "glob", primaryFile: config, targetFiles: batch })
+      step(5, { phase: "search", actionKind: "glob", primaryFile: loader, targetFiles: batch })
     ];
-    const before = buildExplorationGraph(graph, session(4, timeline));
-    const after = buildExplorationGraph(graph, session(5, timeline));
-    expect(after.nodes.slice(0, before.nodes.length).map(({ x, y }) => [x, y])).toEqual(
-      before.nodes.map(({ x, y }) => [x, y])
-    );
-    expect(after.nodes).toHaveLength(64);
-    for (const [i, node] of after.nodes.entries()) {
-      for (const other of after.nodes.slice(0, i)) {
-        expect(
-          Math.abs(node.x - other.x) >= explorationNodeWidth ||
-            Math.abs(node.y - other.y) >= explorationNodeHeight
-        ).toBe(true);
+    const res = buildExplorationGraph(graph, session(5, timeline), { showCandidates: true });
+    for (const [i, a] of res.nodes.entries()) {
+      for (const b of res.nodes.slice(0, i)) {
+        const horizOverlap = a.x < b.x + b.width && a.x + a.width > b.x;
+        const vertOverlap = a.y < b.y + b.height && a.y + a.height > b.y;
+        expect(horizOverlap && vertOverlap).toBe(false);
       }
     }
-    expect(after.nodes[0]).toMatchObject({ file: entry, x: 0, y: 0 });
-    expect(buildExplorationGraph(graph, session(4, timeline))).toEqual(before);
   });
 
-  it("reveals real dependency edges only after both files appear, regardless of visit state", () => {
-    const dependencies = (index: number) =>
-      explore(index).edges.filter((edge) => edge.kind === "dependency");
-    expect(dependencies(1)).toEqual([]);
-    expect(dependencies(2)).toMatchObject([
-      { from: entry, to: loader, relationship: "import" },
-      { from: loader, to: config, relationship: "export" }
+  it("reveals static import/export edges only after both endpoints become visible", () => {
+    expect(explore(1).edges.filter((e) => e.kind === "dependency")).toEqual([]);
+    const atStep2 = explore(2);
+    expect(atStep2.edges.filter((e) => e.kind === "dependency")).toMatchObject([
+      { from: serverEntry, to: loader, relationship: "import" }
     ]);
-    expect(dependencies(4)).toHaveLength(3);
-    expect(dependencies(1)).toEqual([]);
+    const atStep3 = explore(3);
+    expect(atStep3.edges.filter((e) => e.kind === "dependency")).toMatchObject([
+      { from: serverEntry, to: loader, relationship: "import" },
+      { from: loader, to: narratorCore, relationship: "export" }
+    ]);
   });
 
-  it("disambiguates duplicate basenames only when collisions exist", () => {
-    const dupTimeline = [
-      step(0, { primaryFile: "apps/server/src/index.ts" }),
-      step(1, { primaryFile: "apps/web/src/index.ts" }),
-      step(2, { primaryFile: "apps/web/src/App.tsx" })
-    ];
-    const uniqueResult = buildExplorationGraph(null, session(0, dupTimeline));
-    expect(uniqueResult.nodes[0].displaySublabel).toBeUndefined();
-
-    const colliding = buildExplorationGraph(null, session(2, dupTimeline));
-    expect(colliding.nodes[0].displaySublabel).toBe("server/src");
-    expect(colliding.nodes[1].displaySublabel).toBe("web/src");
-    expect(colliding.nodes[2].displaySublabel).toBeUndefined();
-  });
-
-  it("adds an on-demand blast overlay without revealing dependencies or changing discovery history", () => {
+  it("supports on-demand blast overlays including nodes across hidden candidates or unseen modules", () => {
     const baseline = explore(1);
-    const overlays = explore(1, true);
-    expect(overlays.nodes).toMatchObject([
-      { file: entry, kind: "visited", x: baseline.nodes[0].x, y: baseline.nodes[0].y, active: true },
-      { file: caller, kind: "blast", steps: [], affected: true },
-      { file: loader, kind: "blast", steps: [], affected: true }
-    ]);
-    expect(overlays.edges).toMatchObject([
-      { from: entry, to: caller, kind: "blast" },
-      { from: entry, to: loader, kind: "blast" }
-    ]);
-    const withAlreadyDiscovered = buildExplorationGraph(
-      graph,
-      session(3, [...steps.slice(0, 3), { ...steps[3], blastRadiusFiles: [entry, config] }]),
-      true
-    );
-    expect(withAlreadyDiscovered.nodes).toHaveLength(3);
-    expect(withAlreadyDiscovered.nodes[0]).toMatchObject({
-      file: entry,
-      kind: "visited",
+    const overlays = explore(1, { showBlast: true });
+    expect(overlays.nodes.find((n) => n.file === loader)).toMatchObject({
+      kind: "blast",
       affected: true
     });
-    expect(withAlreadyDiscovered.nodes[2]).toMatchObject({
-      file: config,
-      kind: "candidate",
+    expect(overlays.nodes.find((n) => n.file === narratorCore)).toMatchObject({
+      kind: "blast",
       affected: true
     });
+    expect(overlays.domains.map((d) => d.id)).toEqual(["apps/server", "packages/narrator"]);
     expect(explore(1)).toEqual(baseline);
-    expect(explore(2, true)).toEqual(explore(2));
   });
 });

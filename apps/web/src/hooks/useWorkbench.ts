@@ -145,6 +145,7 @@ export function useWorkbench() {
 
   const wsRef = useRef<WebSocket | null>(null);
   const receivedWsState = useRef(false);
+  const inspectionScopeRef = useRef("");
 
   const refreshState = useCallback(async () => {
     try {
@@ -275,6 +276,13 @@ export function useWorkbench() {
               prev ? { ...prev, dossier: parsed.dossier } : prev
             );
             break;
+          case "editor.focus":
+            setInspection({
+              scope: inspectionScopeRef.current,
+              path: parsed.relPath,
+              line: parsed.startLine
+            });
+            break;
         }
       };
 
@@ -304,6 +312,7 @@ export function useWorkbench() {
   }, [session, graph?.repoRoot]);
 
   const inspectionScope = JSON.stringify([graph?.repoRoot, session?.id, session?.activeStepIndex]);
+  inspectionScopeRef.current = inspectionScope;
   const currentInspection = inspection?.scope === inspectionScope ? inspection : null;
   const lastStepFile = useMemo(() => {
     if (!session || !activeStep) return null;
@@ -699,6 +708,14 @@ export function useWorkbench() {
     setInspection({ scope: inspectionScope, path: relPath, line });
   }, [inspectionScope]);
 
+  const sendEditorFocus = useCallback((relPath: string, startLine?: number, endLine?: number) => {
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({ type: "editor.focus", relPath, startLine, endLine })
+      );
+    }
+  }, []);
+
   const resetInspectedFile = () => setInspection(null);
 
   return {
@@ -742,6 +759,7 @@ export function useWorkbench() {
     prevStep,
     toggleLiveFollow,
     inspectFile,
+    sendEditorFocus,
     resetInspectedFile
   };
 }

@@ -7,12 +7,10 @@ import {
   useState,
   type PointerEvent
 } from "react";
-import { Crosshair, HelpCircle, Maximize, Minus, Plus, RotateCcw } from "lucide-react";
+import { Crosshair, HelpCircle, Layers, Maximize, Minus, Plus, RotateCcw } from "lucide-react";
 import type { CodeGraph, TourSession } from "@thought-tour/shared";
 import {
   buildExplorationGraph,
-  explorationNodeHeight as nodeHeight,
-  explorationNodeWidth as nodeWidth,
   type ExplorationEdge,
   type ExplorationNode,
   type ExplorationNodeKind
@@ -54,7 +52,11 @@ const KIND_LABELS: Record<ExplorationNodeKind, string> = {
   blast: "影响范围"
 };
 
-function fit(nodes: ExplorationNode[], { width, height }: Size): Camera {
+function fit(
+  nodes: ExplorationNode[],
+  domains: Array<{ x: number; y: number; width: number; height: number }>,
+  { width, height }: Size
+): Camera {
   if (!nodes.length || width <= 0 || height <= 0) {
     return { x: 24, y: 56, scale: 1 };
   }
@@ -62,17 +64,31 @@ function fit(nodes: ExplorationNode[], { width, height }: Size): Camera {
   let right = -Infinity;
   let top = Infinity;
   let bottom = -Infinity;
+
+  for (const d of domains) {
+    left = Math.min(left, d.x);
+    right = Math.max(right, d.x + d.width);
+    top = Math.min(top, d.y);
+    bottom = Math.max(bottom, d.y + d.height);
+  }
   for (const node of nodes) {
     left = Math.min(left, node.x);
-    right = Math.max(right, node.x + nodeWidth);
+    right = Math.max(right, node.x + node.width);
     top = Math.min(top, node.y);
-    bottom = Math.max(bottom, node.y + nodeHeight);
+    bottom = Math.max(bottom, node.y + node.height);
   }
+
   const padX = 72;
-  const padY = 104;
+  const padY = 108;
   const scale = Math.min(
     1,
-    Math.max(0.28, Math.min(Math.max(1, width - padX) / (right - left), Math.max(1, height - padY) / (bottom - top)))
+    Math.max(
+      0.26,
+      Math.min(
+        Math.max(1, width - padX) / Math.max(1, right - left),
+        Math.max(1, height - padY) / Math.max(1, bottom - top)
+      )
+    )
   );
   return {
     x: (width - (left + right) * scale) / 2,
@@ -83,8 +99,8 @@ function fit(nodes: ExplorationNode[], { width, height }: Size): Camera {
 
 function center(node: ExplorationNode, size: Size, scale = 0.96): Camera {
   return {
-    x: size.width / 2 - (node.x + nodeWidth / 2) * scale,
-    y: size.height / 2 - (node.y + nodeHeight / 2) * scale,
+    x: size.width / 2 - (node.x + node.width / 2) * scale,
+    y: size.height / 2 - (node.y + node.height / 2) * scale,
     scale
   };
 }
@@ -95,37 +111,38 @@ function edgeGeometry(
   kind: ExplorationEdge["kind"]
 ): { d: string; midX: number; midY: number } {
   const offset =
-    kind === "dependency" ? 10 : kind === "clue" ? -10 : kind === "blast" ? -14 : 0;
+    kind === "dependency" ? 8 : kind === "clue" ? -8 : kind === "blast" ? -12 : 0;
 
   if (from === to) {
     return {
-      d: `M ${from.x + nodeWidth - 24} ${from.y} c 30 -35 43 -23 24 9`,
-      midX: from.x + nodeWidth + 8,
+      d: `M ${from.x + from.width - 22} ${from.y} c 30 -34 42 -22 22 10`,
+      midX: from.x + from.width + 8,
       midY: from.y - 16
     };
   }
 
-  if (Math.abs(from.x - to.x) < 1) {
-    const direction = Math.sign(to.y - from.y) || 1;
-    const x = from.x + nodeWidth / 2 + (offset + 6) * direction;
-    const y1 = from.y + (direction > 0 ? nodeHeight : 0);
-    const y2 = to.y + (direction < 0 ? nodeHeight : 0);
-    const bend = (y2 - y1) / 2;
-    const bow = direction * (20 + Math.abs(offset));
+  // Same module column: bow cleanly out the right gutter so vertical cards aren't crossed
+  if (Math.abs(from.x - to.x) < 12) {
+    const x1 = from.x + from.width;
+    const x2 = to.x + to.width;
+    const y1 = from.y + from.height / 2 + offset * 0.5;
+    const y2 = to.y + to.height / 2 + offset * 0.5;
+    const bow = Math.min(54, 24 + Math.abs(y2 - y1) * 0.14) + Math.abs(offset);
+    const ctrlX = Math.max(x1, x2) + bow;
     return {
-      d: `M ${x} ${y1} C ${x + bow} ${y1 + bend}, ${x + bow} ${y2 - bend}, ${x} ${y2}`,
-      midX: x + bow * 0.75,
+      d: `M ${x1} ${y1} C ${ctrlX} ${y1}, ${ctrlX} ${y2}, ${x2} ${y2}`,
+      midX: Math.max(x1, x2) + bow * 0.72,
       midY: (y1 + y2) / 2
     };
   }
 
-  const direction = Math.sign(to.x - from.x);
-  const x1 = from.x + (direction > 0 ? nodeWidth : 0);
-  const x2 = to.x + (direction < 0 ? nodeWidth : 0);
-  const y1 = from.y + nodeHeight / 2 + offset * 0.65;
-  const y2 = to.y + nodeHeight / 2 + offset * 0.65;
-  const bend = (x2 - x1) * 0.48;
-  const lift = kind === "trail" && Math.abs(y1 - y2) < 6 ? -12 : 0;
+  const forward = to.x > from.x;
+  const x1 = forward ? from.x + from.width : from.x;
+  const x2 = forward ? to.x : to.x + to.width;
+  const y1 = from.y + from.height / 2 + offset * 0.6;
+  const y2 = to.y + to.height / 2 + offset * 0.6;
+  const bend = (x2 - x1) * 0.46;
+  const lift = kind === "trail" && Math.abs(y1 - y2) < 10 ? -16 : 0;
   return {
     d: `M ${x1} ${y1} C ${x1 + bend} ${y1 + lift}, ${x2 - bend} ${y2 + lift}, ${x2} ${y2}`,
     midX: (x1 + x2) / 2,
@@ -163,23 +180,25 @@ export function CodeGraphView({
   const [manualCamera, setManualCamera] = useState<Camera | null>(null);
   const [hoveredFile, setHoveredFile] = useState<string | null>(null);
   const [focusedFile, setFocusedFile] = useState<string | null>(null);
+  const [showCandidates, setShowCandidates] = useState(false);
   const [legendOpen, setLegendOpen] = useState(false);
   const drag = useRef<{ x: number; y: number; camera: Camera } | null>(null);
   const [dragging, setDragging] = useState(false);
 
-  const { nodes, edges } = useMemo(
-    () => buildExplorationGraph(graph, session, showBlast),
-    [graph, session, showBlast]
+  const { nodes, edges, domains, hiddenCandidates } = useMemo(
+    () => buildExplorationGraph(graph, session, { showBlast, showCandidates }),
+    [graph, session, showBlast, showCandidates]
   );
 
   const byFile = useMemo(() => new Map(nodes.map((node) => [node.file, node])), [nodes]);
   const metadata = useMemo(() => new Map(graph?.nodes.map((node) => [node.id, node])), [graph]);
-  const hoveredNode = byFile.get(hoveredFile ?? focusedFile ?? "");
+  const inspectKey = hoveredFile ?? focusedFile;
+  const hoveredNode = byFile.get(inspectKey ?? "");
   const cameraAnchor = (lastStepFile ? byFile.get(lastStepFile) : undefined) ?? nodes[0];
-  const fitted = useMemo(() => fit(nodes, size), [nodes, size]);
+  const fitted = useMemo(() => fit(nodes, domains, size), [domains, nodes, size]);
   const auto =
-    fitted.scale < 0.68 && cameraAnchor
-      ? center(cameraAnchor, size, 0.85)
+    fitted.scale < 0.65 && cameraAnchor
+      ? center(cameraAnchor, size, 0.86)
       : fitted;
   const camera = manualCamera ?? auto;
   const cameraRef = useRef(camera);
@@ -199,7 +218,7 @@ export function CodeGraphView({
   useEffect(() => {
     setManualCamera(null);
     setHoveredFile(null);
-  }, [session?.id, session?.activeStepIndex, showBlast]);
+  }, [session?.id, session?.activeStepIndex, showBlast, showCandidates]);
 
   useEffect(() => {
     if (!legendOpen) return;
@@ -213,7 +232,7 @@ export function CodeGraphView({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [legendOpen]);
 
-  // Cursor-centered non-passive wheel zoom when graph nodes exist
+  // Cursor-centered non-passive wheel zoom
   useEffect(() => {
     const target = canvas.current;
     if (!target || !nodes.length) return;
@@ -273,13 +292,13 @@ export function CodeGraphView({
   }
 
   const counts = useMemo(() => {
-    let deep = 0;
-    let clues = 0;
+    let spine = 0;
+    let visibleCandidates = 0;
     for (const n of nodes) {
-      if (n.kind === "visited" || n.kind === "edited") deep++;
-      else if (n.kind === "candidate" || n.kind === "dependency") clues++;
+      if (n.kind === "visited" || n.kind === "edited" || n.kind === "dependency") spine++;
+      else if (n.kind === "candidate") visibleCandidates++;
     }
-    return { deep, clues };
+    return { spine, visibleCandidates };
   }, [nodes]);
 
   const streaming = session?.status === "running" || session?.status === "watching";
@@ -298,6 +317,8 @@ export function CodeGraphView({
         )
       : null;
 
+  const hasHiddenOrShownCandidates = hiddenCandidates.length > 0 || (showCandidates && counts.visibleCandidates > 0);
+
   return (
     <div className={`exploration-canvas${dragging ? " dragging" : ""}`} ref={canvas}>
       {!nodes.length ? (
@@ -314,10 +335,10 @@ export function CodeGraphView({
           </p>
           <span>
             {streaming
-              ? "每一步思考、搜索或阅读都会在右侧点亮节点"
+              ? "模块域与函数焦点会随模型的阅读轨迹依次浮现"
               : hasSteps
                 ? "点击「下一步」查看模型首次定位到的文件"
-                : "开局不暴露全仓蜘蛛网 — 输入任务或回放 DSH 会话即可观察路径长出。"}
+                : "开局不暴露全仓蜘蛛网 — 探索到的模块域、依赖边与焦点符号会逐步显影。"}
           </span>
 
           {graph && !hasSteps && !streaming && onQuickTask && (
@@ -337,12 +358,32 @@ export function CodeGraphView({
         </div>
       ) : (
         <>
-          {/* Minimal Translucent Overlay Status */}
           <div className="exploration-hud-top">
-            <div className="exploration-status-pill">
-              <span>已探索 {counts.deep} 个文件</span>
-              {counts.clues > 0 && <span className="hud-sep">· {counts.clues} 条线索</span>}
+            <div className="exploration-hud-left">
+              <div className="exploration-status-pill">
+                <span>{domains.length} 模块域 · {counts.spine} 核心节点</span>
+              </div>
+              {hasHiddenOrShownCandidates && (
+                <button
+                  type="button"
+                  className={`exploration-clue-toggle${showCandidates ? " active" : ""}`}
+                  onClick={() => setShowCandidates((v) => !v)}
+                  title={
+                    showCandidates
+                      ? "收起未深入精读的搜索候选线索"
+                      : "在探索图中展开全部搜索候选线索"
+                  }
+                >
+                  <Layers size={11} />
+                  <span>
+                    {showCandidates
+                      ? `收起候选 (${counts.visibleCandidates})`
+                      : `+${hiddenCandidates.length} 候选线索`}
+                  </span>
+                </button>
+              )}
             </div>
+
             {session && onClearSession && (
               <button
                 type="button"
@@ -387,16 +428,51 @@ export function CodeGraphView({
                 transform: `translate(${camera.x}px, ${camera.y}px) scale(${camera.scale})`
               }}
             >
+              {/* Emergent Module Domains */}
+              <g className="exploration-domains" aria-hidden="true">
+                {domains.map((domain) => (
+                  <g key={domain.id} transform={`translate(${domain.x} ${domain.y})`}>
+                    <rect
+                      className="domain-zone"
+                      width={domain.width}
+                      height={domain.height}
+                      rx={14}
+                      fill={`${domain.color}0a`}
+                      stroke={`${domain.color}42`}
+                    />
+                    <circle cx={15} cy={19} r={3.5} fill={domain.color} fillOpacity={0.9} />
+                    <text
+                      x={25}
+                      y={19}
+                      dominantBaseline="central"
+                      className="domain-title"
+                      fill={domain.color}
+                    >
+                      {clipText(domain.name, domain.width - 42, 6.8)}
+                    </text>
+                  </g>
+                ))}
+              </g>
+
+              {/* Edges with Hover Illumination */}
               <g className="exploration-edges" aria-hidden="true">
                 {edges.map((edge) => {
                   const fromNode = byFile.get(edge.from);
                   const toNode = byFile.get(edge.to);
                   if (!fromNode || !toNode) return null;
                   const { d } = edgeGeometry(fromNode, toNode, edge.kind);
+                  const relatedHover =
+                    inspectKey !== null &&
+                    (edge.from === inspectKey || edge.to === inspectKey);
+                  const hoverClass = inspectKey
+                    ? relatedHover
+                      ? " is-lit"
+                      : " is-dim"
+                    : "";
                   return (
                     <path
                       key={edge.id}
-                      className={`exploration-edge ${edge.kind}${edge.active ? " is-current" : ""}`}
+                      className={`exploration-edge ${edge.kind}${edge.active ? " is-current" : ""}${hoverClass}`}
                       d={d}
                       markerEnd={
                         edge.kind === "clue" ? undefined : `url(#${markerPrefix}-${edge.kind})`
@@ -408,6 +484,7 @@ export function CodeGraphView({
                 })}
               </g>
 
+              {/* Active Trail Micro Label */}
               {activeTrailWithLabel?.label && activeTrailGeom && (
                 <g
                   className="edge-transition-pill"
@@ -416,7 +493,7 @@ export function CodeGraphView({
                 >
                   {(() => {
                     const text = activeTrailWithLabel.label!;
-                    const w = Math.max(48, text.length * 10 + 18);
+                    const w = Math.max(52, text.length * 10 + 18);
                     return (
                       <>
                         <rect x={-w / 2} y={-10} width={w} height={20} rx={10} />
@@ -429,6 +506,7 @@ export function CodeGraphView({
                 </g>
               )}
 
+              {/* Architectural File & Active Symbol Cards */}
               {nodes.map((entry) => {
                 const stepNumber =
                   (entry.active ? session?.activeStepIndex ?? 0 : entry.visitedAt ?? entry.firstStep) +
@@ -437,7 +515,10 @@ export function CodeGraphView({
                   entry.kind === "visited" || entry.kind === "edited" || entry.active;
                 const badge = showBadge ? `#${stepNumber}` : "";
                 const badgeWidth = badge.length * 7 + 10;
-                const labelWidth = nodeWidth - 28 - (badge ? badgeWidth + 7 : 0);
+                const labelWidth = entry.width - 30 - (badge ? badgeWidth + 8 : 0);
+                const showSymbolRow =
+                  entry.active &&
+                  (entry.focusedSymbols.length > 0 || Boolean(entry.focusRangeLabel));
 
                 return (
                   <g key={entry.file} transform={`translate(${entry.x} ${entry.y})`}>
@@ -457,8 +538,8 @@ export function CodeGraphView({
                         if (
                           left < 0 ||
                           top < 0 ||
-                          left + nodeWidth * camera.scale > size.width ||
-                          top + nodeHeight * camera.scale > size.height
+                          left + entry.width * camera.scale > size.width ||
+                          top + entry.height * camera.scale > size.height
                         ) {
                           setManualCamera(center(entry, size, camera.scale));
                         }
@@ -476,22 +557,37 @@ export function CodeGraphView({
                         className="node-halo"
                         x="-4"
                         y="-4"
-                        width={nodeWidth + 8}
-                        height={nodeHeight + 8}
+                        width={entry.width + 8}
+                        height={entry.height + 8}
                         rx="13"
                       />
-                      <rect className="node-body" width={nodeWidth} height={nodeHeight} rx="9" />
-                      <circle className="node-indicator" cx="13" cy={nodeHeight / 2} r="2.7" />
-                      <svg x="23" y="0" width={labelWidth} height={nodeHeight} overflow="hidden">
+                      <rect
+                        className="node-body"
+                        width={entry.width}
+                        height={entry.height}
+                        rx="9"
+                      />
+                      {/* Left Module Accent Strip */}
+                      <rect
+                        x="1.5"
+                        y="7"
+                        width="3"
+                        height={entry.height - 14}
+                        rx="1.5"
+                        fill={entry.moduleColor}
+                        opacity={entry.kind === "candidate" ? 0.55 : 0.92}
+                      />
+                      <circle className="node-indicator" cx="14" cy={20} r="2.7" />
+                      <svg x="23" y="0" width={labelWidth} height={42} overflow="hidden">
                         <text
-                          y={entry.displaySublabel ? 14 : 20}
+                          y={entry.displaySublabel ? 15 : 21}
                           dominantBaseline="central"
                           className="node-name"
                         >
                           {shortName(entry.file, labelWidth)}
                         </text>
                         {entry.displaySublabel && (
-                          <text y={29} dominantBaseline="central" className="node-sublabel">
+                          <text y={30} dominantBaseline="central" className="node-sublabel">
                             {clipText(entry.displaySublabel, labelWidth, 5.8)}
                           </text>
                         )}
@@ -499,20 +595,48 @@ export function CodeGraphView({
                       {badge && (
                         <g className="node-step">
                           <rect
-                            x={nodeWidth - badgeWidth - 7}
-                            y="11"
+                            x={entry.width - badgeWidth - 8}
+                            y="12"
                             width={badgeWidth}
                             height="18"
                             rx="4"
                           />
                           <text
-                            x={nodeWidth - badgeWidth / 2 - 7}
-                            y="20"
+                            x={entry.width - badgeWidth / 2 - 8}
+                            y="21"
                             textAnchor="middle"
                             dominantBaseline="central"
                           >
                             {badge}
                           </text>
+                        </g>
+                      )}
+
+                      {showSymbolRow && (
+                        <g className="node-symbol-bar" transform="translate(10, 42)">
+                          <line
+                            x1="0"
+                            y1="0"
+                            x2={entry.width - 20}
+                            y2="0"
+                            className="node-symbol-divider"
+                          />
+                          <text x="0" y="13" dominantBaseline="central" className="node-symbol-text">
+                            {entry.focusedSymbols.length > 0
+                              ? `ƒ ${clipText(entry.focusedSymbols.join(" · "), entry.width - 74, 5.8)}`
+                              : "当前聚焦片段"}
+                          </text>
+                          {entry.focusRangeLabel && (
+                            <text
+                              x={entry.width - 20}
+                              y="13"
+                              textAnchor="end"
+                              dominantBaseline="central"
+                              className="node-range-text"
+                            >
+                              {entry.focusRangeLabel}
+                            </text>
+                          )}
                         </g>
                       )}
                     </g>
@@ -527,8 +651,12 @@ export function CodeGraphView({
               <span>{hoveredNode.file}</span>
               <small>
                 {[
+                  hoveredNode.moduleId,
                   KIND_LABELS[hoveredNode.kind],
                   hoveredNode.reason,
+                  hoveredNode.focusedSymbols.length
+                    ? `ƒ ${hoveredNode.focusedSymbols.join(", ")}`
+                    : null,
                   metadata.get(hoveredNode.file)?.language,
                   hoveredNode.steps.length
                     ? hoveredNode.steps.map((index) => `#${index + 1}`).join(" · ")
@@ -543,10 +671,10 @@ export function CodeGraphView({
           {legendOpen && (
             <div className="exploration-legend-popover" role="dialog" aria-label="探索图图例">
               <div className="legend-row">
-                <i className="legend-dot is-visited" /> <span>实线：已读 / 已访问文件</span>
+                <i className="legend-dot is-visited" /> <span>实线：已读核心节点（左侧彩条标识模块）</span>
               </div>
               <div className="legend-row">
-                <i className="legend-dot is-candidate" /> <span>虚线：搜索发现的候选线索</span>
+                <i className="legend-dot is-candidate" /> <span>虚线：搜索候选线索（默认折叠按需展开）</span>
               </div>
               <div className="legend-row">
                 <i className="legend-dot is-dependency" /> <span>紫标：分析到的关联依赖</span>
@@ -555,7 +683,7 @@ export function CodeGraphView({
                 <i className="legend-dot is-edited" /> <span>绿标：编辑 / 拟修改文件</span>
               </div>
               <div className="legend-row">
-                <i className="legend-line" /> <span>流动虚线为思考轨迹，细实线为真实 import 依赖</span>
+                <i className="legend-line" /> <span>悬停节点高亮关联依赖边与探索轨迹</span>
               </div>
             </div>
           )}

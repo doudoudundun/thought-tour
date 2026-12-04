@@ -14,6 +14,14 @@
   "contributes": {
     "commands": [
       {
+        "command": "thoughtTour.openWorkbench",
+        "title": "ThoughtTour: 打开右侧导读工作台 (Open Workbench)"
+      },
+      {
+        "command": "thoughtTour.askSelection",
+        "title": "ThoughtTour: 问拆解助手这段代码 (Ask Narrator)"
+      },
+      {
         "command": "thoughtTour.connect",
         "title": "ThoughtTour: 连接工作台 (Connect)"
       },
@@ -34,6 +42,15 @@
         "title": "ThoughtTour: 切换 Live 跟随"
       }
     ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "thoughtTour.askSelection",
+          "when": "editorHasSelection",
+          "group": "navigation@50"
+        }
+      ]
+    },
     "viewsContainers": {
       "activitybar": [
         {
@@ -59,13 +76,24 @@
           "type": "string",
           "default": "ws://127.0.0.1:4318/ws",
           "description": "ThoughtTour local daemon WebSocket URL"
+        },
+        "thoughtTour.autoStartServer": {
+          "type": "boolean",
+          "default": true,
+          "description": "Start the local ThoughtTour server when opening the workbench if it is not already running."
+        },
+        "thoughtTour.serverCliPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to the built ThoughtTour apps/server/dist/cli.js."
         }
       }
     }
   },
   "scripts": {
     "build": "esbuild src/extension.ts --bundle --platform=node --format=cjs --external:vscode --outfile=dist/extension.js",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "package:vsix": "pnpm build && node scripts/package-vsix.mjs"
   },
   "dependencies": {
     "@thought-tour/shared": "workspace:*",

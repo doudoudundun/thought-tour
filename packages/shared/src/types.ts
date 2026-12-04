@@ -395,6 +395,12 @@ export type ServerWsEvent =
   | {
       type: "session.dossier";
       dossier: SessionDossier;
+    }
+  | {
+      type: "editor.focus";
+      relPath: string;
+      startLine?: number;
+      endLine?: number;
     };
 
 export type ClientWsCommand =
@@ -415,4 +421,10 @@ export type ClientWsCommand =
   | {
       type: "nav.liveFollow";
       liveFollow: boolean;
+    }
+  | {
+      type: "editor.focus";
+      relPath: string;
+      startLine?: number;
+      endLine?: number;
     };

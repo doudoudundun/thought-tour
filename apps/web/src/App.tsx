@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Waypoints, X } from "lucide-react";
 import type { ChatChannel } from "@thought-tour/shared";
 import { useWorkbench } from "./hooks/useWorkbench.js";
@@ -12,8 +12,16 @@ import { ConfigDrawer } from "./components/ConfigDrawer.js";
 import { buildExplorationGraph } from "./lib/explorationGraph.js";
 
 export function App() {
+  const embedParams = useMemo(() => {
+    const params = new URLSearchParams(window.location.search);
+    const isVsCodeEmbed = params.get("embed") === "vscode";
+    const initialTheme: "dark" | "light" =
+      params.get("theme") === "light" ? "light" : "dark";
+    return { isVsCodeEmbed, initialTheme };
+  }, []);
+
   const wb = useWorkbench();
-  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const [theme, setTheme] = useState<"dark" | "light">(embedParams.initialTheme);
   const [runMode, setRunMode] = useState<"auto" | "open-cot-api" | "local-guided">("auto");
   const [split, setSplit] = useState(48);
   const [chatWidth, setChatWidth] = useState(360);
@@ -24,6 +32,13 @@ export function App() {
   const [dshOpen, setDshOpen] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
   const codePane = useRef<HTMLDivElement>(null);
+
+  const inspectRef = useRef(wb.inspectFile);
+  inspectRef.current = wb.inspectFile;
+  const sendNarratorRef = useRef(wb.sendNarratorMessage);
+  sendNarratorRef.current = wb.sendNarratorMessage;
+  const activeStepRef = useRef(wb.activeStep);
+  activeStepRef.current = wb.activeStep;
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -44,9 +59,56 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [chatOpen, configOpen, dshOpen]);
 
+  // VS Code Webview iframe bridge (ready, theme sync, ask-selection)
+  useEffect(() => {
+    if (!embedParams.isVsCodeEmbed) return;
+    function onMessage(event: MessageEvent) {
+      const msg = event.data as Record<string, unknown> | null;
+      if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
+
+      if (msg.type === "thought-tour:theme") {
+        if (msg.theme === "light" || msg.theme === "dark") {
+          setTheme(msg.theme);
+        }
+      } else if (msg.type === "thought-tour:ask-selection") {
+        const relPath = typeof msg.relPath === "string" ? msg.relPath : "";
+        const startLine = typeof msg.startLine === "number" ? msg.startLine : 1;
+        const endLine = typeof msg.endLine === "number" ? msg.endLine : startLine;
+        const selectedText = typeof msg.selectedText === "string" ? msg.selectedText : "";
+        const customPrompt = typeof msg.prompt === "string" ? msg.prompt.trim() : "";
+
+        setChatTab("narrator");
+        setChatOpen(true);
+        setChatFocusTrigger((n) => n + 1);
+        if (relPath) {
+          inspectRef.current(relPath, startLine);
+        }
+
+        const rangeLabel =
+          startLine === endLine ? `第 ${startLine} 行` : `第 ${startLine}–${endLine} 行`;
+        const question =
+          customPrompt ||
+          `请结合当前探索路线，解释 \`${relPath || "当前文件"}\` ${rangeLabel}这段选区代码在架构中的作用与设计意图：\n\`\`\`\n${selectedText.slice(0, 1200)}\n\`\`\``;
+        void sendNarratorRef.current(question, {
+          stepIndex: activeStepRef.current?.index,
+          relPath: relPath || undefined,
+          focusLine: startLine
+        });
+      }
+    }
+    window.addEventListener("message", onMessage);
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({ type: "thought-tour:ready" }, "*");
+    }
+    return () => window.removeEventListener("message", onMessage);
+  }, [embedParams.isVsCodeEmbed]);
+
   const discoveredRoles = useMemo(() => {
     const map = new Map<string, FileDiscoveryState>();
-    const { nodes } = buildExplorationGraph(wb.graph, wb.session, false);
+    const { nodes } = buildExplorationGraph(wb.graph, wb.session, {
+      showBlast: false,
+      showCandidates: true
+    });
     for (const node of nodes) {
       map.set(node.file, node.active ? "active" : node.kind);
     }
@@ -61,12 +123,24 @@ export function App() {
       wb.sendingNarrator
   );
 
-  const handleInspectFile = (relPath: string, line?: number) => {
-    wb.inspectFile(relPath, line);
-    if (window.matchMedia("(max-width: 760px)").matches) {
-      codePane.current?.scrollIntoView({ block: "start" });
-    }
-  };
+  const handleInspectFile = useCallback(
+    (relPath: string, line?: number, endLine?: number) => {
+      wb.inspectFile(relPath, line);
+      if (embedParams.isVsCodeEmbed && window.parent && window.parent !== window) {
+        window.parent.postMessage(
+          { type: "thought-tour:open-file", relPath, line, endLine },
+          "*"
+        );
+      }
+      if (embedParams.isVsCodeEmbed || wb.clients.vscode > 0) {
+        wb.sendEditorFocus(relPath, line, endLine);
+      }
+      if (!embedParams.isVsCodeEmbed && window.matchMedia("(max-width: 760px)").matches) {
+        codePane.current?.scrollIntoView({ block: "start" });
+      }
+    },
+    [embedParams.isVsCodeEmbed, wb]
+  );
 
   const handleSendActorFromOutside = async (prompt: string) => {
     setChatTab("actor");
@@ -102,7 +176,7 @@ export function App() {
   } as CSSProperties;
 
   return (
-    <div className="app-stage">
+    <div className={`app-stage${embedParams.isVsCodeEmbed ? " is-vscode-embed" : ""}`}>
       <TopBar
         graph={wb.graph}
         workspaceFileCount={wb.workspaceFiles.length}
@@ -138,60 +212,66 @@ export function App() {
       )}
 
       <main
-        className={`workbench-split${chatOpen ? " has-chat" : ""}`}
+        className={`workbench-split${chatOpen ? " has-chat" : ""}${
+          embedParams.isVsCodeEmbed ? " is-embed" : ""
+        }`}
         style={splitStyle}
       >
-        <div className="code-pane" ref={codePane}>
-          <CodeViewer
-            graph={wb.graph}
-            workspaceFiles={wb.workspaceFiles}
-            discoveredRoles={discoveredRoles}
-            session={wb.session}
-            activeStep={wb.activeStep}
-            fileContent={wb.fileContent}
-            loadingFile={wb.loadingFile}
-            displayedFile={wb.activeFileToDisplay}
-            inspectedLine={wb.inspectedLine}
-            onSelectFile={wb.inspectFile}
-            onResetToStepFile={wb.resetInspectedFile}
-            onSelectStep={(index) =>
-              void wb.selectStep(index, wb.activeFileToDisplay ?? undefined)
-            }
-          />
-        </div>
+        {!embedParams.isVsCodeEmbed && (
+          <>
+            <div className="code-pane" ref={codePane}>
+              <CodeViewer
+                graph={wb.graph}
+                workspaceFiles={wb.workspaceFiles}
+                discoveredRoles={discoveredRoles}
+                session={wb.session}
+                activeStep={wb.activeStep}
+                fileContent={wb.fileContent}
+                loadingFile={wb.loadingFile}
+                displayedFile={wb.activeFileToDisplay}
+                inspectedLine={wb.inspectedLine}
+                onSelectFile={handleInspectFile}
+                onResetToStepFile={wb.resetInspectedFile}
+                onSelectStep={(index) =>
+                  void wb.selectStep(index, wb.activeFileToDisplay ?? undefined)
+                }
+              />
+            </div>
 
-        <div
-          className="pane-splitter"
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="调整代码窗宽度"
-          aria-valuemin={28}
-          aria-valuemax={68}
-          aria-valuenow={Math.round(split)}
-          tabIndex={0}
-          onPointerDown={(event) => {
-            if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId);
-          }}
-          onPointerMove={(event) => {
-            if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
-            const bounds = event.currentTarget.parentElement?.getBoundingClientRect();
-            if (!bounds) return;
-            const availWidth = chatOpen
-              ? Math.max(400, bounds.width - chatWidth - 24)
-              : bounds.width;
-            setSplit(
-              Math.min(68, Math.max(28, ((event.clientX - bounds.left) / availWidth) * 100))
-            );
-          }}
-          onKeyDown={(event) => {
-            if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-            event.preventDefault();
-            setSplit((width) =>
-              Math.min(68, Math.max(28, width + (event.key === "ArrowRight" ? 3 : -3)))
-            );
-          }}
-          onDoubleClick={() => setSplit(48)}
-        />
+            <div
+              className="pane-splitter"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="调整代码窗宽度"
+              aria-valuemin={28}
+              aria-valuemax={68}
+              aria-valuenow={Math.round(split)}
+              tabIndex={0}
+              onPointerDown={(event) => {
+                if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId);
+              }}
+              onPointerMove={(event) => {
+                if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+                const bounds = event.currentTarget.parentElement?.getBoundingClientRect();
+                if (!bounds) return;
+                const availWidth = chatOpen
+                  ? Math.max(400, bounds.width - chatWidth - 24)
+                  : bounds.width;
+                setSplit(
+                  Math.min(68, Math.max(28, ((event.clientX - bounds.left) / availWidth) * 100))
+                );
+              }}
+              onKeyDown={(event) => {
+                if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+                event.preventDefault();
+                setSplit((width) =>
+                  Math.min(68, Math.max(28, width + (event.key === "ArrowRight" ? 3 : -3)))
+                );
+              }}
+              onDoubleClick={() => setSplit(48)}
+            />
+          </>
+        )}
 
         <ExplorationPane
           key={wb.session?.id ?? "idle"}
