@@ -87,6 +87,7 @@ export function GuideDock({
 
   const steps = session?.steps ?? [];
   const activeIndex = session?.activeStepIndex ?? 0;
+  const remainingSteps = Math.max(0, steps.length - 1 - activeIndex);
   const isStreaming = session?.status === "running" || session?.status === "watching";
   const prevIndexRef = useRef<number>(activeIndex);
   const stepDirection: "forward" | "backward" =
@@ -449,12 +450,18 @@ export function GuideDock({
 
               <button
                 type="button"
-                className="btn btn-sm btn-primary"
+                className={`btn btn-sm btn-primary guide-next-btn${remainingSteps > 0 ? " has-more" : ""}`}
                 disabled={activeIndex >= steps.length - 1}
                 onClick={onNext}
                 title="下一步 (→)"
                 aria-label="下一步"
               >
+                {remainingSteps > 0 && (
+                  <>
+                    <span className="guide-next-label">下一步</span>
+                    <span className="guide-next-count">+{remainingSteps}</span>
+                  </>
+                )}
                 <ChevronRight size={14} />
               </button>
             </div>
@@ -514,7 +521,7 @@ export function GuideDock({
                 className={`guide-chip-btn ${session?.liveFollow ? "active" : ""}`}
                 onClick={() => onToggleLiveFollow(!(session?.liveFollow ?? true))}
                 aria-pressed={session?.liveFollow ?? false}
-                title="新步骤到达时自动跟随到最新一步"
+                title="开启后将自动跳到最新一步"
               >
                 <Radio size={11} />
                 <span>Live</span>

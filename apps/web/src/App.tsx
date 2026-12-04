@@ -407,6 +407,7 @@ function ExplorationPane({
         lastStepFile={wb.lastStepFile}
         showBlast={pinBlast || popover === "context"}
         onSelectFile={onInspectFile}
+        onNextStep={wb.nextStep}
         onQuickTask={onQuickTask}
         onClearSession={onClearSession}
       />

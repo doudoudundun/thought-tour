@@ -140,6 +140,7 @@ export class WorkbenchState {
   private dossierAbort?: AbortController;
   narratorChatAbort = new AbortController();
   private importedPrompts: string[] = [];
+  private pendingTurnAnchor = false;
 
   private constructor(
     private readonly configPath: string,
@@ -353,6 +354,7 @@ export class WorkbenchState {
     this.narratorChatAbort.abort();
     this.narratorChatAbort = new AbortController();
     this.importedPrompts = [];
+    this.pendingTurnAnchor = false;
   }
 
   setGraph(graph: CodeGraph): void {
@@ -376,7 +378,7 @@ export class WorkbenchState {
     const now = new Date().toISOString();
     const session: TourSession = {
       ...options, id: randomUUID(), steps: [], activeStepIndex: steps.length ? 0 : -1,
-      liveFollow: options.status === "running" || options.status === "watching", createdAt: now, updatedAt: now,
+      liveFollow: false, createdAt: now, updatedAt: now,
       activeSkillId: DEFAULT_DISSECTION_SKILL_ID, dossier: undefined, actorMessages: [], narratorMessages: [],
       narratorModel: this.config.narrator.enabled ? this.config.narrator.model || undefined : undefined
     };
@@ -400,8 +402,9 @@ export class WorkbenchState {
       session.task = task;
       session.title = task.split(/\r?\n/, 1)[0].slice(0, 120);
       session.sourceKind = source;
-      session.liveFollow = true;
+      session.liveFollow = false;
     }
+    this.pendingTurnAnchor = session.steps.length > 0;
     session.actorModel = actorModel;
     this.setStatus(session, "running");
     this.broadcast(this.sessionEvent());
@@ -521,7 +524,10 @@ export class WorkbenchState {
     const step = { ...input, index: session.steps.length };
     step.narrator = this.narrator.narrateInstant(this.narratorInput(session, step));
     session.steps.push(step);
-    if (session.activeStepIndex < 0 || (publish && session.liveFollow)) session.activeStepIndex = step.index;
+    if (session.activeStepIndex < 0 || this.pendingTurnAnchor || (publish && session.liveFollow)) {
+      session.activeStepIndex = step.index;
+      this.pendingTurnAnchor = false;
+    }
     session.updatedAt = new Date().toISOString();
     if (publish) {
       this.broadcast({ type: "step.added", step, activeStepIndex: session.activeStepIndex });
@@ -534,6 +540,7 @@ export class WorkbenchState {
     if (!session || !Number.isSafeInteger(index) || index < 0 || index >= session.steps.length) {
       throw new InputError("Step not found", 404);
     }
+    this.pendingTurnAnchor = false;
     session.activeStepIndex = index;
     if (disableFollow) session.liveFollow = false;
     this.broadcast({ type: "step.active", activeStepIndex: index, liveFollow: session.liveFollow });
@@ -545,6 +552,7 @@ export class WorkbenchState {
   follow(enabled: boolean): void {
     const session = this.session;
     if (!session) return;
+    this.pendingTurnAnchor = false;
     session.liveFollow = enabled;
     if (enabled) session.activeStepIndex = session.steps.length - 1;
     this.broadcast({ type: "step.active", activeStepIndex: session.activeStepIndex, liveFollow: enabled });

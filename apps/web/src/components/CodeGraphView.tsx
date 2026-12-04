@@ -24,6 +24,7 @@ interface CodeGraphViewProps {
   lastStepFile: string | null;
   showBlast: boolean;
   onSelectFile: (relPath: string) => void;
+  onNextStep?: () => void;
   onQuickTask?: (task: string) => void;
   onClearSession?: () => void;
 }
@@ -187,6 +188,7 @@ export function CodeGraphView({
   lastStepFile,
   showBlast,
   onSelectFile,
+  onNextStep,
   onQuickTask,
   onClearSession
 }: CodeGraphViewProps) {
@@ -410,6 +412,10 @@ export function CodeGraphView({
 
   const streaming = session?.status === "running" || session?.status === "watching";
   const hasSteps = !!session?.steps.length;
+  const pendingSteps =
+    session && session.activeStepIndex >= 0
+      ? Math.max(0, session.steps.length - 1 - session.activeStepIndex)
+      : 0;
   const activeTrailWithLabel = edges.find(
     (edge) => edge.kind === "trail" && edge.active && edge.label
   );
@@ -434,19 +440,31 @@ export function CodeGraphView({
             <i />
           </div>
           <p>
-            {streaming
-              ? "模型探索中，等待发现首个文件…"
-              : hasSteps
-                ? "到这一步尚未触及具体代码文件"
+            {hasSteps
+              ? "到这一步尚未触及具体代码文件"
+              : streaming
+                ? "模型探索中，等待发现首个文件…"
                 : "图谱随模型探索逐步浮现"}
           </p>
           <span>
-            {streaming
-              ? "模块域与函数焦点会随模型的阅读轨迹依次浮现"
-              : hasSteps
-                ? "点击「下一步」查看模型首次定位到的文件"
+            {hasSteps
+              ? pendingSteps > 0
+                ? `后面已有 ${pendingSteps} 步已就绪，点击「下一步」逐步展开`
+                : "点击「下一步」查看模型首次定位到的文件"
+              : streaming
+                ? "模块域与函数焦点会随模型的阅读轨迹依次浮现"
                 : "开局不暴露全仓蜘蛛网 — 探索到的模块域、依赖边与焦点符号会逐步显影。"}
           </span>
+
+          {hasSteps && pendingSteps > 0 && onNextStep && (
+            <button
+              type="button"
+              className="btn btn-primary exploration-next-btn"
+              onClick={onNextStep}
+            >
+              查看下一步 (+{pendingSteps})
+            </button>
+          )}
 
           {graph && !hasSteps && !streaming && onQuickTask && (
             <div className="starter-chips" aria-label="快捷示例任务">

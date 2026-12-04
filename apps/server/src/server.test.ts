@@ -219,13 +219,14 @@ describe("ThoughtTour server", () => {
     await vi.waitFor(() => expect(web.events).toContainEqual({ type: "session.status", status: "completed" }), { timeout: 5000 });
     expect(web.events.filter((event) => event.type === "step.added")).toHaveLength(6);
     const state = await (await get("/api/state")).json() as WorkbenchStateResponse;
-    expect(state.session).toMatchObject({ sourceKind: "local-guided", activeStepIndex: 5, status: "completed" });
+    expect(state.session).toMatchObject({
+      sourceKind: "local-guided", activeStepIndex: 0, liveFollow: false, status: "completed"
+    });
     expect(state.session?.actorMessages).toMatchObject([
       { role: "user", content: "Trace the load function" },
       { role: "assistant", status: "ready", stepRange: { from: 0, to: 5 } }
     ]);
     expect(state.session?.steps[0].narrator).toMatchObject({ source: "heuristic", status: "ready" });
-    expect((await post("/api/steps/0/select")).status).toBe(200);
     web.conn.send(JSON.stringify({ type: "nav.next" }));
     await vi.waitFor(() => {
       const next = { type: "step.active", activeStepIndex: 1, liveFollow: false };
@@ -237,6 +238,12 @@ describe("ThoughtTour server", () => {
       const previous = { type: "step.active", activeStepIndex: 0, liveFollow: false };
       expect(web.events.at(-1)).toEqual(previous);
       expect(vscode.events.at(-1)).toEqual(previous);
+    });
+    web.conn.send(JSON.stringify({ type: "nav.liveFollow", liveFollow: true }));
+    await vi.waitFor(() => {
+      const latest = { type: "step.active", activeStepIndex: 5, liveFollow: true };
+      expect(web.events.at(-1)).toEqual(latest);
+      expect(vscode.events.at(-1)).toEqual(latest);
     });
     expect((await post("/api/steps/1/narrate")).status).toBe(200);
   });
@@ -297,6 +304,7 @@ describe("ThoughtTour server", () => {
     const first = await response.json() as { session: TourSession; assistantMessage: ChatMessage };
     expect(first.assistantMessage).toMatchObject({ role: "assistant", status: "pending" });
     await vi.waitFor(() => expect(app.state.session?.status).toBe("completed"));
+    expect(app.state.session).toMatchObject({ activeStepIndex: 0, liveFollow: false });
     const analyzed = await post("/api/session/analyze", { skillId: "bug-forensics", forceLlm: true });
     expect(analyzed.status).toBe(200);
     expect(await analyzed.json()).toMatchObject({
@@ -304,23 +312,24 @@ describe("ThoughtTour server", () => {
     });
     expect((await post("/api/chat/narrator", { message: "What did it find?", stepIndex: 0 })).status).toBe(200);
     const before = await (await get("/api/state")).json() as WorkbenchStateResponse;
-    const next = await post("/api/chat/actor", { message: "Follow up on its imports", mode: "local-guided", maxSteps: 1 });
+    const next = await post("/api/chat/actor", { message: "Follow up on its imports", mode: "local-guided", maxSteps: 2 });
     expect(next.status).toBe(202);
     expect((await next.json() as { session: TourSession }).session).toMatchObject({
       id: first.session.id, activeSkillId: "bug-forensics", steps: before.session?.steps, dossier: before.session?.dossier
     });
     await vi.waitFor(() => expect(app.state.session?.status).toBe("completed"));
     const session = app.state.session!;
-    expect(session.steps.map(({ id, index }) => [id, index])).toEqual([["step:0", 0], ["step:1", 1], ["step:2", 2]]);
+    expect(session.steps.map(({ id, index }) => [id, index])).toEqual([["step:0", 0], ["step:1", 1], ["step:2", 2], ["step:3", 3]]);
+    expect(session).toMatchObject({ activeStepIndex: 2, liveFollow: false });
     expect(session.narratorMessages).toHaveLength(2);
     expect(session.actorMessages).toMatchObject([
       { role: "user", content: "Trace the loader" },
       { role: "assistant", status: "ready", stepRange: { from: 0, to: 1 } },
       { role: "user", content: "Follow up on its imports" },
-      { role: "assistant", status: "ready", stepRange: { from: 2, to: 2 } }
+      { role: "assistant", status: "ready", stepRange: { from: 2, to: 3 } }
     ]);
     await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({
-      type: "session.dossier", dossier: expect.objectContaining({ stepCount: 3, skillId: "bug-forensics" })
+      type: "session.dossier", dossier: expect.objectContaining({ stepCount: 4, skillId: "bug-forensics" })
     })));
     expect(events).toContainEqual(expect.objectContaining({
       type: "chat.message", channel: "actor", message: expect.objectContaining({ id: first.assistantMessage.id, status: "ready" })
