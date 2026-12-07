@@ -1,21 +1,31 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { CheckCircle2, ShieldCheck, X } from "lucide-react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Bot, CheckCircle2, RefreshCw, ShieldCheck, X } from "lucide-react";
 import type {
+  AcpAgentPreset,
+  AcpPermissionMode,
+  DshModelOption,
   DshProviderPreset,
   DualModelConfigSummary,
+  ModelApiStyle,
   ProviderSourceKind,
-  ReasoningEffort
+  ReasoningEffort,
+  RemoteModelListResponse
 } from "@thought-tour/shared";
-import type { ConfigUpdatePayload } from "../hooks/useWorkbench.js";
+import type { ActorRunMode, ConfigUpdatePayload, FetchProviderModelsPayload } from "../hooks/useWorkbench.js";
 import { formatContextWindow, formatHost } from "../lib/drawerFormat.js";
+import { ModelPicker, type ManualProviderPreset } from "./ModelPicker.js";
 
 interface ConfigDrawerProps {
   open: boolean;
   config: DualModelConfigSummary | null;
   dshProviders: DshProviderPreset[];
-  runMode?: "auto" | "open-cot-api" | "local-guided";
+  acpAgents?: AcpAgentPreset[];
+  runMode?: ActorRunMode;
   actorMaxSteps?: number;
-  onChangeRunMode?: (mode: "auto" | "open-cot-api" | "local-guided") => void;
+  refreshingConfig?: boolean;
+  onRefreshConfig?: () => Promise<void>;
+  onFetchProviderModels?: (payload: FetchProviderModelsPayload) => Promise<RemoteModelListResponse>;
+  onChangeRunMode?: (mode: ActorRunMode) => void;
   onChangeActorMaxSteps?: (maxSteps: number) => void;
   onClose: () => void;
   onSave: (payload: ConfigUpdatePayload) => Promise<void>;
@@ -35,73 +45,104 @@ const EFFORT_OPTIONS: Array<{ value: ReasoningEffort; label: string }> = [
 ];
 
 const RUN_MODE_OPTIONS: Array<{
-  value: "auto" | "open-cot-api" | "local-guided";
+  value: ActorRunMode;
   label: string;
   hint: string;
 }> = [
   {
     value: "auto",
     label: "自动优选",
-    hint: "优先复用已发现的 Agent 资源或自定义端点运行开放思维链，无凭证时自动回退本地图谱演练。"
+    hint: "若已切换为 ACP Agent 通道则优先启动 ACP 代理；否则使用 API 开放思维链，无凭证时回退本地图谱。"
+  },
+  {
+    value: "acp-agent",
+    label: "仅 ACP Agent",
+    hint: "严格拉起配置的本地 T3/CLI Agent（ACP 协议或流式 JSON），接收完整思维链与工具调用轨迹。"
   },
   {
     value: "open-cot-api",
-    label: "开放思维链",
-    hint: "严格通过远程模型 API 实时获取开放思维链，未配密钥或端点不可用时将直接提示错误。"
+    label: "仅 API 直连",
+    hint: "严格通过远程模型 API 实时获取开放思维链，未配密钥或端点不可用时直接报错。"
   },
   {
     value: "local-guided",
     label: "本地零 Key",
-    hint: "仅使用本机图谱分析器演练核心链路，不发起外部 API 请求，也无需配置密钥。"
+    hint: "仅使用本机图谱分析器演练核心链路，不发起外部 API 或 Agent 调用。"
   }
 ];
 
-const MANUAL_PRESETS: Array<{ id: string; label: string; baseUrl: string; model: string }> = [
-  { id: "openai", label: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "gpt-5.4" },
-  { id: "deepseek", label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-reasoner" },
-  { id: "openrouter", label: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", model: "deepseek/deepseek-r1" },
-  { id: "gemini", label: "Gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-pro" },
-  { id: "dashscope", label: "百炼 Qwen", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwq-plus" },
-  { id: "ollama", label: "Ollama 本地", baseUrl: "http://127.0.0.1:11434/v1", model: "deepseek-r1:14b" }
+const MANUAL_PRESETS: ManualProviderPreset[] = [
+  { id: "openai", label: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "gpt-5.4", apiStyle: "openai-completions" },
+  { id: "anthropic", label: "Anthropic", baseUrl: "https://api.anthropic.com", model: "claude-sonnet-4-6", apiStyle: "anthropic-messages" },
+  { id: "deepseek", label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-reasoner", apiStyle: "openai-completions" },
+  { id: "openrouter", label: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", model: "deepseek/deepseek-r1", apiStyle: "openai-completions" },
+  { id: "gemini", label: "Gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-pro", apiStyle: "openai-completions" },
+  { id: "dashscope", label: "百炼 Qwen", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwq-plus", apiStyle: "openai-completions" },
+  { id: "ollama", label: "Ollama 本地", baseUrl: "http://127.0.0.1:11434/v1", model: "deepseek-r1:14b", apiStyle: "openai-completions" }
 ];
 
 const SOURCE_FILTERS: Array<{ kind: ProviderSourceKind; label: string }> = [
   { kind: "dsh", label: "DSH" },
+  { kind: "claude-code", label: "Claude Code" },
   { kind: "codex", label: "Codex" },
+  { kind: "gemini-cli", label: "Gemini CLI" },
   { kind: "env", label: "环境变量" },
   { kind: "preset", label: "内置预设" }
 ];
 
-function buildModelSpecLine(
-  preset: DshProviderPreset | undefined,
-  modelId: string
-): string | null {
-  if (!preset) return null;
-  const selectedModel = preset.models.find((m) => m.id === modelId);
-  const ctx = formatContextWindow(selectedModel?.contextWindow);
-  const parts = [
-    preset.sourceLabel || null,
-    ctx ? `${ctx} 上下文` : null,
-    selectedModel?.supportsReasoning ? "支持原生推理" : null,
-    preset.apiStyle,
-    preset.apiKeyEnv ? `环境变量 ${preset.apiKeyEnv}` : null
-  ].filter(Boolean);
-  return parts.length > 0 ? parts.join(" · ") : null;
+function mergeModelOptions(
+  presetModels: readonly DshModelOption[],
+  remoteModels: readonly DshModelOption[]
+): DshModelOption[] {
+  const map = new Map<string, DshModelOption>();
+  for (const m of presetModels) map.set(m.id, m);
+  for (const m of remoteModels) {
+    const prev = map.get(m.id);
+    map.set(m.id, {
+      ...m,
+      contextWindow: m.contextWindow ?? prev?.contextWindow,
+      maxTokens: m.maxTokens ?? prev?.maxTokens,
+      supportsReasoning: m.supportsReasoning ?? prev?.supportsReasoning
+    });
+  }
+  return [...map.values()];
+}
+
+function splitArgsText(raw: string): string[] {
+  const trimmed = raw.trim();
+  return trimmed ? trimmed.split(/\s+/).filter(Boolean) : [];
+}
+
+function pickDefaultAcpAgentId(acpAgents: readonly AcpAgentPreset[]): string {
+  return (
+    acpAgents.find((a) => a.id !== "custom" && a.available)?.id ??
+    acpAgents[0]?.id ??
+    "dsh"
+  );
 }
 
 export function ConfigDrawer({
   open,
   config,
   dshProviders,
+  acpAgents = [],
   runMode = "auto",
   actorMaxSteps = 16,
+  refreshingConfig = false,
+  onRefreshConfig,
+  onFetchProviderModels,
   onChangeRunMode,
   onChangeActorMaxSteps,
   onClose,
   onSave
 }: ConfigDrawerProps) {
-  const [actorSource, setActorSource] = useState<"dsh" | "manual">("dsh");
+  const [actorSource, setActorSource] = useState<"dsh" | "manual" | "acp">("dsh");
   const [actorProviderId, setActorProviderId] = useState("");
+  const [actorAcpAgentId, setActorAcpAgentId] = useState("dsh");
+  const [actorAcpCommand, setActorAcpCommand] = useState("dsh");
+  const [actorAcpArgsText, setActorAcpArgsText] = useState("--profile acp");
+  const [actorAcpPerm, setActorAcpPerm] = useState<AcpPermissionMode>("read-only");
+  const [actorApiStyle, setActorApiStyle] = useState<ModelApiStyle>("openai-completions");
   const [actorModel, setActorModel] = useState("");
   const [actorBaseUrl, setActorBaseUrl] = useState("");
   const [actorApiKey, setActorApiKey] = useState("");
@@ -109,8 +150,13 @@ export function ConfigDrawer({
 
   const [narratorEnabled, setNarratorEnabled] = useState(true);
   const [narratorLang, setNarratorLang] = useState<"zh" | "en">("zh");
-  const [narratorSource, setNarratorSource] = useState<"dsh" | "manual">("dsh");
+  const [narratorSource, setNarratorSource] = useState<"dsh" | "manual" | "acp">("dsh");
   const [narratorProviderId, setNarratorProviderId] = useState("");
+  const [narratorAcpAgentId, setNarratorAcpAgentId] = useState("dsh");
+  const [narratorAcpCommand, setNarratorAcpCommand] = useState("dsh");
+  const [narratorAcpArgsText, setNarratorAcpArgsText] = useState("--profile acp");
+  const [narratorAcpPerm, setNarratorAcpPerm] = useState<AcpPermissionMode>("read-only");
+  const [narratorApiStyle, setNarratorApiStyle] = useState<ModelApiStyle>("openai-completions");
   const [narratorModel, setNarratorModel] = useState("");
   const [narratorBaseUrl, setNarratorBaseUrl] = useState("");
   const [narratorApiKey, setNarratorApiKey] = useState("");
@@ -121,31 +167,69 @@ export function ConfigDrawer({
   const [activeTab, setActiveTab] = useState<ConfigTab>("actor");
   const [resourceFilter, setResourceFilter] = useState<"all" | ProviderSourceKind>("all");
   const [expandedProviders, setExpandedProviders] = useState<Record<string, boolean>>({});
+  const [remoteModelsByKey, setRemoteModelsByKey] = useState<Record<string, DshModelOption[]>>({});
+  const [fetchingKey, setFetchingKey] = useState<string | null>(null);
+  const [fetchStatusByKey, setFetchStatusByKey] = useState<Record<string, { ok: boolean; text: string }>>({});
+
+  const wasOpenRef = useRef(false);
+  const isDirtyRef = useRef(false);
+
+  const syncFromConfig = (
+    nextConfig: DualModelConfigSummary,
+    providers: readonly DshProviderPreset[],
+    agents: readonly AcpAgentPreset[]
+  ) => {
+    const fallbackAcpId = pickDefaultAcpAgentId(agents);
+    const actorAcpPreset = agents.find((a) => a.id === (nextConfig.actor.acpAgentId ?? fallbackAcpId));
+    setActorSource(nextConfig.actor.source);
+    setActorProviderId(nextConfig.actor.dshProviderId ?? providers[0]?.providerId ?? "");
+    setActorAcpAgentId(nextConfig.actor.acpAgentId ?? fallbackAcpId);
+    setActorAcpCommand(nextConfig.actor.acpCommand ?? actorAcpPreset?.command ?? "");
+    setActorAcpArgsText((nextConfig.actor.acpArgs ?? actorAcpPreset?.args ?? []).join(" "));
+    setActorAcpPerm(nextConfig.actor.acpPermissionMode ?? "read-only");
+    setActorApiStyle(nextConfig.actor.apiStyle ?? "openai-completions");
+    setActorModel(nextConfig.actor.model);
+    setActorBaseUrl(nextConfig.actor.baseUrl);
+    setActorApiKey("");
+    setActorEffort(nextConfig.actor.reasoningEffort ?? "medium");
+
+    const narratorAcpPreset = agents.find((a) => a.id === (nextConfig.narrator.acpAgentId ?? fallbackAcpId));
+    setNarratorEnabled(nextConfig.narrator.enabled);
+    setNarratorLang(nextConfig.narrator.language);
+    setNarratorSource(nextConfig.narrator.source);
+    setNarratorProviderId(nextConfig.narrator.dshProviderId ?? providers[0]?.providerId ?? "");
+    setNarratorAcpAgentId(nextConfig.narrator.acpAgentId ?? fallbackAcpId);
+    setNarratorAcpCommand(nextConfig.narrator.acpCommand ?? narratorAcpPreset?.command ?? "");
+    setNarratorAcpArgsText((nextConfig.narrator.acpArgs ?? narratorAcpPreset?.args ?? []).join(" "));
+    setNarratorAcpPerm(nextConfig.narrator.acpPermissionMode ?? "read-only");
+    setNarratorApiStyle(nextConfig.narrator.apiStyle ?? "openai-completions");
+    setNarratorModel(nextConfig.narrator.model);
+    setNarratorBaseUrl(nextConfig.narrator.baseUrl);
+    setNarratorApiKey("");
+    setNarratorEffort(nextConfig.narrator.reasoningEffort ?? "off");
+  };
 
   useEffect(() => {
-    if (!config || !open) return;
-    setActiveTab("actor");
-    setResourceFilter("all");
-    setActorSource(config.actor.source);
-    setActorProviderId(config.actor.dshProviderId ?? dshProviders[0]?.providerId ?? "");
-    setActorModel(config.actor.model);
-    setActorBaseUrl(config.actor.baseUrl);
-    setActorApiKey("");
-    setActorEffort(config.actor.reasoningEffort ?? "medium");
-
-    setNarratorEnabled(config.narrator.enabled);
-    setNarratorLang(config.narrator.language);
-    setNarratorSource(config.narrator.source);
-    setNarratorProviderId(
-      config.narrator.dshProviderId ?? dshProviders[0]?.providerId ?? ""
-    );
-    setNarratorModel(config.narrator.model);
-    setNarratorBaseUrl(config.narrator.baseUrl);
-    setNarratorApiKey("");
-    setNarratorEffort(config.narrator.reasoningEffort ?? "off");
-    setSavedTip(false);
-    setExpandedProviders({});
-  }, [config, dshProviders, open]);
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    const justOpened = !wasOpenRef.current;
+    wasOpenRef.current = true;
+    if (justOpened) {
+      setActiveTab("actor");
+      setResourceFilter("all");
+      setSavedTip(false);
+      setExpandedProviders({});
+      setFetchStatusByKey({});
+      if (config) syncFromConfig(config, dshProviders, acpAgents);
+      void onRefreshConfig?.();
+      return;
+    }
+    if (config && !isDirtyRef.current) {
+      syncFromConfig(config, dshProviders, acpAgents);
+    }
+  }, [acpAgents, config, dshProviders, open, onRefreshConfig]);
 
   useEffect(() => {
     if (!open) return;
@@ -165,14 +249,19 @@ export function ConfigDrawer({
     (a, b) => Number(b.hasCredential) - Number(a.hasCredential)
   );
   const readyProviderCount = dshProviders.filter((p) => p.hasCredential).length;
+  const installedAcpCount = acpAgents.filter((a) => a.id !== "custom" && a.available).length;
+  const totalNamedAcpCount = acpAgents.filter((a) => a.id !== "custom").length;
+
   const activeActorPreset = dshProviders.find((p) => p.providerId === actorProviderId);
-  const activeNarratorPreset = dshProviders.find(
-    (p) => p.providerId === narratorProviderId
-  );
+  const activeNarratorPreset = dshProviders.find((p) => p.providerId === narratorProviderId);
+  const activeActorAcp = acpAgents.find((a) => a.id === actorAcpAgentId);
+  const activeNarratorAcp = acpAgents.find((a) => a.id === narratorAcpAgentId);
 
   const sourceCounts: Record<ProviderSourceKind, number> = {
     dsh: 0,
+    "claude-code": 0,
     codex: 0,
+    "gemini-cli": 0,
     env: 0,
     preset: 0
   };
@@ -189,9 +278,8 @@ export function ConfigDrawer({
     const preset = dshProviders.find((p) => p.providerId === providerId);
     if (preset) {
       setActorBaseUrl(preset.baseUrl);
-      if (preset.models.length > 0) {
-        setActorModel(preset.models[0].id);
-      }
+      setActorApiStyle(preset.apiStyle);
+      setActorModel("");
     }
   };
 
@@ -200,9 +288,115 @@ export function ConfigDrawer({
     const preset = dshProviders.find((p) => p.providerId === providerId);
     if (preset) {
       setNarratorBaseUrl(preset.baseUrl);
-      if (preset.models.length > 0) {
-        setNarratorModel(preset.models[0].id);
+      setNarratorApiStyle(preset.apiStyle);
+      setNarratorModel("");
+    }
+  };
+
+  const handleSelectAcpAgent = (role: "actor" | "narrator", agentId: string) => {
+    const preset = acpAgents.find((a) => a.id === agentId);
+    if (role === "actor") {
+      setActorAcpAgentId(agentId);
+      setActorAcpCommand(preset?.command ?? "");
+      setActorAcpArgsText((preset?.args ?? []).join(" "));
+      setActorModel("");
+    } else {
+      setNarratorAcpAgentId(agentId);
+      setNarratorAcpCommand(preset?.command ?? "");
+      setNarratorAcpArgsText((preset?.args ?? []).join(" "));
+      setNarratorModel("");
+    }
+  };
+
+  const handleFetchModels = async (role: "actor" | "narrator") => {
+    if (!onFetchProviderModels) return;
+    const isActor = role === "actor";
+    const source = isActor ? actorSource : narratorSource;
+    const providerId = isActor ? actorProviderId : narratorProviderId;
+    const acpAgentId = isActor ? actorAcpAgentId : narratorAcpAgentId;
+    const acpCommand = isActor ? actorAcpCommand : narratorAcpCommand;
+    const acpArgsText = isActor ? actorAcpArgsText : narratorAcpArgsText;
+    const baseUrl = isActor ? actorBaseUrl : narratorBaseUrl;
+    const apiKey = isActor ? actorApiKey : narratorApiKey;
+    const apiStyle = isActor ? actorApiStyle : narratorApiStyle;
+
+    const key =
+      source === "acp"
+        ? `acp:${acpAgentId}:${acpCommand.trim()}`
+        : source === "dsh"
+          ? `dsh:${providerId}`
+          : `manual:${role}`;
+
+    if (source === "dsh" && !providerId) return;
+    if (source === "acp" && !acpCommand.trim()) {
+      setFetchStatusByKey((prev) => ({
+        ...prev,
+        [key]: { ok: false, text: "请先填写 ACP 可执行命令" }
+      }));
+      return;
+    }
+    if (source === "manual" && !baseUrl.trim()) {
+      setFetchStatusByKey((prev) => ({
+        ...prev,
+        [key]: { ok: false, text: "请先填写 Base URL" }
+      }));
+      return;
+    }
+
+    setFetchingKey(key);
+    try {
+      const res = await onFetchProviderModels(
+        source === "acp"
+          ? {
+              source: "acp",
+              acpAgentId,
+              acpCommand: acpCommand.trim(),
+              acpArgs: splitArgsText(acpArgsText),
+              role
+            }
+          : source === "dsh"
+            ? { source: "dsh", dshProviderId: providerId }
+            : {
+                source: "manual",
+                baseUrl: baseUrl.trim(),
+                apiKey: apiKey.trim() || undefined,
+                apiStyle,
+                role
+              }
+      );
+      if (res.ok) {
+        setRemoteModelsByKey((prev) => ({ ...prev, [key]: res.models }));
+        setFetchStatusByKey((prev) => ({
+          ...prev,
+          [key]: {
+            ok: true,
+            text:
+              res.models.length > 0
+                ? `已加载 ${res.models.length} 个模型`
+                : source === "acp"
+                  ? "ACP 会话就绪；该 Agent 未单独上报模型清单，可留空沿用 CLI 默认或手动输入"
+                  : "远端返回空列表，可直接在下方手动输入模型 ID"
+          }
+        }));
+      } else {
+        setFetchStatusByKey((prev) => ({
+          ...prev,
+          [key]: {
+            ok: false,
+            text: res.error || "探测失败，可检查可执行命令或直接手动输入模型 ID"
+          }
+        }));
       }
+    } catch (err) {
+      setFetchStatusByKey((prev) => ({
+        ...prev,
+        [key]: {
+          ok: false,
+          text: err instanceof Error ? err.message : "加载失败，请检查配置后重试"
+        }
+      }));
+    } finally {
+      setFetchingKey((curr) => (curr === key ? null : curr));
     }
   };
 
@@ -211,6 +405,7 @@ export function ConfigDrawer({
     if (role === "actor") {
       if (useManualForPreset) {
         setActorSource("manual");
+        setActorApiStyle(provider.apiStyle);
         setActorBaseUrl(provider.baseUrl);
         if (provider.models[0]?.id) setActorModel(provider.models[0].id);
       } else {
@@ -221,6 +416,7 @@ export function ConfigDrawer({
     } else {
       if (useManualForPreset) {
         setNarratorSource("manual");
+        setNarratorApiStyle(provider.apiStyle);
         setNarratorBaseUrl(provider.baseUrl);
         if (provider.models[0]?.id) setNarratorModel(provider.models[0].id);
       } else {
@@ -231,43 +427,77 @@ export function ConfigDrawer({
     }
   };
 
+  const applyAcpToRole = (agent: AcpAgentPreset, role: "actor" | "narrator") => {
+    if (role === "actor") {
+      setActorSource("acp");
+      handleSelectAcpAgent("actor", agent.id);
+      setActiveTab("actor");
+    } else {
+      setNarratorSource("acp");
+      handleSelectAcpAgent("narrator", agent.id);
+      setActiveTab("narrator");
+    }
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setSaving(true);
     try {
       await onSave({
         actor:
-          actorSource === "dsh"
+          actorSource === "acp"
             ? {
-                source: "dsh",
-                dshProviderId: actorProviderId,
-                model: actorModel,
+                source: "acp",
+                acpAgentId: actorAcpAgentId,
+                acpCommand: actorAcpCommand.trim(),
+                acpArgs: splitArgsText(actorAcpArgsText),
+                acpPermissionMode: actorAcpPerm,
+                model: actorModel.trim(),
                 reasoningEffort: actorEffort
               }
-            : {
-                source: "manual",
-                baseUrl: actorBaseUrl,
-                model: actorModel,
-                apiKey: actorApiKey || undefined,
-                reasoningEffort: actorEffort
-              },
+            : actorSource === "dsh"
+              ? {
+                  source: "dsh",
+                  dshProviderId: actorProviderId,
+                  model: actorModel,
+                  reasoningEffort: actorEffort
+                }
+              : {
+                  source: "manual",
+                  apiStyle: actorApiStyle,
+                  baseUrl: actorBaseUrl,
+                  model: actorModel,
+                  apiKey: actorApiKey || undefined,
+                  reasoningEffort: actorEffort
+                },
         narrator: {
           enabled: narratorEnabled,
           language: narratorLang,
-          ...(narratorSource === "dsh"
+          ...(narratorSource === "acp"
             ? {
-                source: "dsh",
-                dshProviderId: narratorProviderId,
-                model: narratorModel,
+                source: "acp",
+                acpAgentId: narratorAcpAgentId,
+                acpCommand: narratorAcpCommand.trim(),
+                acpArgs: splitArgsText(narratorAcpArgsText),
+                acpPermissionMode: narratorAcpPerm,
+                model: narratorModel.trim(),
                 reasoningEffort: narratorEffort
               }
-            : {
-                source: "manual",
-                baseUrl: narratorBaseUrl,
-                model: narratorModel,
-                apiKey: narratorApiKey || undefined,
-                reasoningEffort: narratorEffort
-              })
+            : narratorSource === "dsh"
+              ? {
+                  source: "dsh",
+                  dshProviderId: narratorProviderId,
+                  model: narratorModel,
+                  reasoningEffort: narratorEffort
+                }
+              : {
+                  source: "manual",
+                  apiStyle: narratorApiStyle,
+                  baseUrl: narratorBaseUrl,
+                  model: narratorModel,
+                  apiKey: narratorApiKey || undefined,
+                  reasoningEffort: narratorEffort
+                })
         }
       });
       setSavedTip(true);
@@ -278,54 +508,86 @@ export function ConfigDrawer({
   };
 
   const actorReady =
-    actorSource === "dsh"
-      ? Boolean(activeActorPreset?.hasCredential)
-      : Boolean(
-          actorBaseUrl.trim() &&
-            actorModel.trim() &&
-            (actorApiKey.trim() || config?.actor.hasApiKey)
-        );
+    actorSource === "acp"
+      ? Boolean(activeActorAcp?.available || (actorAcpAgentId === "custom" && actorAcpCommand.trim()))
+      : actorSource === "dsh"
+        ? Boolean(activeActorPreset?.hasCredential)
+        : Boolean(
+            actorBaseUrl.trim() &&
+              actorModel.trim() &&
+              (actorApiKey.trim() || config?.actor.hasApiKey)
+          );
   const narratorReady =
-    narratorSource === "dsh"
-      ? Boolean(activeNarratorPreset?.hasCredential)
-      : Boolean(
-          narratorBaseUrl.trim() &&
-            narratorModel.trim() &&
-            (narratorApiKey.trim() || config?.narrator.hasApiKey)
-        );
+    narratorSource === "acp"
+      ? Boolean(activeNarratorAcp?.available || (narratorAcpAgentId === "custom" && narratorAcpCommand.trim()))
+      : narratorSource === "dsh"
+        ? Boolean(activeNarratorPreset?.hasCredential)
+        : Boolean(
+            narratorBaseUrl.trim() &&
+              narratorModel.trim() &&
+              (narratorApiKey.trim() || config?.narrator.hasApiKey)
+          );
 
-  const actorSpecLine =
-    actorSource === "dsh" ? buildModelSpecLine(activeActorPreset, actorModel) : null;
-  const narratorSpecLine =
-    narratorSource === "dsh" ? buildModelSpecLine(activeNarratorPreset, narratorModel) : null;
+  const actorRemoteKey =
+    actorSource === "acp"
+      ? `acp:${actorAcpAgentId}:${actorAcpCommand.trim()}`
+      : actorSource === "dsh"
+        ? `dsh:${actorProviderId}`
+        : "manual:actor";
+  const narratorRemoteKey =
+    narratorSource === "acp"
+      ? `acp:${narratorAcpAgentId}:${narratorAcpCommand.trim()}`
+      : narratorSource === "dsh"
+        ? `dsh:${narratorProviderId}`
+        : "manual:narrator";
+
+  const actorRemoteModels = remoteModelsByKey[actorRemoteKey] ?? [];
+  const narratorRemoteModels = remoteModelsByKey[narratorRemoteKey] ?? [];
+  const actorMergedModels = mergeModelOptions(activeActorPreset?.models ?? [], actorRemoteModels);
+  const narratorMergedModels = mergeModelOptions(activeNarratorPreset?.models ?? [], narratorRemoteModels);
   const activeRunModeMeta =
     RUN_MODE_OPTIONS.find((item) => item.value === runMode) ?? RUN_MODE_OPTIONS[0];
 
   const isDirty = Boolean(
     config &&
       (actorSource !== config.actor.source ||
+        (actorSource === "acp" &&
+          (actorAcpAgentId !== (config.actor.acpAgentId ?? "") ||
+            actorAcpCommand !== (config.actor.acpCommand ?? "") ||
+            actorAcpArgsText !== (config.actor.acpArgs ?? []).join(" ") ||
+            actorAcpPerm !== (config.actor.acpPermissionMode ?? "read-only"))) ||
         (actorSource === "dsh" &&
           actorProviderId !== (config.actor.dshProviderId ?? dshProviders[0]?.providerId ?? "")) ||
-        (actorSource === "manual" && actorBaseUrl !== config.actor.baseUrl) ||
+        (actorSource === "manual" &&
+          (actorBaseUrl !== config.actor.baseUrl ||
+            actorApiStyle !== (config.actor.apiStyle ?? "openai-completions"))) ||
         actorModel !== config.actor.model ||
         actorApiKey.trim() !== "" ||
         actorEffort !== (config.actor.reasoningEffort ?? "medium") ||
         narratorEnabled !== config.narrator.enabled ||
         narratorLang !== config.narrator.language ||
         narratorSource !== config.narrator.source ||
+        (narratorSource === "acp" &&
+          (narratorAcpAgentId !== (config.narrator.acpAgentId ?? "") ||
+            narratorAcpCommand !== (config.narrator.acpCommand ?? "") ||
+            narratorAcpArgsText !== (config.narrator.acpArgs ?? []).join(" ") ||
+            narratorAcpPerm !== (config.narrator.acpPermissionMode ?? "read-only"))) ||
         (narratorSource === "dsh" &&
           narratorProviderId !==
             (config.narrator.dshProviderId ?? dshProviders[0]?.providerId ?? "")) ||
-        (narratorSource === "manual" && narratorBaseUrl !== config.narrator.baseUrl) ||
+        (narratorSource === "manual" &&
+          (narratorBaseUrl !== config.narrator.baseUrl ||
+            narratorApiStyle !== (config.narrator.apiStyle ?? "openai-completions"))) ||
         narratorModel !== config.narrator.model ||
         narratorApiKey.trim() !== "" ||
         narratorEffort !== (config.narrator.reasoningEffort ?? "off"))
   );
+  isDirtyRef.current = isDirty;
 
   return (
     <div className="drawer-backdrop" onClick={onClose}>
       <form
-        className="drawer-panel"
+        className="drawer-panel is-config-drawer"
         role="dialog"
         aria-modal="true"
         aria-labelledby="config-drawer-title"
@@ -335,20 +597,37 @@ export function ConfigDrawer({
         <div className="drawer-header">
           <div className="drawer-header-text">
             <h2 id="config-drawer-title" className="drawer-title">
-              模型与资源配置
+              模型与 Agent 通道配置
             </h2>
             <p className="drawer-subtitle">
-              自动汇聚本机 Agent 配置（DSH / Codex）与环境变量，明文密钥仅留服务端
+              统一调度本地 T3 ACP Agent、内置/CLI API 凭证与自定义端点；明文密钥仅留服务端
             </p>
           </div>
-          <button
-            type="button"
-            className="btn btn-sm btn-ghost drawer-close-btn"
-            onClick={onClose}
-            aria-label="关闭设置抽屉"
-          >
-            <X size={15} />
-          </button>
+          <div className="drawer-header-actions">
+            {onRefreshConfig && (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                disabled={refreshingConfig}
+                onClick={() => void onRefreshConfig()}
+              >
+                <RefreshCw
+                  size={13}
+                  className={refreshingConfig ? "spin" : undefined}
+                  aria-hidden="true"
+                />
+                <span>{refreshingConfig ? "刷新中…" : "刷新发现"}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost drawer-close-btn"
+              onClick={onClose}
+              aria-label="关闭设置抽屉"
+            >
+              <X size={15} />
+            </button>
+          </div>
         </div>
 
         <div className="config-summary-strip">
@@ -360,20 +639,24 @@ export function ConfigDrawer({
             <div className="config-summary-top">
               <span className="summary-role-label">主执行 · Actor</span>
               <span className={`status-indicator ${actorReady ? "is-ok" : "is-warn"}`}>
-                <span
-                  className={`status-dot ${actorReady ? "is-ok" : "is-warn"}`}
-                  aria-hidden="true"
-                />
-                {actorReady ? "已就绪" : "未配密钥"}
+                <span className={`status-dot ${actorReady ? "is-ok" : "is-warn"}`} aria-hidden="true" />
+                {actorReady ? "已就绪" : actorSource === "acp" ? "未检出 CLI" : "未配密钥"}
               </span>
             </div>
             <div className="config-summary-model input-mono">
-              {actorModel || "未选择模型"}
+              {actorModel ||
+                (actorSource === "acp"
+                  ? `ACP · ${activeActorAcp?.name || actorAcpAgentId}`
+                  : actorSource === "dsh"
+                    ? activeActorPreset?.models[0]?.id || "跟随通道默认"
+                    : "未选择模型")}
             </div>
             <div className="config-summary-sub">
-              {actorSource === "dsh"
-                ? activeActorPreset?.displayName || actorProviderId || "已发现资源"
-                : formatHost(actorBaseUrl) || "自定义端点"}
+              {actorSource === "acp"
+                ? `${activeActorAcp?.name || actorAcpAgentId} (${actorAcpCommand || "未配置命令"})`
+                : actorSource === "dsh"
+                  ? activeActorPreset?.displayName || actorProviderId || "API 通道"
+                  : formatHost(actorBaseUrl) || "自定义端点"}
             </div>
           </button>
 
@@ -386,11 +669,8 @@ export function ConfigDrawer({
               <span className="summary-role-label">插件解说 · Narrator</span>
               {narratorEnabled ? (
                 <span className={`status-indicator ${narratorReady ? "is-ok" : "is-warn"}`}>
-                  <span
-                    className={`status-dot ${narratorReady ? "is-ok" : "is-warn"}`}
-                    aria-hidden="true"
-                  />
-                  {narratorReady ? "已就绪" : "未配密钥"}
+                  <span className={`status-dot ${narratorReady ? "is-ok" : "is-warn"}`} aria-hidden="true" />
+                  {narratorReady ? "已就绪" : narratorSource === "acp" ? "未检出 CLI" : "未配密钥"}
                 </span>
               ) : (
                 <span className="status-indicator is-dim">
@@ -400,14 +680,23 @@ export function ConfigDrawer({
               )}
             </div>
             <div className="config-summary-model input-mono">
-              {narratorEnabled ? narratorModel || "未选择模型" : "仅本地启发式摘要"}
+              {narratorEnabled
+                ? narratorModel ||
+                  (narratorSource === "acp"
+                    ? `ACP · ${activeNarratorAcp?.name || narratorAcpAgentId}`
+                    : narratorSource === "dsh"
+                      ? activeNarratorPreset?.models[0]?.id || "跟随通道默认"
+                      : "未选择模型")
+                : "仅本地启发式摘要"}
             </div>
             <div className="config-summary-sub">
               {narratorEnabled
                 ? `${narratorLang === "zh" ? "中文" : "EN"} · ${
-                    narratorSource === "dsh"
-                      ? activeNarratorPreset?.displayName || narratorProviderId || "已发现资源"
-                      : formatHost(narratorBaseUrl) || "自定义端点"
+                    narratorSource === "acp"
+                      ? activeNarratorAcp?.name || narratorAcpAgentId
+                      : narratorSource === "dsh"
+                        ? activeNarratorPreset?.displayName || narratorProviderId || "API 通道"
+                        : formatHost(narratorBaseUrl) || "自定义端点"
                   }`
                 : "不消耗模型调用额度"}
             </div>
@@ -441,9 +730,9 @@ export function ConfigDrawer({
             className={`drawer-tab-btn${activeTab === "credentials" ? " active" : ""}`}
             onClick={() => setActiveTab("credentials")}
           >
-            <span>资源与凭证</span>
+            <span>资源总览</span>
             <span className="drawer-tab-count">
-              {readyProviderCount}/{dshProviders.length}
+              {installedAcpCount}+{readyProviderCount}
             </span>
           </button>
         </div>
@@ -454,11 +743,10 @@ export function ConfigDrawer({
               {onChangeRunMode && (
                 <section className="drawer-section">
                   <div className="drawer-section-head">
-                    <h3 className="drawer-section-title">任务执行模式</h3>
+                    <h3 className="drawer-section-title">任务执行策略</h3>
                   </div>
 
                   <div className="field-group">
-                    <label className="field-label">回车发起探索时优先采用</label>
                     <div
                       className="seg-control"
                       role="radiogroup"
@@ -482,7 +770,7 @@ export function ConfigDrawer({
 
                   {onChangeActorMaxSteps && (
                     <div className="field-group">
-                      <label className="field-label">单轮最大探索步数（长任务深度）</label>
+                      <label className="field-label">单轮最大探索步数（API / 本地模式）</label>
                       <div
                         className="seg-control"
                         role="radiogroup"
@@ -501,9 +789,6 @@ export function ConfigDrawer({
                           </button>
                         ))}
                       </div>
-                      <p className="field-hint">
-                        较复杂仓库可选 32 或 60 步，系统会在超长上下文时自动折叠早期工具输出。
-                      </p>
                     </div>
                   )}
                 </section>
@@ -511,167 +796,49 @@ export function ConfigDrawer({
 
               <section className="drawer-section">
                 <div className="drawer-section-head">
-                  <h3 className="drawer-section-title">主执行模型（Actor · 开放思维链探索）</h3>
-                  <span
-                    className={`status-indicator ${
-                      config?.actor.hasApiKey ? "is-ok" : "is-dim"
-                    }`}
-                  >
-                    <span
-                      className={`status-dot ${
-                        config?.actor.hasApiKey ? "is-ok" : "is-dim"
-                      }`}
-                      aria-hidden="true"
-                    />
-                    {config?.actor.hasApiKey
-                      ? `已认证 ${config.actor.maskedApiKey}`
-                      : "未认证"}
-                  </span>
+                  <h3 className="drawer-section-title">主执行通道与模型（Actor）</h3>
                 </div>
-
-                <div className="field-group">
-                  <label className="field-label">凭证来源</label>
-                  <div
-                    className="seg-control"
-                    role="radiogroup"
-                    aria-label="主执行模型凭证来源"
-                  >
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={actorSource === "dsh"}
-                      className={`seg-option${actorSource === "dsh" ? " active" : ""}`}
-                      onClick={() => setActorSource("dsh")}
-                    >
-                      已发现资源
-                    </button>
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={actorSource === "manual"}
-                      className={`seg-option${actorSource === "manual" ? " active" : ""}`}
-                      onClick={() => setActorSource("manual")}
-                    >
-                      自定义端点
-                    </button>
-                  </div>
-                </div>
-
-                {actorSource === "dsh" ? (
-                  <>
-                    <div className="field-group">
-                      <label className="field-label">模型服务商（Provider）</label>
-                      <select
-                        className="select"
-                        value={actorProviderId}
-                        onChange={(e) => handleActorPresetChange(e.target.value)}
-                      >
-                        {sortedProviders.map((p) => (
-                          <option key={p.providerId} value={p.providerId}>
-                            {p.sourceLabel ? `[${p.sourceLabel}] ` : ""}
-                            {p.displayName} ({p.providerId} · {p.apiStyle}){" "}
-                            {p.hasCredential ? "✓" : "未配Key"}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div className="field-group">
-                      <label className="field-label">模型 ID</label>
-                      {activeActorPreset && activeActorPreset.models.length > 0 ? (
-                        <select
-                          className="select input-mono"
-                          value={actorModel}
-                          onChange={(e) => setActorModel(e.target.value)}
-                        >
-                          {activeActorPreset.models.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.name} ({m.id})
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <input
-                          className="input input-mono"
-                          value={actorModel}
-                          onChange={(e) => setActorModel(e.target.value)}
-                          placeholder="deepseek-v4.1-flash"
-                        />
-                      )}
-                      {actorSpecLine && <div className="model-spec-line">{actorSpecLine}</div>}
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div className="preset-quick-row">
-                      <span className="preset-quick-label">快速填充：</span>
-                      {MANUAL_PRESETS.map((preset) => (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          className="preset-quick-btn"
-                          onClick={() => {
-                            setActorBaseUrl(preset.baseUrl);
-                            setActorModel(preset.model);
-                          }}
-                        >
-                          {preset.label}
-                        </button>
-                      ))}
-                    </div>
-                    <div className="field-group">
-                      <label className="field-label">Base URL</label>
-                      <input
-                        className="input input-mono"
-                        value={actorBaseUrl}
-                        onChange={(e) => setActorBaseUrl(e.target.value)}
-                        placeholder="https://api.deepseek.com/v1"
-                      />
-                    </div>
-                    <div className="field-group">
-                      <label className="field-label">模型 ID</label>
-                      <input
-                        className="input input-mono"
-                        value={actorModel}
-                        onChange={(e) => setActorModel(e.target.value)}
-                        placeholder="deepseek-reasoner"
-                      />
-                    </div>
-                    <div className="field-group">
-                      <label className="field-label">API Key</label>
-                      <input
-                        type="password"
-                        className="input input-mono"
-                        value={actorApiKey}
-                        onChange={(e) => setActorApiKey(e.target.value)}
-                        placeholder={config?.actor.maskedApiKey || "sk-..."}
-                      />
-                      <p className="field-hint">留空保留当前已存密钥</p>
-                    </div>
-                  </>
-                )}
-
-                <div className="field-group">
-                  <label className="field-label">思维链强度（Reasoning Effort）</label>
-                  <div
-                    className="seg-control seg-control-effort"
-                    role="radiogroup"
-                    aria-label="主执行思维链强度"
-                  >
-                    {EFFORT_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        role="radio"
-                        aria-checked={actorEffort === opt.value}
-                        className={`seg-option${actorEffort === opt.value ? " active" : ""}`}
-                        onClick={() => setActorEffort(opt.value)}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                <ModelPicker
+                  role="actor"
+                  source={actorSource}
+                  acpAgentId={actorAcpAgentId}
+                  acpCommand={actorAcpCommand}
+                  acpArgsText={actorAcpArgsText}
+                  acpPermissionMode={actorAcpPerm}
+                  providerId={actorProviderId}
+                  apiStyle={actorApiStyle}
+                  baseUrl={actorBaseUrl}
+                  apiKey={actorApiKey}
+                  model={actorModel}
+                  effort={actorEffort}
+                  savedSummary={config?.actor}
+                  dshProviders={dshProviders}
+                  acpAgents={acpAgents}
+                  manualPresets={MANUAL_PRESETS}
+                  effortOptions={EFFORT_OPTIONS}
+                  mergedProviderModels={actorMergedModels}
+                  acpRemoteModels={actorRemoteModels}
+                  manualRemoteModels={actorRemoteModels}
+                  fetching={fetchingKey === actorRemoteKey}
+                  fetchStatus={fetchStatusByKey[actorRemoteKey]}
+                  onChangeSource={setActorSource}
+                  onSelectAcpAgent={(id) => handleSelectAcpAgent("actor", id)}
+                  onChangeAcpCommand={setActorAcpCommand}
+                  onChangeAcpArgsText={setActorAcpArgsText}
+                  onChangeAcpPermissionMode={setActorAcpPerm}
+                  onSelectProvider={handleActorPresetChange}
+                  onApplyManualPreset={(preset) => {
+                    setActorApiStyle(preset.apiStyle);
+                    setActorBaseUrl(preset.baseUrl);
+                    setActorModel(preset.model);
+                  }}
+                  onChangeApiStyle={setActorApiStyle}
+                  onChangeBaseUrl={setActorBaseUrl}
+                  onChangeApiKey={setActorApiKey}
+                  onChangeModel={setActorModel}
+                  onChangeEffort={setActorEffort}
+                  onFetchModels={() => void handleFetchModels("actor")}
+                />
               </section>
             </>
           )}
@@ -704,11 +871,7 @@ export function ConfigDrawer({
               <div className={`drawer-fields${!narratorEnabled ? " is-dimmed" : ""}`}>
                 <div className="field-group">
                   <label className="field-label">解说语言</label>
-                  <div
-                    className="seg-control"
-                    role="radiogroup"
-                    aria-label="解说语言"
-                  >
+                  <div className="seg-control" role="radiogroup" aria-label="解说语言">
                     <button
                       type="button"
                       role="radio"
@@ -730,314 +893,278 @@ export function ConfigDrawer({
                   </div>
                 </div>
 
-                <div className="field-group">
-                  <label className="field-label">凭证来源</label>
-                  <div
-                    className="seg-control"
-                    role="radiogroup"
-                    aria-label="解说模型凭证来源"
-                  >
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={narratorSource === "dsh"}
-                      className={`seg-option${narratorSource === "dsh" ? " active" : ""}`}
-                      onClick={() => setNarratorSource("dsh")}
-                    >
-                      已发现资源
-                    </button>
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={narratorSource === "manual"}
-                      className={`seg-option${narratorSource === "manual" ? " active" : ""}`}
-                      onClick={() => setNarratorSource("manual")}
-                    >
-                      自定义端点
-                    </button>
-                  </div>
-                </div>
-
-                {narratorSource === "dsh" ? (
-                  <>
-                    <div className="field-group">
-                      <label className="field-label">模型服务商（Provider）</label>
-                      <select
-                        className="select"
-                        value={narratorProviderId}
-                        onChange={(e) => handleNarratorPresetChange(e.target.value)}
-                      >
-                        {sortedProviders.map((p) => (
-                          <option key={p.providerId} value={p.providerId}>
-                            {p.sourceLabel ? `[${p.sourceLabel}] ` : ""}
-                            {p.displayName} ({p.providerId} · {p.apiStyle}){" "}
-                            {p.hasCredential ? "✓" : "未配Key"}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div className="field-group">
-                      <label className="field-label">解说模型 ID</label>
-                      {activeNarratorPreset && activeNarratorPreset.models.length > 0 ? (
-                        <select
-                          className="select input-mono"
-                          value={narratorModel}
-                          onChange={(e) => setNarratorModel(e.target.value)}
-                        >
-                          {activeNarratorPreset.models.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.name} ({m.id})
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <input
-                          className="input input-mono"
-                          value={narratorModel}
-                          onChange={(e) => setNarratorModel(e.target.value)}
-                          placeholder="deepseek-v4.1-flash"
-                        />
-                      )}
-                      {narratorSpecLine && (
-                        <div className="model-spec-line">{narratorSpecLine}</div>
-                      )}
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div className="preset-quick-row">
-                      <span className="preset-quick-label">快速填充：</span>
-                      {MANUAL_PRESETS.map((preset) => (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          className="preset-quick-btn"
-                          onClick={() => {
-                            setNarratorBaseUrl(preset.baseUrl);
-                            setNarratorModel(preset.model);
-                          }}
-                        >
-                          {preset.label}
-                        </button>
-                      ))}
-                    </div>
-                    <div className="field-group">
-                      <label className="field-label">Base URL</label>
-                      <input
-                        className="input input-mono"
-                        value={narratorBaseUrl}
-                        onChange={(e) => setNarratorBaseUrl(e.target.value)}
-                      />
-                    </div>
-                    <div className="field-group">
-                      <label className="field-label">模型 ID</label>
-                      <input
-                        className="input input-mono"
-                        value={narratorModel}
-                        onChange={(e) => setNarratorModel(e.target.value)}
-                      />
-                    </div>
-                    <div className="field-group">
-                      <label className="field-label">API Key</label>
-                      <input
-                        type="password"
-                        className="input input-mono"
-                        value={narratorApiKey}
-                        onChange={(e) => setNarratorApiKey(e.target.value)}
-                        placeholder={config?.narrator.maskedApiKey || "sk-..."}
-                      />
-                      <p className="field-hint">留空保留旧值</p>
-                    </div>
-                  </>
-                )}
-
-                <div className="field-group">
-                  <label className="field-label">解说推理强度</label>
-                  <div
-                    className="seg-control seg-control-effort"
-                    role="radiogroup"
-                    aria-label="解说推理强度"
-                  >
-                    {EFFORT_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        role="radio"
-                        aria-checked={narratorEffort === opt.value}
-                        className={`seg-option${narratorEffort === opt.value ? " active" : ""}`}
-                        onClick={() => setNarratorEffort(opt.value)}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                <ModelPicker
+                  role="narrator"
+                  source={narratorSource}
+                  acpAgentId={narratorAcpAgentId}
+                  acpCommand={narratorAcpCommand}
+                  acpArgsText={narratorAcpArgsText}
+                  acpPermissionMode={narratorAcpPerm}
+                  providerId={narratorProviderId}
+                  apiStyle={narratorApiStyle}
+                  baseUrl={narratorBaseUrl}
+                  apiKey={narratorApiKey}
+                  model={narratorModel}
+                  effort={narratorEffort}
+                  savedSummary={config?.narrator}
+                  dshProviders={dshProviders}
+                  acpAgents={acpAgents}
+                  manualPresets={MANUAL_PRESETS}
+                  effortOptions={EFFORT_OPTIONS}
+                  mergedProviderModels={narratorMergedModels}
+                  acpRemoteModels={narratorRemoteModels}
+                  manualRemoteModels={narratorRemoteModels}
+                  fetching={fetchingKey === narratorRemoteKey}
+                  fetchStatus={fetchStatusByKey[narratorRemoteKey]}
+                  onChangeSource={setNarratorSource}
+                  onSelectAcpAgent={(id) => handleSelectAcpAgent("narrator", id)}
+                  onChangeAcpCommand={setNarratorAcpCommand}
+                  onChangeAcpArgsText={setNarratorAcpArgsText}
+                  onChangeAcpPermissionMode={setNarratorAcpPerm}
+                  onSelectProvider={handleNarratorPresetChange}
+                  onApplyManualPreset={(preset) => {
+                    setNarratorApiStyle(preset.apiStyle);
+                    setNarratorBaseUrl(preset.baseUrl);
+                    setNarratorModel(preset.model);
+                  }}
+                  onChangeApiStyle={setNarratorApiStyle}
+                  onChangeBaseUrl={setNarratorBaseUrl}
+                  onChangeApiKey={setNarratorApiKey}
+                  onChangeModel={setNarratorModel}
+                  onChangeEffort={setNarratorEffort}
+                  onFetchModels={() => void handleFetchModels("narrator")}
+                />
               </div>
             </section>
           )}
 
           {activeTab === "credentials" && (
-            <section className="drawer-section">
-              <div className="drawer-section-head">
-                <h3 className="drawer-section-title">模型资源与凭证通道</h3>
-                <span className="status-indicator is-ok">
-                  <ShieldCheck size={14} aria-hidden="true" />
-                  <span>
-                    {readyProviderCount}/{dshProviders.length} 就绪
+            <>
+              <section className="drawer-section">
+                <div className="drawer-section-head">
+                  <h3 className="drawer-section-title">本机 ACP Agent CLI（T3 Code 通道）</h3>
+                  <span className="status-indicator is-ok">
+                    <Bot size={14} aria-hidden="true" />
+                    <span>{installedAcpCount}/{totalNamedAcpCount} 已安装</span>
                   </span>
-                </span>
-              </div>
-
-              {dshProviders.length === 0 ? (
-                <div className="drawer-empty-inline">
-                  <p>
-                    未检测到 ~/.dsh、~/.codex 或环境变量中的模型通道，可直接配置 OpenAI 兼容端点或使用零 Key 本地图谱演练。
-                  </p>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => {
-                      setActorSource("manual");
-                      setActiveTab("actor");
-                    }}
-                  >
-                    去配置自定义端点
-                  </button>
                 </div>
-              ) : (
-                <>
-                  {availableSources.length > 1 && (
-                    <div
-                      className="seg-control resource-source-filter"
-                      role="radiogroup"
-                      aria-label="按资源来源筛选"
-                    >
+
+                <div className="resource-list">
+                  {acpAgents.filter((a) => a.id !== "custom").map((agent) => {
+                    const isActorCurrent = actorSource === "acp" && actorAcpAgentId === agent.id;
+                    const isNarratorCurrent = narratorSource === "acp" && narratorAcpAgentId === agent.id;
+                    return (
+                      <div key={agent.id} className="resource-row">
+                        <div className="resource-row-head">
+                          <div className="resource-name-wrap">
+                            <span className="resource-title">{agent.name}</span>
+                            <code className="resource-id input-mono">{agent.command}</code>
+                          </div>
+                          <span className={`status-indicator ${agent.available ? "is-ok" : "is-dim"}`}>
+                            <span className={`status-dot ${agent.available ? "is-ok" : "is-dim"}`} aria-hidden="true" />
+                            {agent.available ? "可执行" : "未在 PATH"}
+                          </span>
+                        </div>
+                        <div className="resource-meta input-mono">
+                          {[
+                            agent.vendor,
+                            agent.t3ProviderId ? `T3:${agent.t3ProviderId}` : null,
+                            agent.transport,
+                            agent.resolvedCommand || agent.args.join(" ")
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </div>
+                        <div className="resource-actions">
+                          <button
+                            type="button"
+                            className={`btn btn-sm${isActorCurrent ? " is-selected-role" : ""}`}
+                            onClick={() => applyAcpToRole(agent, "actor")}
+                          >
+                            {isActorCurrent ? "已为主模型" : "设为主模型"}
+                          </button>
+                          <button
+                            type="button"
+                            className={`btn btn-sm${isNarratorCurrent ? " is-selected-role" : ""}`}
+                            onClick={() => applyAcpToRole(agent, "narrator")}
+                          >
+                            {isNarratorCurrent ? "已为解说" : "设为解说"}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+
+              <section className="drawer-section">
+                <div className="drawer-section-head">
+                  <h3 className="drawer-section-title">模型 API 凭证通道</h3>
+                  <div className="drawer-header-actions">
+                    {onRefreshConfig && (
                       <button
                         type="button"
-                        role="radio"
-                        aria-checked={resourceFilter === "all"}
-                        className={`seg-option${resourceFilter === "all" ? " active" : ""}`}
-                        onClick={() => setResourceFilter("all")}
+                        className="btn btn-sm btn-ghost"
+                        disabled={refreshingConfig}
+                        onClick={() => void onRefreshConfig()}
                       >
-                        全部 ({dshProviders.length})
+                        <RefreshCw
+                          size={12}
+                          className={refreshingConfig ? "spin" : undefined}
+                          aria-hidden="true"
+                        />
+                        <span>{refreshingConfig ? "刷新中…" : "刷新发现"}</span>
                       </button>
-                      {availableSources.map((src) => (
+                    )}
+                    <span className="status-indicator is-ok">
+                      <ShieldCheck size={14} aria-hidden="true" />
+                      <span>
+                        {readyProviderCount}/{dshProviders.length} 就绪
+                      </span>
+                    </span>
+                  </div>
+                </div>
+
+                {dshProviders.length === 0 ? (
+                  <div className="drawer-empty-inline">
+                    <p>
+                      未检测到 ~/.dsh、~/.claude、~/.codex、~/.gemini 或环境变量中的模型通道，可直接配置自定义端点或使用零 Key 本地图谱演练。
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    {availableSources.length > 1 && (
+                      <div
+                        className="seg-control resource-source-filter"
+                        role="radiogroup"
+                        aria-label="按资源来源筛选"
+                      >
                         <button
-                          key={src.kind}
                           type="button"
                           role="radio"
-                          aria-checked={resourceFilter === src.kind}
-                          className={`seg-option${resourceFilter === src.kind ? " active" : ""}`}
-                          onClick={() => setResourceFilter(src.kind)}
+                          aria-checked={resourceFilter === "all"}
+                          className={`seg-option${resourceFilter === "all" ? " active" : ""}`}
+                          onClick={() => setResourceFilter("all")}
                         >
-                          {src.label} ({sourceCounts[src.kind]})
+                          全部 ({dshProviders.length})
                         </button>
-                      ))}
-                    </div>
-                  )}
+                        {availableSources.map((src) => (
+                          <button
+                            key={src.kind}
+                            type="button"
+                            role="radio"
+                            aria-checked={resourceFilter === src.kind}
+                            className={`seg-option${resourceFilter === src.kind ? " active" : ""}`}
+                            onClick={() => setResourceFilter(src.kind)}
+                          >
+                            {src.label} ({sourceCounts[src.kind]})
+                          </button>
+                        ))}
+                      </div>
+                    )}
 
-                  <div className="resource-list">
-                    {filteredResources.map((p) => {
-                      const isExpanded = Boolean(expandedProviders[p.providerId]);
-                      const visibleModels = isExpanded ? p.models : p.models.slice(0, 4);
-                      const hiddenCount = p.models.length - visibleModels.length;
-                      const isActorCurrent =
-                        actorSource === "dsh" && actorProviderId === p.providerId;
-                      const isNarratorCurrent =
-                        narratorSource === "dsh" && narratorProviderId === p.providerId;
+                    <div className="resource-list">
+                      {filteredResources.map((p) => {
+                        const isExpanded = Boolean(expandedProviders[p.providerId]);
+                        const visibleModels = isExpanded ? p.models : p.models.slice(0, 4);
+                        const hiddenCount = p.models.length - visibleModels.length;
+                        const isActorCurrent =
+                          actorSource === "dsh" && actorProviderId === p.providerId;
+                        const isNarratorCurrent =
+                          narratorSource === "dsh" && narratorProviderId === p.providerId;
 
-                      const metaParts = [
-                        p.sourceLabel || null,
-                        formatHost(p.baseUrl),
-                        p.apiStyle,
-                        p.apiKeyEnv || null,
-                        `${p.models.length} 个模型`,
-                        p.hasCustomHeaders ? "含自定义头" : null
-                      ]
-                        .filter(Boolean)
-                        .join(" · ");
+                        const metaParts = [
+                          p.sourceLabel || null,
+                          formatHost(p.baseUrl),
+                          p.apiStyle,
+                          p.apiKeyEnv || null,
+                          `${p.models.length} 个模型`,
+                          p.hasCustomHeaders ? "含自定义头" : null
+                        ]
+                          .filter(Boolean)
+                          .join(" · ");
 
-                      return (
-                        <div key={p.providerId} className="resource-row">
-                          <div className="resource-row-head">
-                            <div className="resource-name-wrap">
-                              <span className="resource-title">{p.displayName}</span>
-                              <code className="resource-id input-mono">{p.providerId}</code>
-                            </div>
-                            <span
-                              className={`status-indicator ${p.hasCredential ? "is-ok" : "is-warn"}`}
-                            >
+                        return (
+                          <div key={p.providerId} className="resource-row">
+                            <div className="resource-row-head">
+                              <div className="resource-name-wrap">
+                                <span className="resource-title">{p.displayName}</span>
+                                <code className="resource-id input-mono">{p.providerId}</code>
+                              </div>
                               <span
-                                className={`status-dot ${p.hasCredential ? "is-ok" : "is-warn"}`}
-                                aria-hidden="true"
-                              />
-                              {p.hasCredential ? "凭证就绪" : "缺环境变量"}
-                            </span>
-                          </div>
-
-                          <div className="resource-meta input-mono" title={p.baseUrl}>
-                            {metaParts}
-                          </div>
-
-                          {p.models.length > 0 && (
-                            <div className="resource-models">
-                              {visibleModels.map((m) => {
-                                const ctx = formatContextWindow(m.contextWindow);
-                                return (
-                                  <div key={m.id} className="resource-model-row">
-                                    <span className="resource-model-id input-mono" title={m.name}>
-                                      {m.id}
-                                    </span>
-                                    <span className="resource-model-attrs">
-                                      {ctx && <span className="resource-model-ctx">{ctx}</span>}
-                                      {m.supportsReasoning && (
-                                        <span className="resource-model-reason">推理</span>
-                                      )}
-                                    </span>
-                                  </div>
-                                );
-                              })}
-                              {p.models.length > 4 && (
-                                <button
-                                  type="button"
-                                  className="btn btn-sm btn-ghost resource-expand-btn"
-                                  onClick={() =>
-                                    setExpandedProviders((prev) => ({
-                                      ...prev,
-                                      [p.providerId]: !isExpanded
-                                    }))
-                                  }
-                                >
-                                  {isExpanded ? "收起模型列表" : `+${hiddenCount} 更多`}
-                                </button>
-                              )}
+                                className={`status-indicator ${p.hasCredential ? "is-ok" : "is-warn"}`}
+                              >
+                                <span
+                                  className={`status-dot ${p.hasCredential ? "is-ok" : "is-warn"}`}
+                                  aria-hidden="true"
+                                />
+                                {p.hasCredential ? "凭证就绪" : "缺环境变量"}
+                              </span>
                             </div>
-                          )}
 
-                          <div className="resource-actions">
-                            <button
-                              type="button"
-                              className={`btn btn-sm${isActorCurrent ? " is-selected-role" : ""}`}
-                              onClick={() => applyProviderToRole(p, "actor")}
-                            >
-                              {isActorCurrent ? "已为主模型" : "设为主模型"}
-                            </button>
-                            <button
-                              type="button"
-                              className={`btn btn-sm${isNarratorCurrent ? " is-selected-role" : ""}`}
-                              onClick={() => applyProviderToRole(p, "narrator")}
-                            >
-                              {isNarratorCurrent ? "已为解说" : "设为解说"}
-                            </button>
+                            <div className="resource-meta input-mono" title={p.baseUrl}>
+                              {metaParts}
+                            </div>
+
+                            {p.models.length > 0 && (
+                              <div className="resource-models">
+                                {visibleModels.map((m) => {
+                                  const ctx = formatContextWindow(m.contextWindow);
+                                  return (
+                                    <div key={m.id} className="resource-model-row">
+                                      <span className="resource-model-id input-mono" title={m.name}>
+                                        {m.id}
+                                      </span>
+                                      <span className="resource-model-attrs">
+                                        {ctx && <span className="resource-model-ctx">{ctx}</span>}
+                                        {m.supportsReasoning && (
+                                          <span className="resource-model-reason">推理</span>
+                                        )}
+                                      </span>
+                                    </div>
+                                  );
+                                })}
+                                {p.models.length > 4 && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-ghost resource-expand-btn"
+                                    onClick={() =>
+                                      setExpandedProviders((prev) => ({
+                                        ...prev,
+                                        [p.providerId]: !isExpanded
+                                      }))
+                                    }
+                                  >
+                                    {isExpanded ? "收起模型列表" : `+${hiddenCount} 更多`}
+                                  </button>
+                                )}
+                              </div>
+                            )}
+
+                            <div className="resource-actions">
+                              <button
+                                type="button"
+                                className={`btn btn-sm${isActorCurrent ? " is-selected-role" : ""}`}
+                                onClick={() => applyProviderToRole(p, "actor")}
+                              >
+                                {isActorCurrent ? "已为主模型" : "设为主模型"}
+                              </button>
+                              <button
+                                type="button"
+                                className={`btn btn-sm${isNarratorCurrent ? " is-selected-role" : ""}`}
+                                onClick={() => applyProviderToRole(p, "narrator")}
+                              >
+                                {isNarratorCurrent ? "已为解说" : "设为解说"}
+                              </button>
+                            </div>
                           </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </>
-              )}
-            </section>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </section>
+            </>
           )}
         </div>
 

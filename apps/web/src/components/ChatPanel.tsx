@@ -8,6 +8,7 @@ import {
   Copy,
   Download,
   FileCode2,
+  FileUp,
   Play,
   Plus,
   RefreshCw,
@@ -66,6 +67,7 @@ interface ChatPanelProps {
   onSelectStep: (stepIndex: number) => void;
   onInspectFile: (relPath: string, line?: number) => void;
   onResetSession: () => Promise<void>;
+  onOpenHandoffDrawer?: () => void;
 }
 
 function basename(path?: string | null): string {
@@ -306,7 +308,8 @@ export function ChatPanel({
   onAnalyzeSession,
   onSelectStep,
   onInspectFile,
-  onResetSession
+  onResetSession,
+  onOpenHandoffDrawer
 }: ChatPanelProps) {
   const [selectedSkillId, setSelectedSkillId] = useState<string>(
     session?.activeSkillId || skills[0]?.id || "intent-dissector"
@@ -411,6 +414,7 @@ export function ChatPanel({
             onSelectStep={onSelectStep}
             onInspectFile={onInspectFile}
             onResetSession={onResetSession}
+            onOpenHandoffDrawer={onOpenHandoffDrawer}
           />
         )}
 
@@ -467,7 +471,8 @@ function ActorBox({
   onStop,
   onSelectStep,
   onInspectFile,
-  onResetSession
+  onResetSession,
+  onOpenHandoffDrawer
 }: {
   session: TourSession | null;
   messages: ChatMessage[];
@@ -481,6 +486,7 @@ function ActorBox({
   onSelectStep: (stepIndex: number) => void;
   onInspectFile: (relPath: string, line?: number) => void;
   onResetSession: () => Promise<void>;
+  onOpenHandoffDrawer?: () => void;
 }) {
   const [input, setInput] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -517,18 +523,32 @@ function ActorBox({
           <span className="chat-subbar-title">干活模型</span>
           {modelName && <span className="chat-model-tag">{modelName}</span>}
         </div>
-        {(messages.length > 0 || (session?.steps.length ?? 0) > 0) && (
-          <button
-            type="button"
-            className="chat-mini-btn"
-            disabled={isRunning}
-            onClick={() => void onResetSession()}
-            title="开启全新空白探索会话"
-          >
-            <Plus size={11} />
-            <span>新会话</span>
-          </button>
-        )}
+        <div className="drawer-header-actions">
+          {onOpenHandoffDrawer && (
+            <button
+              type="button"
+              className="chat-mini-btn"
+              disabled={isRunning}
+              onClick={onOpenHandoffDrawer}
+              title="导入外部历史对话文件整理任务并交给 Kimi / Agent 执行"
+            >
+              <FileUp size={11} />
+              <span>导入对话任务</span>
+            </button>
+          )}
+          {(messages.length > 0 || (session?.steps.length ?? 0) > 0) && (
+            <button
+              type="button"
+              className="chat-mini-btn"
+              disabled={isRunning}
+              onClick={() => void onResetSession()}
+              title="开启全新空白探索会话"
+            >
+              <Plus size={11} />
+              <span>新会话</span>
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="chat-scroll" ref={scrollRef}>

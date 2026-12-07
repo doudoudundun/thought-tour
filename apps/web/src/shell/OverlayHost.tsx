@@ -4,7 +4,7 @@ import type { ChatChannel, SessionPhase } from "@thought-tour/shared";
 import type { ChatLayoutMode } from "../components/ChatPanel.js";
 import { ToolResultPanel } from "../components/ToolResultPanel.js";
 import { IntentPanel } from "../features/intent/IntentPanel.js";
-import type { useWorkbench } from "../hooks/useWorkbench.js";
+import type { ActorRunMode, useWorkbench } from "../hooks/useWorkbench.js";
 import type { WorkbenchPaneId } from "../lib/workbenchLayout.js";
 import type { OverlayDrawerId } from "./overlayState.js";
 
@@ -17,6 +17,11 @@ const LazyDshDrawer = lazy(() =>
 const LazyConfigDrawer = lazy(() =>
   import("../components/ConfigDrawer.js").then((m) => ({ default: m.ConfigDrawer }))
 );
+const LazyConversationHandoffDrawer = lazy(() =>
+  import("../components/ConversationHandoffDrawer.js").then((m) => ({
+    default: m.ConversationHandoffDrawer
+  }))
+);
 
 export interface OverlayHostProps {
   activeDrawer: OverlayDrawerId;
@@ -25,12 +30,12 @@ export interface OverlayHostProps {
   chatMode: ChatLayoutMode;
   chatTab: ChatChannel;
   chatFocusTrigger: number;
-  runMode: "auto" | "open-cot-api" | "local-guided";
+  runMode: ActorRunMode;
   actorMaxSteps: number;
   isStreaming: boolean;
   onChangeChatMode: (mode: ChatLayoutMode) => void;
   onChangeChatTab: (tab: ChatChannel) => void;
-  onChangeRunMode: (mode: "auto" | "open-cot-api" | "local-guided") => void;
+  onChangeRunMode: (mode: ActorRunMode) => void;
   onChangeActorMaxSteps: (steps: number) => void;
   onInspectFile: (relPath: string, line?: number) => void;
   onSendNarrator: (question: string, skillId?: string) => Promise<void>;
@@ -39,6 +44,8 @@ export interface OverlayHostProps {
   onAnalyzeStage: (phase: SessionPhase) => void;
   onForkStep: (stepIndex: number, defaultGuidance?: string) => void;
   onDockFromDrawer: (pane: WorkbenchPaneId) => void;
+  onOpenHandoffDrawer: () => void;
+  onAfterHandoff: () => void;
   onClose: () => void;
 }
 
@@ -68,9 +75,33 @@ export function OverlayHost({
   onAnalyzeStage,
   onForkStep,
   onDockFromDrawer,
+  onOpenHandoffDrawer,
+  onAfterHandoff,
   onClose
 }: OverlayHostProps) {
   if (activeDrawer === "none") return null;
+
+  if (activeDrawer === "handoff") {
+    return (
+      <Suspense fallback={null}>
+        <LazyConversationHandoffDrawer
+          open
+          hasGraph={Boolean(wb.graph)}
+          repoRoot={wb.graph?.repoRoot}
+          config={wb.config}
+          acpAgents={wb.acpAgents}
+          actorMaxSteps={actorMaxSteps}
+          distilling={wb.distillingConversation}
+          handingOff={wb.handingOffConversation}
+          onClose={onClose}
+          onDistill={wb.distillConversation}
+          onHandoff={wb.handoffConversation}
+          onFetchProviderModels={wb.fetchProviderModels}
+          onAfterHandoff={onAfterHandoff}
+        />
+      </Suspense>
+    );
+  }
 
   if (activeDrawer === "dsh") {
     return (
@@ -89,6 +120,7 @@ export function OverlayHost({
           onRefreshSaved={wb.fetchSavedSessions}
           onLoadSaved={wb.loadSavedSession}
           onDeleteSaved={wb.deleteSavedSession}
+          onOpenHandoffDrawer={onOpenHandoffDrawer}
         />
       </Suspense>
     );
@@ -101,8 +133,12 @@ export function OverlayHost({
           open
           config={wb.config}
           dshProviders={wb.dshProviders}
+          acpAgents={wb.acpAgents}
           runMode={runMode}
           actorMaxSteps={actorMaxSteps}
+          refreshingConfig={wb.refreshingConfig}
+          onRefreshConfig={wb.refreshConfig}
+          onFetchProviderModels={wb.fetchProviderModels}
           onChangeRunMode={onChangeRunMode}
           onChangeActorMaxSteps={onChangeActorMaxSteps}
           onClose={onClose}
@@ -176,9 +212,11 @@ export function OverlayHost({
               inspectedLine={wb.inspectedLine}
               knownFiles={knownFiles}
               hasGraph={!!wb.graph}
-              actorModelName={wb.config?.actor.model}
+              actorModelName={wb.config?.actor.effectiveModel || wb.config?.actor.model}
               narratorModelName={
-                wb.config?.narrator.enabled ? wb.config.narrator.model : "即时规则解说"
+                wb.config?.narrator.enabled
+                  ? wb.config.narrator.effectiveModel || wb.config.narrator.model
+                  : "即时规则解说"
               }
               skills={wb.skills}
               runningTask={wb.runningTask}
@@ -199,6 +237,7 @@ export function OverlayHost({
               onSelectStep={(idx) => void wb.selectStep(idx)}
               onInspectFile={onInspectFile}
               onResetSession={wb.clearSession}
+              onOpenHandoffDrawer={onOpenHandoffDrawer}
             />
           </Suspense>
         </div>

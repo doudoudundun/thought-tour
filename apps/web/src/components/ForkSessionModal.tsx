@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { GitBranch, Play, X } from "lucide-react";
 import type { ReasoningEffort, TourSession } from "@thought-tour/shared";
+import type { ActorRunMode } from "../hooks/useWorkbench.js";
 
 export interface ForkSessionModalProps {
   open: boolean;
@@ -8,13 +9,13 @@ export interface ForkSessionModalProps {
   initialStepIndex: number;
   defaultGuidance?: string;
   actorModel?: string;
-  defaultRunMode: "auto" | "open-cot-api" | "local-guided";
+  defaultRunMode: ActorRunMode;
   defaultMaxSteps: number;
   forking: boolean;
   onSubmit: (options: {
     forkStepIndex: number;
     guidance?: string;
-    mode: "auto" | "open-cot-api" | "local-guided";
+    mode: ActorRunMode;
     maxSteps: number;
     actorModel?: string;
     reasoningEffort?: ReasoningEffort;
@@ -52,7 +53,7 @@ export function ForkSessionModal({
 
   const [prefixMode, setPrefixMode] = useState<"replace" | "keep">("replace");
   const [guidance, setGuidance] = useState(defaultGuidance);
-  const [mode, setMode] = useState<"auto" | "open-cot-api" | "local-guided">(defaultRunMode);
+  const [mode, setMode] = useState<ActorRunMode>(defaultRunMode);
   const [maxSteps, setMaxSteps] = useState(defaultMaxSteps);
   const [modelOverride, setModelOverride] = useState("");
   const [effortOverride, setEffortOverride] = useState<"" | ReasoningEffort>("");
@@ -176,9 +177,10 @@ export function ForkSessionModal({
               <select
                 className="select"
                 value={mode}
-                onChange={(e) => setMode(e.target.value as "auto" | "open-cot-api" | "local-guided")}
+                onChange={(e) => setMode(e.target.value as ActorRunMode)}
               >
-                <option value="auto">自动（优先远端 Actor）</option>
+                <option value="auto">自动（优先当前配置通道）</option>
+                <option value="acp-agent">仅 ACP Agent</option>
                 <option value="open-cot-api">仅 Open-CoT API</option>
                 <option value="local-guided">本地静态图谱引导</option>
               </select>

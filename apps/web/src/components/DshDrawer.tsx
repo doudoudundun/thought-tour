@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   Download,
+  FileUp,
   FolderGit2,
   History,
   PlayCircle,
@@ -38,11 +39,13 @@ interface DshDrawerProps {
   onRefreshSaved: () => Promise<void>;
   onLoadSaved: (sessionId: string) => Promise<void>;
   onDeleteSaved: (sessionId: string) => Promise<void>;
+  onOpenHandoffDrawer?: () => void;
 }
 
 const SOURCE_LABELS: Record<SavedSessionSummary["sourceKind"], string> = {
   "open-cot-api": "Open-CoT",
   "local-guided": "本地探索",
+  "acp-agent": "ACP Agent",
   "dsh-replay": "DSH 回放",
   "dsh-live": "DSH Live",
   "agent-replay": "Agent 回放",
@@ -76,7 +79,8 @@ export function DshDrawer({
   onImport,
   onRefreshSaved,
   onLoadSaved,
-  onDeleteSaved
+  onDeleteSaved,
+  onOpenHandoffDrawer
 }: DshDrawerProps) {
   const [tab, setTab] = useState<"saved" | "dsh">("saved");
   const [query, setQuery] = useState("");
@@ -223,6 +227,17 @@ export function DshDrawer({
             </p>
           </div>
           <div className="drawer-header-actions">
+            {onOpenHandoffDrawer && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={onOpenHandoffDrawer}
+                title="上传任意外部历史对话并整理任务交给 Agent 执行"
+              >
+                <FileUp size={13} />
+                <span>外部文件整理交接</span>
+              </button>
+            )}
             <button
               type="button"
               className="btn btn-sm btn-ghost"

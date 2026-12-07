@@ -1,6 +1,6 @@
 import type { WorkbenchPaneId } from "../lib/workbenchLayout.js";
 
-export type OverlayDrawerId = "none" | "intent" | "chat" | "tool" | "dsh" | "config";
+export type OverlayDrawerId = "none" | "intent" | "chat" | "tool" | "dsh" | "config" | "handoff";
 export type DockableDrawerId = "intent" | "chat" | "tool";
 
 export function isDockableDrawer(drawer: OverlayDrawerId): drawer is DockableDrawerId {

@@ -1,15 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  AcpAgentPreset,
+  AcpPermissionMode,
+  ActorExecutionOverride,
   ChatChannel,
   ChatMessage,
   ClientsStatus,
   CodeGraph,
+  ConversationTaskPlan,
   DissectionSkillSummary,
   DshProviderPreset,
   DshSessionSummary,
   DualModelConfigSummary,
   FileContentResponse,
+  ImportedConversationMessage,
+  ModelApiStyle,
   ReasoningEffort,
+  RemoteModelListResponse,
   SavedSessionSummary,
   ServerWsEvent,
   SessionDossier,
@@ -17,15 +24,30 @@ import type {
   TourStep,
   TrajectoryDiffReport,
   WorkbenchStateResponse,
+  WorkspaceBrowseResponse,
   WorkspaceFileEntry,
-  WorkspaceFilesResponse
+  WorkspaceFilesResponse,
+  WorkspacePickResponse
 } from "@thought-tour/shared";
 import { parseGlobFiles, pickPreferredStepFile } from "../lib/stepPresentation.js";
 
+export type ActorRunMode = "auto" | "acp-agent" | "open-cot-api" | "local-guided";
+
+export interface PickRepoResult {
+  path: string | null;
+  fallbackRequired?: boolean;
+  reason?: string;
+}
+
 export interface ConfigUpdatePayload {
   actor?: {
-    source: "dsh" | "manual";
+    source: "dsh" | "manual" | "acp";
     dshProviderId?: string;
+    acpAgentId?: string;
+    acpCommand?: string;
+    acpArgs?: string[];
+    acpPermissionMode?: AcpPermissionMode;
+    apiStyle?: ModelApiStyle;
     baseUrl?: string;
     apiKey?: string;
     model?: string;
@@ -34,13 +56,30 @@ export interface ConfigUpdatePayload {
   narrator?: {
     enabled?: boolean;
     language?: "zh" | "en";
-    source?: "dsh" | "manual";
+    source?: "dsh" | "manual" | "acp";
     dshProviderId?: string;
+    acpAgentId?: string;
+    acpCommand?: string;
+    acpArgs?: string[];
+    acpPermissionMode?: AcpPermissionMode;
+    apiStyle?: ModelApiStyle;
     baseUrl?: string;
     apiKey?: string;
     model?: string;
     reasoningEffort?: ReasoningEffort;
   };
+}
+
+export interface FetchProviderModelsPayload {
+  source: "dsh" | "manual" | "acp";
+  dshProviderId?: string;
+  acpAgentId?: string;
+  acpCommand?: string;
+  acpArgs?: string[];
+  baseUrl?: string;
+  apiKey?: string;
+  apiStyle?: ModelApiStyle;
+  role?: "actor" | "narrator";
 }
 
 const DEFAULT_SKILLS: DissectionSkillSummary[] = [
@@ -169,6 +208,7 @@ export function useWorkbench() {
   const [session, setSession] = useState<TourSession | null>(null);
   const [config, setConfig] = useState<DualModelConfigSummary | null>(null);
   const [dshProviders, setDshProviders] = useState<DshProviderPreset[]>([]);
+  const [acpAgents, setAcpAgents] = useState<AcpAgentPreset[]>([]);
   const [clients, setClients] = useState<ClientsStatus>({ web: 0, vscode: 0 });
   const [skills, setSkills] = useState<DissectionSkillSummary[]>(DEFAULT_SKILLS);
   const [wsConnected, setWsConnected] = useState(false);
@@ -178,6 +218,7 @@ export function useWorkbench() {
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileEntry[]>([]);
 
   const [scanning, setScanning] = useState(false);
+  const [pickingRepo, setPickingRepo] = useState(false);
   const [runningTask, setRunningTask] = useState(false);
   const [sendingActor, setSendingActor] = useState(false);
   const [sendingNarrator, setSendingNarrator] = useState(false);
@@ -188,6 +229,9 @@ export function useWorkbench() {
   const [savedSessions, setSavedSessions] = useState<SavedSessionSummary[]>([]);
   const [loadingSavedSessions, setLoadingSavedSessions] = useState(false);
   const [forking, setForking] = useState(false);
+  const [refreshingConfig, setRefreshingConfig] = useState(false);
+  const [distillingConversation, setDistillingConversation] = useState(false);
+  const [handingOffConversation, setHandingOffConversation] = useState(false);
   const [trajectoryDiff, setTrajectoryDiff] = useState<TrajectoryDiffReport | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -206,6 +250,7 @@ export function useWorkbench() {
       }
       setConfig(state.config);
       setDshProviders(state.dshProviders ?? []);
+      setAcpAgents(state.acpAgents ?? []);
       if (state.skills?.length) {
         setSkills(state.skills);
       }
@@ -576,8 +621,55 @@ export function useWorkbench() {
     }
   }, []);
 
+  const pickRepo = useCallback(async (initialDir?: string): Promise<PickRepoResult> => {
+    setPickingRepo(true);
+    setError(null);
+    try {
+      const resp = await fetch("/api/workspace/pick", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(initialDir ? { initialDir } : {})
+      });
+      const data = (await resp.json().catch(() => ({}))) as Partial<WorkspacePickResponse> & {
+        error?: string;
+        code?: string;
+      };
+      if (resp.status === 501) {
+        return {
+          path: null,
+          fallbackRequired: true,
+          reason: data.error
+        };
+      }
+      if (!resp.ok) {
+        setError(data.error || "打开文件夹选择窗口失败");
+        return { path: null };
+      }
+      if (data.canceled || !data.path) {
+        return { path: null };
+      }
+      return { path: data.path };
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "打开文件夹选择窗口失败");
+      return { path: null };
+    } finally {
+      setPickingRepo(false);
+    }
+  }, []);
+
+  const browseDirectory = useCallback(
+    async (dir?: string, showHidden = false): Promise<WorkspaceBrowseResponse> => {
+      const params = new URLSearchParams();
+      if (dir) params.set("dir", dir);
+      if (showHidden) params.set("showHidden", "true");
+      const query = params.toString();
+      return apiFetch<WorkspaceBrowseResponse>(`/api/workspace/browse${query ? `?${query}` : ""}`);
+    },
+    []
+  );
+
   const runTask = useCallback(
-    async (task: string, mode: "auto" | "open-cot-api" | "local-guided", maxSteps?: number) => {
+    async (task: string, mode: ActorRunMode, maxSteps?: number) => {
       setRunningTask(true);
       setError(null);
       try {
@@ -626,7 +718,7 @@ export function useWorkbench() {
   const sendActorMessage = useCallback(
     async (
       message: string,
-      mode: "auto" | "open-cot-api" | "local-guided",
+      mode: ActorRunMode,
       options?: { reset?: boolean; maxSteps?: number }
     ) => {
       const trimmed = message.trim();
@@ -845,7 +937,7 @@ export function useWorkbench() {
     async (options: {
       forkStepIndex: number;
       guidance?: string;
-      mode?: "auto" | "open-cot-api" | "local-guided";
+      mode?: ActorRunMode;
       maxSteps?: number;
       actorModel?: string;
       reasoningEffort?: ReasoningEffort;
@@ -919,12 +1011,105 @@ export function useWorkbench() {
     const res = await apiFetch<{
       config: DualModelConfigSummary;
       dshProviders: DshProviderPreset[];
+      acpAgents?: AcpAgentPreset[];
     }>("/api/config", {
       method: "POST",
       body: JSON.stringify(payload)
     });
     setConfig(res.config);
     setDshProviders(res.dshProviders);
+    if (res.acpAgents) setAcpAgents(res.acpAgents);
+  }, []);
+
+  const refreshConfig = useCallback(async () => {
+    setRefreshingConfig(true);
+    try {
+      const res = await apiFetch<{
+        config: DualModelConfigSummary;
+        dshProviders: DshProviderPreset[];
+        acpAgents?: AcpAgentPreset[];
+      }>("/api/config");
+      setConfig(res.config);
+      setDshProviders(res.dshProviders ?? []);
+      setAcpAgents(res.acpAgents ?? []);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "刷新凭证配置失败");
+    } finally {
+      setRefreshingConfig(false);
+    }
+  }, []);
+
+  const fetchProviderModels = useCallback(async (payload: FetchProviderModelsPayload) => {
+    return apiFetch<RemoteModelListResponse>("/api/providers/models", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    });
+  }, []);
+
+  const distillConversation = useCallback(async (payload: {
+    fileName: string;
+    content: string;
+    extraInstruction?: string;
+    useLlm?: boolean;
+  }) => {
+    setDistillingConversation(true);
+    setError(null);
+    try {
+      const res = await apiFetch<{ plan: ConversationTaskPlan }>("/api/conversations/distill", {
+        method: "POST",
+        body: JSON.stringify(payload)
+      });
+      return res.plan;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "整理外部对话任务失败");
+      throw err;
+    } finally {
+      setDistillingConversation(false);
+    }
+  }, []);
+
+  const handoffConversation = useCallback(async (payload: {
+    title: string;
+    summary?: string;
+    prompt: string;
+    recentMessages?: ImportedConversationMessage[];
+    mode?: ActorRunMode;
+    maxSteps?: number;
+    actorOverride?: ActorExecutionOverride;
+    persistAsDefault?: boolean;
+  }) => {
+    setHandingOffConversation(true);
+    setRunningTask(true);
+    setError(null);
+    setInspection(null);
+    setTrajectoryDiff(null);
+    try {
+      const res = await apiFetch<{
+        session: TourSession;
+        userMessage: ChatMessage;
+        assistantMessage: ChatMessage;
+      }>("/api/conversations/handoff", {
+        method: "POST",
+        body: JSON.stringify(payload)
+      });
+      setSession((prev) => mergeSessionFromHttp(prev, res.session));
+      if (payload.persistAsDefault) {
+        const cfg = await apiFetch<{
+          config: DualModelConfigSummary;
+          dshProviders: DshProviderPreset[];
+          acpAgents?: AcpAgentPreset[];
+        }>("/api/config");
+        setConfig(cfg.config);
+        setDshProviders(cfg.dshProviders ?? []);
+        if (cfg.acpAgents) setAcpAgents(cfg.acpAgents);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "派发对话任务失败");
+      setRunningTask(false);
+      throw err;
+    } finally {
+      setHandingOffConversation(false);
+    }
   }, []);
 
   const renarrateStep = useCallback(async (stepIndex: number) => {
@@ -963,6 +1148,7 @@ export function useWorkbench() {
     activeStep,
     config,
     dshProviders,
+    acpAgents,
     skills,
     clients,
     wsConnected,
@@ -973,6 +1159,7 @@ export function useWorkbench() {
     fileContent,
     loadingFile,
     scanning,
+    pickingRepo,
     runningTask,
     sendingActor,
     sendingNarrator,
@@ -983,10 +1170,15 @@ export function useWorkbench() {
     savedSessions,
     loadingSavedSessions,
     forking,
+    refreshingConfig,
+    distillingConversation,
+    handingOffConversation,
     trajectoryDiff,
     loadingDiff,
     error,
     setError,
+    browseDirectory,
+    pickRepo,
     scanRepo,
     runTask,
     stopTask,
@@ -1002,6 +1194,10 @@ export function useWorkbench() {
     fetchTrajectoryDiff,
     importDsh,
     updateConfig,
+    refreshConfig,
+    fetchProviderModels,
+    distillConversation,
+    handoffConversation,
     renarrateStep,
     selectStep,
     nextStep,
