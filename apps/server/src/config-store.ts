@@ -3,16 +3,22 @@ import { constants } from "node:fs";
 import { mkdir, open, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type {
+  AcpAgentPreset,
+  AcpPermissionMode,
   DshProviderPreset,
   DualModelConfig,
+  ModelApiStyle,
   ModelEndpointConfig,
   ModelEndpointConfigSummary,
   ReasoningEffort
 } from "@thought-tour/shared";
+import { getAcpAgentSpec } from "@thought-tour/trace-ingest";
 
 export type Data = Record<string, unknown>;
 
 const EFFORTS = new Set<ReasoningEffort>(["off", "low", "medium", "high", "xhigh", "max"]);
+const API_STYLES = new Set<ModelApiStyle>(["openai-completions", "openai-responses", "anthropic-messages"]);
+const PERMISSION_MODES = new Set<AcpPermissionMode>(["read-only", "approve-reads", "yolo"]);
 
 export class InputError extends Error {
   constructor(message: string, readonly status = 400) {
@@ -58,21 +64,80 @@ export function validHeaders(value: unknown): Record<string, string> | undefined
   return Object.fromEntries(headers);
 }
 
+function validArgsList(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > 32) {
+    throw new InputError("Invalid ACP args");
+  }
+  return value.map((item) => textField(item, 512)).filter(Boolean);
+}
+
 export function updateEndpoint(
   previous: ModelEndpointConfig,
   raw: unknown,
-  providers: readonly DshProviderPreset[]
+  providers: readonly DshProviderPreset[],
+  acpAgents: readonly AcpAgentPreset[] = []
 ): ModelEndpointConfig {
   if (raw === undefined) return previous;
   const patch = dataObject(raw);
   const source = patch.source ?? previous.source;
-  if (source !== "manual" && source !== "dsh") throw new InputError("Invalid endpoint source");
+  if (source !== "manual" && source !== "dsh" && source !== "acp") throw new InputError("Invalid endpoint source");
   const same = source === previous.source;
   const effort = patch.reasoningEffort ?? previous.reasoningEffort;
   if (effort !== undefined && !EFFORTS.has(effort as ReasoningEffort)) {
     throw new InputError("Invalid reasoning effort");
   }
   const reasoningEffort = effort as ReasoningEffort | undefined;
+
+  if (source === "acp") {
+    const acpAgentId = patch.acpAgentId !== undefined
+      ? textField(patch.acpAgentId, 64)
+      : same
+        ? previous.acpAgentId
+        : undefined;
+    const preset = acpAgents.find((candidate) => candidate.id === acpAgentId) ?? getAcpAgentSpec(acpAgentId);
+    if (!acpAgentId || (!preset && acpAgentId !== "custom" && (!same || previous.acpAgentId !== acpAgentId))) {
+      throw new InputError("Unknown ACP agent");
+    }
+    const sameAgent = same && acpAgentId === previous.acpAgentId;
+    const acpCommand = patch.acpCommand !== undefined
+      ? textField(patch.acpCommand, 512)
+      : sameAgent
+        ? (previous.acpCommand ?? preset?.command ?? "")
+        : (preset?.command ?? "");
+    if (acpAgentId === "custom" && !acpCommand) {
+      throw new InputError("ACP command is required for custom ACP agent");
+    }
+    const acpArgs = patch.acpArgs !== undefined
+      ? validArgsList(patch.acpArgs) ?? []
+      : sameAgent
+        ? (previous.acpArgs ?? [...(preset?.args ?? [])])
+        : [...(preset?.args ?? [])];
+    const rawPerm = patch.acpPermissionMode !== undefined
+      ? patch.acpPermissionMode
+      : same
+        ? (previous.acpPermissionMode ?? "read-only")
+        : "read-only";
+    if (typeof rawPerm !== "string" || !PERMISSION_MODES.has(rawPerm as AcpPermissionMode)) {
+      throw new InputError("Invalid ACP permission mode");
+    }
+    const model = patch.model !== undefined
+      ? textField(patch.model, 256)
+      : sameAgent
+        ? previous.model
+        : "";
+    return {
+      source,
+      acpAgentId,
+      acpCommand,
+      acpArgs,
+      acpPermissionMode: rawPerm as AcpPermissionMode,
+      apiKey: "",
+      baseUrl: "",
+      model,
+      reasoningEffort
+    };
+  }
 
   if (source === "dsh") {
     const id = patch.dshProviderId !== undefined
@@ -85,15 +150,25 @@ export function updateEndpoint(
       throw new InputError("Unknown DSH provider");
     }
     const model =
-      (patch.model !== undefined ? textField(patch.model, 256) : "") ||
-      (same && id === previous.dshProviderId ? previous.model : "") ||
-      provider?.models[0]?.id ||
-      (id === "openrouter" ? "openrouter/auto" : "");
+      patch.model !== undefined
+        ? textField(patch.model, 256)
+        : same && id === previous.dshProviderId
+          ? previous.model
+          : provider?.models[0]?.id || (id === "openrouter" ? "openrouter/auto" : "");
     return { source, dshProviderId: id, apiKey: "", baseUrl: provider?.baseUrl ?? "", model, reasoningEffort };
   }
 
   const baseUrl = patch.baseUrl !== undefined ? textField(patch.baseUrl, 2048) : same ? previous.baseUrl : "";
   if (baseUrl && !validEndpointUrl(baseUrl)) throw new InputError("Invalid endpoint URL");
+  let apiStyle = same ? previous.apiStyle : undefined;
+  if (patch.apiStyle === null) {
+    apiStyle = undefined;
+  } else if (patch.apiStyle !== undefined) {
+    if (typeof patch.apiStyle !== "string" || !API_STYLES.has(patch.apiStyle as ModelApiStyle)) {
+      throw new InputError("Invalid API style");
+    }
+    apiStyle = patch.apiStyle as ModelApiStyle;
+  }
   const providedKey = patch.apiKey !== undefined ? textField(patch.apiKey, 4096) : "";
   const apiKey =
     providedKey && !/^(?:[•*]+|\[redacted\])$/i.test(providedKey)
@@ -103,6 +178,7 @@ export function updateEndpoint(
         : "";
   return {
     source,
+    ...(apiStyle ? { apiStyle } : {}),
     baseUrl,
     apiKey,
     model: patch.model !== undefined ? textField(patch.model, 256) : same ? previous.model : "",
@@ -114,7 +190,8 @@ export function updateEndpoint(
 export function updateConfig(
   previous: DualModelConfig,
   raw: unknown,
-  providers: readonly DshProviderPreset[]
+  providers: readonly DshProviderPreset[],
+  acpAgents: readonly AcpAgentPreset[] = []
 ): DualModelConfig {
   const patch = dataObject(raw);
   const narratorPatch = patch.narrator === undefined ? {} : dataObject(patch.narrator);
@@ -124,23 +201,53 @@ export function updateConfig(
     throw new InputError("Invalid narrator settings");
   }
   return {
-    actor: updateEndpoint(previous.actor, patch.actor, providers),
-    narrator: { ...updateEndpoint(previous.narrator, narratorPatch, providers), enabled, language }
+    actor: updateEndpoint(previous.actor, patch.actor, providers, acpAgents),
+    narrator: { ...updateEndpoint(previous.narrator, narratorPatch, providers, acpAgents), enabled, language }
   };
 }
 
 export function summarizeEndpoint(
   config: ModelEndpointConfig,
-  providers: readonly DshProviderPreset[]
+  providers: readonly DshProviderPreset[],
+  acpAgents: readonly AcpAgentPreset[] = []
 ): ModelEndpointConfigSummary {
+  if (config.source === "acp") {
+    const acp = acpAgents.find((candidate) => candidate.id === config.acpAgentId) ?? getAcpAgentSpec(config.acpAgentId);
+    const acpCommand = config.acpCommand || acp?.command || "";
+    const hasExecutable = acp ? (acp.id === "custom" ? Boolean(acpCommand) : acp.available || acpAgents.length === 0) : Boolean(acpCommand);
+    const effectiveModel = config.model || (acp ? `ACP:${acp.name}` : acpCommand ? `ACP:${acpCommand}` : undefined);
+    return {
+      source: config.source,
+      acpAgentId: config.acpAgentId,
+      acpAgentName: acp?.name,
+      acpCommand,
+      acpArgs: config.acpArgs ?? acp?.args ?? [],
+      acpPermissionMode: config.acpPermissionMode ?? "read-only",
+      baseUrl: "",
+      model: config.model,
+      ...(effectiveModel ? { effectiveModel } : {}),
+      hasApiKey: hasExecutable,
+      maskedApiKey: hasExecutable ? "CLI Ready" : "",
+      reasoningEffort: config.reasoningEffort
+    };
+  }
   const provider = providers.find((record) => record.providerId === config.dshProviderId);
   const hasApiKey = config.source === "dsh" ? Boolean(provider?.hasCredential) : Boolean(config.apiKey);
+  const apiStyle = config.source === "dsh" ? provider?.apiStyle : config.apiStyle;
+  const effectiveModel =
+    config.source === "dsh"
+      ? config.model ||
+        provider?.models[0]?.id ||
+        (config.dshProviderId === "openrouter" ? "openrouter/auto" : "")
+      : config.model;
   return {
     source: config.source,
     dshProviderId: config.dshProviderId,
     dshProviderName: provider?.displayName,
+    ...(apiStyle ? { apiStyle } : {}),
     baseUrl: config.source === "dsh" ? provider?.baseUrl || config.baseUrl : config.baseUrl,
     model: config.model,
+    ...(effectiveModel ? { effectiveModel } : {}),
     hasApiKey,
     maskedApiKey: hasApiKey ? "••••••••" : "",
     reasoningEffort: config.reasoningEffort
@@ -161,7 +268,8 @@ export async function writeConfig(path: string, config: DualModelConfig): Promis
 export async function loadPersistedConfig(
   path: string,
   initial: DualModelConfig,
-  providers: readonly DshProviderPreset[]
+  providers: readonly DshProviderPreset[],
+  acpAgents: readonly AcpAgentPreset[] = []
 ): Promise<DualModelConfig> {
   let saved: string | undefined;
   try {
@@ -190,8 +298,10 @@ export async function loadPersistedConfig(
       const existing =
         value.source === "dsh"
           ? { ...initial[key], source: "dsh" as const, dshProviderId: textField(value.dshProviderId, 256), model: "" }
-          : initial[key];
-      return updateEndpoint(existing, value, providers);
+          : value.source === "acp"
+            ? { ...initial[key], source: "acp" as const, acpAgentId: textField(value.acpAgentId, 64), model: "" }
+            : initial[key];
+      return updateEndpoint(existing, value, providers, acpAgents);
     };
     const narrator = dataObject(stored.narrator);
     return {

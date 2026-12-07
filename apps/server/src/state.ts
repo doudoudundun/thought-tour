@@ -26,17 +26,28 @@ import {
   type SessionDossierInput
 } from "@thought-tour/narrator";
 import {
+  AcpSessionPool,
   defaultAgentHomes,
+  discoverAcpAgents,
   discoverProviders,
+  fetchRemoteProviderModels,
+  getAcpAgentSpec,
   getDefaultDshConfig,
   getProviderRedactions,
   listWorkspaceFiles,
+  probeAcpAgentModels,
+  resolveProviderConnection,
   resolveProviderEndpoint,
+  runAcpTextPrompt,
   type AgentHomes,
   type AgentSessionWatcher,
   type DshEndpoint
 } from "@thought-tour/trace-ingest";
 import type {
+  AcpAgentPreset,
+  AcpPermissionMode,
+  AcpTransportKind,
+  ActorExecutionOverride,
   AgentSourceId,
   ChatChannel,
   ChatMessage,
@@ -47,6 +58,8 @@ import type {
   DshProviderPreset,
   DualModelConfig,
   LlmCallTelemetry,
+  ModelApiStyle,
+  RemoteModelListResponse,
   RepoMemoryEntry,
   ServerWsEvent,
   SessionDossier,
@@ -63,6 +76,7 @@ import {
   loadPersistedConfig,
   summarizeEndpoint,
   updateConfig,
+  validEndpointUrl,
   writeConfig
 } from "./config-store.js";
 import { buildNarratorInput, NarrationScheduler } from "./narration-scheduler.js";
@@ -76,6 +90,15 @@ export { dataObject, InputError, validEndpointUrl } from "./config-store.js";
 type EffectiveEndpoint = import("@thought-tour/shared").ModelEndpointConfig & {
   apiStyle?: DshEndpoint["apiStyle"];
 };
+
+export interface EffectiveAcpEndpoint {
+  agentId?: string;
+  command: string;
+  args: string[];
+  transport: AcpTransportKind;
+  model?: string;
+  permissionMode: AcpPermissionMode;
+}
 
 /** Resolves the built-in skills directory across source/ESM and bundled CJS VSIX builds. */
 function resolveDefaultSkillsDir(): string {
@@ -118,6 +141,10 @@ export class WorkbenchState {
   private providersRefreshedAt = -Infinity;
   private providerRefresh?: Promise<void>;
   private providers: DshProviderPreset[] = [];
+  private acpAgents: AcpAgentPreset[] = [];
+  private acpNarratorQueue: Promise<unknown> = Promise.resolve();
+  readonly acpSessionPool = new AcpSessionPool();
+  private sessionActorOverride?: { sessionId: string; override: ActorExecutionOverride };
   private skills: DissectionSkill[] = [];
   private skillRefresh?: { graph: CodeGraph | null; result: Promise<void> };
   private fileList?: { key: string; result: Promise<WorkspaceFilesResponse> };
@@ -185,7 +212,7 @@ export class WorkbenchState {
       concurrency
     );
     await Promise.all([state.refreshProviders(true), state.refreshSkills()]);
-    const config = await loadPersistedConfig(path, initial, state.providers);
+    const config = await loadPersistedConfig(path, initial, state.providers, state.acpAgents);
     state.config = config;
     state.secrets.addConfig(config);
     return state;
@@ -200,9 +227,14 @@ export class WorkbenchState {
   async refreshProviders(force = false): Promise<void> {
     if (this.providerRefresh) return this.providerRefresh;
     if (!force && Date.now() - this.providersRefreshedAt < 5_000) return;
-    const result = Promise.all([discoverProviders(this.agentHomes), getProviderRedactions(this.agentHomes)])
-      .then(([providers, dshSecrets]) => {
+    const result = Promise.all([
+      discoverProviders(this.agentHomes),
+      getProviderRedactions(this.agentHomes),
+      discoverAcpAgents()
+    ])
+      .then(([providers, dshSecrets, acpAgents]) => {
         this.providers = providers;
+        this.acpAgents = acpAgents;
         this.secrets.add(dshSecrets);
         this.secrets.addConfig(this.config);
         this.providersRefreshedAt = Date.now();
@@ -254,17 +286,22 @@ export class WorkbenchState {
     return this.wsHub.status;
   }
 
-  configResponse(): { config: import("@thought-tour/shared").DualModelConfigSummary; dshProviders: DshProviderPreset[] } {
+  configResponse(): {
+    config: import("@thought-tour/shared").DualModelConfigSummary;
+    dshProviders: DshProviderPreset[];
+    acpAgents: AcpAgentPreset[];
+  } {
     return {
       config: {
-        actor: summarizeEndpoint(this.config.actor, this.providers),
+        actor: summarizeEndpoint(this.config.actor, this.providers, this.acpAgents),
         narrator: {
-          ...summarizeEndpoint(this.config.narrator, this.providers),
+          ...summarizeEndpoint(this.config.narrator, this.providers, this.acpAgents),
           enabled: this.config.narrator.enabled,
           language: this.config.narrator.language
         }
       },
-      dshProviders: this.providers
+      dshProviders: this.providers,
+      acpAgents: this.acpAgents
     };
   }
 
@@ -303,7 +340,7 @@ export class WorkbenchState {
   update(raw: unknown): Promise<void> {
     const update = this.configQueue.then(async () => {
       await this.refreshProviders(true);
-      const next = updateConfig(this.config, raw, this.providers);
+      const next = updateConfig(this.config, raw, this.providers, this.acpAgents);
       await writeConfig(this.configPath, next);
       this.secrets.addConfig(next);
       this.config = next;
@@ -314,8 +351,152 @@ export class WorkbenchState {
     return update;
   }
 
+  manualApiKey(role?: "actor" | "narrator"): string {
+    const roles: Array<"actor" | "narrator"> = role ? [role] : ["actor", "narrator"];
+    for (const item of roles) {
+      const configured = this.config[item];
+      if (configured.source === "manual" && configured.apiKey) return configured.apiKey;
+    }
+    return "";
+  }
+
+  async fetchProviderModels(input: {
+    source: "dsh" | "manual" | "acp";
+    dshProviderId?: string;
+    acpAgentId?: string;
+    acpCommand?: string;
+    acpArgs?: string[];
+    baseUrl?: string;
+    apiKey?: string;
+    apiStyle?: ModelApiStyle;
+    role?: "actor" | "narrator";
+  }): Promise<RemoteModelListResponse> {
+    if (input.source === "acp") {
+      await this.refreshProviders(true);
+      const preset = this.acpAgents.find((item) => item.id === input.acpAgentId) ?? getAcpAgentSpec(input.acpAgentId);
+      const command = input.acpCommand?.trim() || preset?.command || "";
+      if (!command) {
+        throw new InputError("ACP command is required", 400);
+      }
+      return this.safe(
+        await probeAcpAgentModels({
+          agentId: input.acpAgentId,
+          command,
+          args: input.acpArgs !== undefined ? input.acpArgs : preset?.args,
+          transport: preset?.transport,
+          cwd: this.graph?.repoRoot ?? process.cwd()
+        })
+      );
+    }
+    if (input.source === "dsh") {
+      const providerId = input.dshProviderId?.trim();
+      if (!providerId) throw new InputError("dshProviderId is required");
+      await this.refreshProviders(true);
+      const conn = await resolveProviderConnection(providerId, this.agentHomes);
+      if (!conn) {
+        throw new InputError("Provider is not configured or missing credentials", 400);
+      }
+      this.secrets.add([conn.apiKey, ...Object.values(conn.headers)]);
+      return this.safe(await fetchRemoteProviderModels(conn));
+    }
+
+    const baseUrl = (input.baseUrl ?? "").trim();
+    if (!baseUrl || !validEndpointUrl(baseUrl)) {
+      throw new InputError("Invalid endpoint URL");
+    }
+    const providedKey = (input.apiKey ?? "").trim();
+    const usableProvided =
+      providedKey && !/^(?:[•*]+|\[redacted\])$/i.test(providedKey) ? providedKey : "";
+    const savedKey = usableProvided ? "" : this.manualApiKey(input.role);
+    const apiKey = usableProvided || savedKey;
+    if (savedKey) this.secrets.add([savedKey]);
+
+    const apiStyle: ModelApiStyle = input.apiStyle ?? "openai-completions";
+    if (!["openai-completions", "openai-responses", "anthropic-messages"].includes(apiStyle)) {
+      throw new InputError("Invalid API style");
+    }
+    const headers =
+      !usableProvided && input.role && this.config[input.role].source === "manual"
+        ? this.config[input.role].headers ?? {}
+        : {};
+    const result = await fetchRemoteProviderModels({ baseUrl, apiKey, headers, apiStyle });
+    if (apiKey || Object.keys(headers).length > 0) {
+      const vault = new SecretVault();
+      vault.add([apiKey, ...Object.values(headers)]);
+      return this.safe(vault.safe(result));
+    }
+    return this.safe(result);
+  }
+
+  resolveAcpEndpoint(role: "actor" | "narrator"): EffectiveAcpEndpoint | null {
+    const configured = this.config[role];
+    if (configured.source !== "acp") return null;
+    const preset = this.acpAgents.find((item) => item.id === configured.acpAgentId) ?? getAcpAgentSpec(configured.acpAgentId);
+    const command = configured.acpCommand?.trim() || preset?.command || "";
+    if (!command) return null;
+    const transport: AcpTransportKind = command === "claude-agent-acp" || command === "codex-acp"
+      ? "acp-stdio"
+      : preset?.transport ?? "acp-stdio";
+    return {
+      agentId: configured.acpAgentId,
+      command,
+      args: configured.acpArgs !== undefined ? [...configured.acpArgs] : [...(preset?.args ?? [])],
+      transport,
+      model: configured.model || undefined,
+      permissionMode: configured.acpPermissionMode ?? "read-only"
+    };
+  }
+
+  setSessionActorOverride(sessionId: string, override?: ActorExecutionOverride): void {
+    this.sessionActorOverride = override ? { sessionId, override } : undefined;
+  }
+
+  getSessionActorOverride(sessionId?: string | null): ActorExecutionOverride | undefined {
+    if (!sessionId || this.sessionActorOverride?.sessionId !== sessionId) return undefined;
+    return this.sessionActorOverride.override;
+  }
+
+  resolveAcpOverride(override?: ActorExecutionOverride | null): EffectiveAcpEndpoint | null {
+    if (!override || override.source !== "acp") return null;
+    const preset = this.acpAgents.find((item) => item.id === override.acpAgentId) ?? getAcpAgentSpec(override.acpAgentId);
+    const command = override.acpCommand?.trim() || preset?.command || "";
+    if (!command) return null;
+    const transport: AcpTransportKind = command === "claude-agent-acp" || command === "codex-acp"
+      ? "acp-stdio"
+      : preset?.transport ?? "acp-stdio";
+    return {
+      agentId: override.acpAgentId,
+      command,
+      args: override.acpArgs !== undefined ? [...override.acpArgs] : [...(preset?.args ?? [])],
+      transport,
+      model: override.model?.trim() || undefined,
+      permissionMode: override.acpPermissionMode ?? "yolo"
+    };
+  }
+
+  async resolveApiOverride(override?: ActorExecutionOverride | null): Promise<EffectiveEndpoint | null> {
+    if (!override) return null;
+    if (override.source === "dsh" && override.dshProviderId) {
+      const resolved = await resolveProviderEndpoint(override.dshProviderId, override.model ?? "", this.agentHomes);
+      if (!resolved) return null;
+      this.secrets.add([resolved.apiKey, ...Object.values(resolved.headers ?? {})]);
+      return {
+        source: "dsh",
+        dshProviderId: override.dshProviderId,
+        ...resolved
+      };
+    }
+    if (override.source === "manual") {
+      const base = await this.endpoint("actor");
+      if (!base) return null;
+      return override.model?.trim() ? { ...base, model: override.model.trim() } : base;
+    }
+    return null;
+  }
+
   async endpoint(role: "actor" | "narrator"): Promise<EffectiveEndpoint | null> {
     const configured = this.config[role];
+    if (configured.source === "acp") return null;
     if (configured.source === "manual") {
       return configured.baseUrl && configured.apiKey && configured.model ? configured : null;
     }
@@ -607,6 +788,8 @@ export class WorkbenchState {
     steps: TourStep[] = [],
     importedPrompts: string[] = []
   ): TourSession {
+    this.acpSessionPool.disposeAll();
+    this.sessionActorOverride = undefined;
     const now = new Date().toISOString();
     const session: TourSession = {
       ...options,
@@ -658,7 +841,7 @@ export class WorkbenchState {
   startActorTurn(
     session: TourSession,
     task: string,
-    source: "open-cot-api" | "local-guided",
+    source: "open-cot-api" | "local-guided" | "acp-agent",
     actorModel?: string
   ): void {
     this.cancelActor();
@@ -781,10 +964,54 @@ export class WorkbenchState {
     return dossier;
   }
 
-  async narratorConfig(session?: TourSession): Promise<NarratorLlmConfig> {
+  async narratorConfig(session?: TourSession, outerSignal?: AbortSignal): Promise<NarratorLlmConfig> {
     const configured = this.config.narrator;
-    const endpoint = configured.enabled ? await this.endpoint("narrator").catch(() => null) : null;
+    const acp = configured.enabled ? this.resolveAcpEndpoint("narrator") : null;
     const targetSession = session ?? this.session;
+    if (acp) {
+      const runSerialized = <T>(fn: () => Promise<T>): Promise<T> => {
+        const next = this.acpNarratorQueue.then(fn, fn);
+        this.acpNarratorQueue = next.catch(() => undefined);
+        return next;
+      };
+      return {
+        ...configured,
+        model: acp.model || `${acp.agentId ?? "acp"}-cli`,
+        enabled: true,
+        ...(targetSession
+          ? {
+              onTelemetry: (entry: LlmCallTelemetry) => {
+                this.recordTelemetry(targetSession, entry);
+              }
+            }
+          : {}),
+        customTransport: (messages, callSignal, onDelta) => {
+          const combined = callSignal && outerSignal
+            ? AbortSignal.any([outerSignal, callSignal])
+            : (callSignal ?? outerSignal);
+          return runSerialized(() => {
+            if (combined?.aborted) {
+              return Promise.reject(combined.reason ?? new Error("Aborted"));
+            }
+            return runAcpTextPrompt({
+              agentId: acp.agentId,
+              command: acp.command,
+              args: acp.args,
+              transport: acp.transport,
+              model: acp.model,
+              cwd: this.graph?.repoRoot ?? process.cwd(),
+              permissionMode: acp.permissionMode,
+              messages,
+              signal: combined,
+              redact: this.redact,
+              onDelta
+            });
+          });
+        }
+      };
+    }
+
+    const endpoint = configured.enabled ? await this.endpoint("narrator").catch(() => null) : null;
     return {
       ...configured,
       ...endpoint,
@@ -846,6 +1073,9 @@ export class WorkbenchState {
   }
 
   stop(): void {
+    if (this.session) {
+      this.acpSessionPool.dispose(this.session.id);
+    }
     this.cancelActor();
     this.narrationScheduler.cancel();
     if (this.session && ["running", "watching"].includes(this.session.status)) {
@@ -856,6 +1086,8 @@ export class WorkbenchState {
   clearSession(): Promise<void> {
     return this.transition(async () => {
       await this.archiveSession();
+      this.acpSessionPool.disposeAll();
+      this.sessionActorOverride = undefined;
       this.telemetryTracker.reset();
       this.session = null;
       this.deletedSessionId = undefined;
@@ -1019,21 +1251,11 @@ export class WorkbenchState {
   ): Promise<void> {
     if (this.session !== session || !session.steps[index]) throw new InputError("Step not found", 404);
     const step = session.steps[index];
-    const configured = this.config.narrator;
-    const endpoint = configured.enabled ? await this.endpoint("narrator") : null;
+    const llmConfig = await this.narratorConfig(session, signal);
     if (signal.aborted || this.session !== session) return;
     const input = this.narratorInput(session, step);
-    const narrator = endpoint
-      ? await this.narrator.narrateWithLlm(
-          this.safe(input),
-          {
-            ...endpoint,
-            enabled: configured.enabled,
-            language: configured.language,
-            onTelemetry: (entry) => this.recordTelemetry(session, entry)
-          },
-          signal
-        )
+    const narrator = llmConfig.enabled
+      ? await this.narrator.narrateWithLlm(this.safe(input), llmConfig, signal)
       : this.narrator.narrateInstant(input);
     if (signal.aborted || this.session !== session) return;
     step.narrator = narrator;
@@ -1045,6 +1267,8 @@ export class WorkbenchState {
   async close(): Promise<void> {
     this.closing = true;
     this.cancel();
+    this.acpSessionPool.disposeAll();
+    this.sessionActorOverride = undefined;
     await this.sessionTransition;
     await this.flushSession();
   }

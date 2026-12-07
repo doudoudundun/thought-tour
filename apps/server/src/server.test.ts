@@ -36,7 +36,8 @@ const clients: WebSocket[] = [];
 beforeEach(async () => {
   for (const key of [
     "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY",
-    "GOOGLE_API_KEY", "DASHSCOPE_API_KEY", "MOONSHOT_API_KEY", "SILICONFLOW_API_KEY", "OLLAMA_API_KEY"
+    "GOOGLE_API_KEY", "DASHSCOPE_API_KEY", "MOONSHOT_API_KEY", "SILICONFLOW_API_KEY", "OLLAMA_API_KEY",
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "GOOGLE_GEMINI_BASE_URL"
   ]) {
     vi.stubEnv(key, "");
   }
@@ -970,6 +971,86 @@ describe("ThoughtTour server", () => {
         body: JSON.stringify({ logPath: outsideLog, liveWatch: false })
       });
       expect(blockedRes.status).toBe(404);
+    } finally {
+      await multiApp.close();
+    }
+  });
+
+  it("discovers Claude Code, Codex, and Gemini CLI credentials via /api/config without leaking secrets and persists manual apiStyle", async () => {
+    const claudeHome = join(root, "claude-creds");
+    const codexHome = join(root, "codex-creds");
+    const geminiHome = join(root, "gemini-creds");
+    await Promise.all([
+      mkdir(claudeHome, { recursive: true }),
+      mkdir(codexHome, { recursive: true }),
+      mkdir(geminiHome, { recursive: true })
+    ]);
+
+    const CLAUDE_SECRET = "sk-ant-fixture-server-claude";
+    const CODEX_SECRET = "sk-fixture-server-codex";
+    const GEMINI_SECRET = "AIza-fixture-server-gemini";
+    await writeFile(join(claudeHome, "settings.json"), JSON.stringify({
+      env: { ANTHROPIC_API_KEY: CLAUDE_SECRET, ANTHROPIC_BASE_URL: "https://claude.invalid" }
+    }));
+    await writeFile(join(codexHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: CODEX_SECRET }));
+    await writeFile(join(geminiHome, ".env"), `GEMINI_API_KEY=${GEMINI_SECRET}\n`);
+
+    const multiApp = await startServer({
+      port: 0,
+      configPath: join(root, "multi-creds-config/config.json"),
+      dshHome,
+      claudeHome,
+      codexHome,
+      geminiHome,
+      webDist
+    });
+    try {
+      const cfgRes = await fetch(multiApp.url + "/api/config");
+      expect(cfgRes.status).toBe(200);
+      const rawText = await cfgRes.text();
+      expect(rawText).not.toContain(CLAUDE_SECRET);
+      expect(rawText).not.toContain(CODEX_SECRET);
+      expect(rawText).not.toContain(GEMINI_SECRET);
+
+      const parsed = JSON.parse(rawText) as WorkbenchStateResponse;
+      expect(parsed.dshProviders.find((p) => p.providerId === "claude-code")).toMatchObject({
+        sourceKind: "claude-code",
+        apiStyle: "anthropic-messages",
+        hasCredential: true
+      });
+      expect(parsed.dshProviders.find((p) => p.providerId === "codex-openai")).toMatchObject({
+        sourceKind: "codex",
+        apiStyle: "openai-responses",
+        hasCredential: true
+      });
+      expect(parsed.dshProviders.find((p) => p.providerId === "gemini-cli")).toMatchObject({
+        sourceKind: "gemini-cli",
+        apiStyle: "openai-completions",
+        hasCredential: true
+      });
+
+      const updateRes = await fetch(multiApp.url + "/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          actor: {
+            source: "manual",
+            apiStyle: "anthropic-messages",
+            baseUrl: "https://api.anthropic.com",
+            model: "claude-sonnet-4-6",
+            apiKey: MANUAL_FIXTURE
+          }
+        })
+      });
+      expect(updateRes.status).toBe(200);
+      const after = (await (await fetch(multiApp.url + "/api/config")).json()) as { config: DualModelConfigSummary };
+      expect(after.config.actor).toMatchObject({
+        source: "manual",
+        apiStyle: "anthropic-messages",
+        baseUrl: "https://api.anthropic.com",
+        model: "claude-sonnet-4-6",
+        hasApiKey: true
+      });
     } finally {
       await multiApp.close();
     }

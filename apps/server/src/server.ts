@@ -5,24 +5,35 @@ import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from "
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { detectLanguage, scanCodeGraph } from "@thought-tour/code-graph";
-import { computeTrajectoryDiff, type NarratorChatInput } from "@thought-tour/narrator";
+import { computeTrajectoryDiff, distillConversationTasks, type NarratorChatInput } from "@thought-tour/narrator";
 import {
-  AgentSessionWatcher, discoverAgentSessions, parseAgentSessionFile, readRepositoryText,
-  RepositoryPathError, resolveAllowedAgentSessionPath, runLocalGuidedTask, runOpenCotTask
+  AgentSessionWatcher, discoverAgentSessions, parseAgentSessionFile, parseExternalConversation, readRepositoryText,
+  RepositoryPathError, resolveAllowedAgentSessionPath, runAcpAgentTask, runLocalGuidedTask, runOpenCotTask
 } from "@thought-tour/trace-ingest";
 import {
   buildSessionOtelTrace,
+  type AcpPermissionMode,
+  type ActorExecutionOverride,
   type AgentSourceId,
   type ChatMessage,
   type CodeGraph,
   type FileContentResponse,
+  type ImportedConversationMessage,
+  type ModelApiStyle,
   type ReasoningEffort,
   type SessionForkOrigin,
   type TourSession,
   type TourStep
 } from "@thought-tour/shared";
 import { SESSION_ID } from "./session-history.js";
-import { dataObject, InputError, WorkbenchState, type StateOptions } from "./state.js";
+import {
+  browseLocalDirectory,
+  DirectoryPickerError,
+  pickSystemDirectory,
+  type PickDirectoryOptions,
+  type PickDirectoryResult
+} from "./directory-picker.js";
+import { dataObject, InputError, WorkbenchState, type EffectiveAcpEndpoint, type StateOptions } from "./state.js";
 
 const DEFAULT_PORT = 4318;
 
@@ -47,6 +58,7 @@ export interface ServerOptions extends StateOptions {
   port?: number;
   repoRoot?: string;
   webDist?: string;
+  pickDirectory?: (options: PickDirectoryOptions) => Promise<PickDirectoryResult>;
 }
 
 export interface ThoughtTourServer {
@@ -73,12 +85,12 @@ function requestAllowed(req: IncomingMessage): boolean {
   } catch { return false; }
 }
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJson(req: IncomingMessage, limitBytes = BODY_LIMIT): Promise<Record<string, unknown>> {
   if (req.headers["content-type"] && !/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"])) {
     req.resume();
     throw new InputError("Expected application/json", 415);
   }
-  if (Number(req.headers["content-length"]) > BODY_LIMIT) {
+  if (Number(req.headers["content-length"]) > limitBytes) {
     req.resume();
     throw new InputError("Request body too large", 413);
   }
@@ -87,9 +99,9 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
   // Drain oversized bodies while dropping buffered input so the HTTP status can still be returned.
   for await (const chunk of req) {
     size += chunk.length;
-    if (size <= BODY_LIMIT) buffers.push(chunk);
+    if (size <= limitBytes) buffers.push(chunk);
   }
-  if (size > BODY_LIMIT) throw new InputError("Request body too large", 413);
+  if (size > limitBytes) throw new InputError("Request body too large", 413);
   try { return dataObject(JSON.parse(Buffer.concat(buffers).toString("utf8"))); }
   catch { throw new InputError("A valid JSON object is required"); }
 }
@@ -139,6 +151,61 @@ function optionalReasoningEffort(value: unknown): ReasoningEffort | undefined {
     throw new InputError("Invalid reasoningEffort");
   }
   return value as ReasoningEffort;
+}
+
+function parseActorOverride(raw: unknown): ActorExecutionOverride | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const obj = dataObject(raw);
+  const source = obj.source;
+  if (source !== "acp" && source !== "dsh" && source !== "manual") {
+    throw new InputError("Invalid actorOverride source");
+  }
+  const perm = obj.acpPermissionMode;
+  if (perm !== undefined && perm !== "read-only" && perm !== "approve-reads" && perm !== "yolo") {
+    throw new InputError("Invalid acpPermissionMode");
+  }
+  let acpArgs: string[] | undefined;
+  if (obj.acpArgs !== undefined) {
+    if (!Array.isArray(obj.acpArgs) || obj.acpArgs.length > 32) {
+      throw new InputError("Invalid actorOverride acpArgs");
+    }
+    acpArgs = obj.acpArgs.map((item) => {
+      if (typeof item !== "string" || item.length > 512) throw new InputError("Invalid acpArgs entry");
+      return item.trim();
+    }).filter(Boolean);
+  }
+  return {
+    source,
+    acpAgentId: optionalText(obj.acpAgentId, "acpAgentId", 64),
+    acpCommand: optionalText(obj.acpCommand, "acpCommand", 512),
+    acpArgs,
+    acpPermissionMode: perm as AcpPermissionMode | undefined,
+    dshProviderId: optionalText(obj.dshProviderId, "dshProviderId", 256),
+    model: optionalText(obj.model, "model", 256)
+  };
+}
+
+function parseImportedMessages(raw: unknown): ImportedConversationMessage[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw) || raw.length > 40) {
+    throw new InputError("Invalid recentMessages");
+  }
+  const out: ImportedConversationMessage[] = [];
+  for (const item of raw.slice(-20)) {
+    const obj = dataObject(item);
+    const role = obj.role;
+    if (role !== "user" && role !== "assistant" && role !== "system") continue;
+    if (typeof obj.content !== "string" || !obj.content.trim()) continue;
+    out.push({
+      role,
+      content: obj.content.replace(/\0/g, "").slice(0, 6_000),
+      ...(typeof obj.reasoning === "string" && obj.reasoning.trim()
+        ? { reasoning: obj.reasoning.replace(/\0/g, "").slice(0, 2_000) }
+        : {}),
+      ...(typeof obj.timestamp === "string" ? { timestamp: obj.timestamp } : {})
+    });
+  }
+  return out;
 }
 
 function actorResult(steps: readonly TourStep[]): Pick<ChatMessage, "content" | "reasoning" | "stepRange"> {
@@ -199,6 +266,21 @@ async function workspace(path: string): Promise<CodeGraph> {
   catch { throw new InputError("Workspace directory is unavailable", 400); }
 }
 
+async function isExistingDirectory(path: string): Promise<boolean> {
+  return (await stat(path).catch(() => null))?.isDirectory() === true;
+}
+
+async function resolvePickerInitialDir(requested: unknown, fallback?: string): Promise<string | undefined> {
+  const candidate = optionalText(requested, "initialDir");
+  if (candidate) {
+    if (await isExistingDirectory(candidate)) return candidate;
+    const parent = dirname(candidate);
+    if (parent && parent !== candidate && await isExistingDirectory(parent)) return parent;
+  }
+  if (fallback && await isExistingDirectory(fallback)) return fallback;
+  return undefined;
+}
+
 async function agentSessionPath(
   path: string,
   state: WorkbenchState
@@ -241,6 +323,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
   let workspaceBusy = false;
   let startingTask = false;
   let taskTicket = 0;
+  let activePickerAbort: AbortController | null = null;
   let closing = false;
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -268,7 +351,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
     }
     if (method === "GET" && path === "/api/health") return json(200, { ok: true });
     if (method === "GET" && path === "/api/state") {
-      await Promise.all([state.refreshProviders(), state.refreshSkills()]);
+      await Promise.all([state.refreshProviders(true), state.refreshSkills()]);
       return json(200, state.snapshot());
     }
     if (method === "GET" && path === "/api/skills") {
@@ -305,9 +388,59 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       if (method === "POST") {
         const body = await readJson(req);
         await state.update(body.config ?? body);
-      } else if (method === "GET") await state.refreshProviders();
+      } else if (method === "GET") await state.refreshProviders(true);
       else throw new InputError("Method not allowed", 405);
       return json(200, state.configResponse());
+    }
+    if (method === "POST" && path === "/api/providers/models") {
+      const body = await readJson(req);
+      const source = body.source;
+      if (source !== "dsh" && source !== "manual" && source !== "acp") {
+        throw new InputError("Invalid provider source");
+      }
+      const dshProviderId = optionalText(body.dshProviderId, "dshProviderId", 256);
+      const acpAgentId = optionalText(body.acpAgentId, "acpAgentId", 64);
+      const acpCommand = optionalText(body.acpCommand, "acpCommand", 512);
+      let acpArgs: string[] | undefined;
+      if (body.acpArgs !== undefined) {
+        if (!Array.isArray(body.acpArgs) || body.acpArgs.length > 32) {
+          throw new InputError("Invalid acpArgs");
+        }
+        acpArgs = body.acpArgs.map((item) => {
+          if (typeof item !== "string" || item.length > 512) throw new InputError("Invalid acpArgs entry");
+          return item.trim();
+        }).filter(Boolean);
+      }
+      const baseUrl = optionalText(body.baseUrl, "baseUrl", 2048);
+      const apiKey = optionalText(body.apiKey, "apiKey", 4096);
+      const rawStyle = optionalText(body.apiStyle, "apiStyle", 64);
+      const apiStyle = rawStyle === undefined ? undefined : (rawStyle as ModelApiStyle);
+      if (
+        apiStyle !== undefined &&
+        apiStyle !== "openai-completions" &&
+        apiStyle !== "openai-responses" &&
+        apiStyle !== "anthropic-messages"
+      ) {
+        throw new InputError("Invalid API style");
+      }
+      const roleRaw = optionalText(body.role, "role", 32);
+      if (roleRaw !== undefined && roleRaw !== "actor" && roleRaw !== "narrator") {
+        throw new InputError("Invalid role");
+      }
+      return json(
+        200,
+        await state.fetchProviderModels({
+          source,
+          dshProviderId,
+          acpAgentId,
+          acpCommand,
+          acpArgs,
+          baseUrl,
+          apiKey,
+          apiStyle,
+          role: roleRaw
+        })
+      );
     }
     if (method === "GET" && path === "/api/files") {
       const graph = state.graph;
@@ -396,6 +529,63 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       await state.deleteSavedSession(savedSession[1]);
       return json(200, { ok: true });
     }
+    if (method === "GET" && path === "/api/workspace/browse") {
+      const dirParam = url.searchParams.get("dir");
+      const showHidden = url.searchParams.get("showHidden") === "true";
+      try {
+        const result = await browseLocalDirectory({
+          dir: dirParam ?? undefined,
+          fallbackDir: state.graph?.repoRoot,
+          showHidden
+        });
+        return json(200, result);
+      } catch (err) {
+        if (err instanceof DirectoryPickerError) {
+          return json(err.statusCode, { error: err.message });
+        }
+        throw err;
+      }
+    }
+    if (method === "POST" && path === "/api/workspace/pick") {
+      if (activePickerAbort) {
+        throw new InputError("系统文件夹选择窗口已打开，请先在弹窗中完成或取消选择", 409);
+      }
+      const hasBody = Number(req.headers["content-length"] ?? 0) > 0 || Boolean(req.headers["transfer-encoding"]);
+      const body = hasBody ? await readJson(req) : {};
+      if (!hasBody) req.resume();
+      const initialDir = await resolvePickerInitialDir(body.initialDir, state.graph?.repoRoot);
+      const abortController = new AbortController();
+      activePickerAbort = abortController;
+      req.setTimeout(0);
+      res.setTimeout(0);
+      const onClose = () => {
+        if (!res.writableEnded) abortController.abort();
+      };
+      req.once("aborted", onClose);
+      res.once("close", onClose);
+      try {
+        const picker = options.pickDirectory ?? pickSystemDirectory;
+        const result = await picker({
+          initialDir,
+          title: "选择本地代码库目录",
+          signal: abortController.signal
+        });
+        if (closing || res.writableEnded) return;
+        return json(200, result);
+      } catch (err) {
+        if (err instanceof DirectoryPickerError) {
+          return json(err.statusCode, {
+            error: err.message,
+            ...(err.code ? { code: err.code } : {})
+          });
+        }
+        throw err;
+      } finally {
+        req.off("aborted", onClose);
+        res.off("close", onClose);
+        if (activePickerAbort === abortController) activePickerAbort = null;
+      }
+    }
     if (method === "POST" && (path === "/api/workspace/scan" || path === "/api/agent/import" || path === "/api/dsh/import")) {
       if (workspaceBusy || startingTask) throw new InputError("A workspace operation is already in progress", 409);
       workspaceBusy = true;
@@ -480,6 +670,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       task: string;
       graph: CodeGraph;
       endpoint: Awaited<ReturnType<WorkbenchState["endpoint"]>>;
+      acpEndpoint?: EffectiveAcpEndpoint | null;
       assistantMessage: ChatMessage;
       maxSteps?: number;
       priorMessages?: Array<{ role: "user" | "assistant"; content: string }>;
@@ -488,7 +679,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       forkGuidance?: string;
       repoMemoryContext?: string;
     }): void {
-      const { session, task, graph, endpoint, assistantMessage } = params;
+      const { session, task, graph, endpoint, acpEndpoint, assistantMessage } = params;
       const controller = new AbortController();
       state.abort = controller;
       const turnSteps: TourStep[] = [];
@@ -510,9 +701,18 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           state.addStep(session, step);
         }
       };
-      const run = endpoint
-        ? runOpenCotTask({
-          ...input, endpoint, redact: state.redact,
+      const run = acpEndpoint
+        ? runAcpAgentTask({
+          ...input,
+          agentId: acpEndpoint.agentId,
+          command: acpEndpoint.command,
+          args: acpEndpoint.args,
+          transport: acpEndpoint.transport,
+          model: acpEndpoint.model,
+          permissionMode: acpEndpoint.permissionMode,
+          sessionPool: state.acpSessionPool,
+          sessionHandleKey: session.id,
+          redact: state.redact,
           onTelemetry: (entry) => {
             state.recordTelemetry(session, entry);
           },
@@ -522,7 +722,19 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
             }
           }
         })
-        : runLocalGuidedTask(input);
+        : endpoint
+          ? runOpenCotTask({
+            ...input, endpoint, redact: state.redact,
+            onTelemetry: (entry) => {
+              state.recordTelemetry(session, entry);
+            },
+            onDelta: ({ textDelta, reasoningDelta }) => {
+              if (!controller.signal.aborted) {
+                state.appendChatDelta(session, "actor", assistantMessage.id, { contentDelta: textDelta, reasoningDelta });
+              }
+            }
+          })
+          : runLocalGuidedTask(input);
       function finish(error?: string) {
         if (closing || state.session !== session) return;
         const result = actorResult(turnSteps);
@@ -548,15 +760,151 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         if (detail) console.error("[actor]", cause ? `${detail} (${cause})` : detail);
         const status = /\(HTTP \d{3}\)/.exec(detail)?.[0];
         finish(
-          endpoint
-            ? `The actor endpoint could not complete the task${status ? " " + status : ""}`
-            : "The local explorer could not complete the task"
+          acpEndpoint
+            ? `ACP Agent (${acpEndpoint.agentId ?? acpEndpoint.command}) 无法完成任务${detail ? `: ${detail.slice(0, 180)}` : ""}`
+            : endpoint
+              ? `The actor endpoint could not complete the task${status ? " " + status : ""}`
+              : "The local explorer could not complete the task"
         );
       }).finally(() => {
         if (state.abort === controller) state.abort = undefined;
       }).catch(() => undefined);
     }
 
+    if (method === "POST" && path === "/api/conversations/distill") {
+      const body = await readJson(req, 8 * 1024 * 1024);
+      const fileName = optionalText(body.fileName, "fileName", 256) ?? "conversation.txt";
+      const content = requiredText(body.content, "content", 6_000_000);
+      const extraInstruction = optionalText(body.extraInstruction, "extraInstruction", 4_000);
+      const useLlm = body.useLlm !== false;
+      const parsed = parseExternalConversation(content, fileName, state.graph);
+      await Promise.all([state.refreshProviders(true), state.refreshSkills()]);
+      const llmConfig = useLlm ? await state.narratorConfig() : undefined;
+      const plan = await distillConversationTasks(
+        {
+          parsed,
+          graph: state.graph,
+          extraInstruction,
+          language: state.configResponse().config.narrator.language
+        },
+        llmConfig
+      );
+      return json(200, state.safe({ plan }));
+    }
+    if (method === "POST" && path === "/api/conversations/handoff") {
+      if (workspaceBusy || startingTask || state.session?.status === "running") {
+        throw new InputError("An operation is already running", 409);
+      }
+      const graph = state.graph;
+      if (!graph) throw new InputError("Select a workspace first", 409);
+      const ticket = ++taskTicket;
+      startingTask = true;
+      try {
+        const body = await readJson(req, 512 * 1024);
+        const prompt = requiredText(body.prompt, "prompt", 32_000);
+        const title = optionalText(body.title, "title", 200) ?? (prompt.split(/\r?\n/, 1)[0].slice(0, 120) || "导入对话任务交接");
+        const summary = optionalText(body.summary, "summary", 8_000);
+        const recentMessages = parseImportedMessages(body.recentMessages);
+        const mode = body.mode === undefined ? "auto" : body.mode;
+        if (mode !== "auto" && mode !== "open-cot-api" && mode !== "local-guided" && mode !== "acp-agent") {
+          throw new InputError("Invalid task mode");
+        }
+        const maxSteps = optionalInteger(body.maxSteps, "maxSteps", 1, 60);
+        const actorOverride = parseActorOverride(body.actorOverride);
+        const persistAsDefault = optionalBoolean(body.persistAsDefault, "persistAsDefault");
+
+        await Promise.all([state.refreshProviders(true), state.refreshSkills()]);
+        if (persistAsDefault && actorOverride) {
+          await state.update({
+            actor: {
+              source: actorOverride.source,
+              ...(actorOverride.acpAgentId ? { acpAgentId: actorOverride.acpAgentId } : {}),
+              ...(actorOverride.acpCommand !== undefined ? { acpCommand: actorOverride.acpCommand } : {}),
+              ...(actorOverride.acpArgs !== undefined ? { acpArgs: actorOverride.acpArgs } : {}),
+              ...(actorOverride.acpPermissionMode ? { acpPermissionMode: actorOverride.acpPermissionMode } : {}),
+              ...(actorOverride.dshProviderId ? { dshProviderId: actorOverride.dshProviderId } : {}),
+              ...(actorOverride.model !== undefined ? { model: actorOverride.model } : {})
+            }
+          });
+        }
+
+        const acpEndpoint = mode === "local-guided" || mode === "open-cot-api"
+          ? null
+          : actorOverride
+            ? state.resolveAcpOverride(actorOverride)
+            : state.resolveAcpEndpoint("actor");
+        if (mode === "acp-agent" && !acpEndpoint) throw new InputError("Configure an ACP actor agent first", 409);
+        const endpoint = mode === "local-guided" || acpEndpoint
+          ? null
+          : actorOverride
+            ? await state.resolveApiOverride(actorOverride)
+            : await state.endpoint("actor");
+        if (mode === "open-cot-api" && !endpoint) throw new InputError("Configure the actor endpoint first", 409);
+        if (closing || ticket !== taskTicket) throw new InputError("Task start was cancelled", 409);
+
+        const sourceKind = acpEndpoint ? "acp-agent" : endpoint ? "open-cot-api" : "local-guided";
+        const actorModel = acpEndpoint
+          ? (acpEndpoint.model || `${acpEndpoint.agentId ?? "acp"}:${acpEndpoint.command}`)
+          : endpoint?.model;
+        const session = await state.newSession({
+          title,
+          task: prompt,
+          repoRoot: graph.repoRoot,
+          sourceKind,
+          status: "running",
+          actorModel
+        });
+        if (actorOverride) {
+          state.setSessionActorOverride(session.id, actorOverride);
+        }
+        if (closing || ticket !== taskTicket) {
+          state.setStatus(session, "stopped");
+          throw new InputError("Task start was cancelled", 409);
+        }
+
+        const repoMemoryContext = endpoint || acpEndpoint ? await state.promptRepoMemoryContext(prompt) : "";
+        if (closing || ticket !== taskTicket) throw new InputError("Task start was cancelled", 409);
+
+        if (summary || recentMessages.length) {
+          const briefingParts = [
+            summary ? `**已导入外部对话背景**：\n${summary}` : null,
+            recentMessages.length ? `已同步最近 ${recentMessages.length} 轮历史消息作为上下文，后续追问将延续同一 Agent 会话继续执行。` : null
+          ].filter(Boolean);
+          state.appendChatMessage(session, {
+            channel: "actor",
+            role: "assistant",
+            content: briefingParts.join("\n\n"),
+            status: "ready",
+            model: actorModel
+          });
+        }
+
+        const userMessage = state.appendChatMessage(session, { channel: "actor", role: "user", content: prompt });
+        const assistantMessage = state.appendChatMessage(session, {
+          channel: "actor", role: "assistant", content: "", status: "pending", model: actorModel
+        });
+        const priorMessages = recentMessages
+          .filter((m): m is { role: "user" | "assistant"; content: string } => m.role === "user" || m.role === "assistant")
+          .slice(-10);
+
+        json(202, { session, userMessage, assistantMessage });
+        startActorBackgroundRun({
+          session,
+          task: prompt,
+          graph,
+          endpoint,
+          acpEndpoint,
+          assistantMessage,
+          maxSteps,
+          priorMessages,
+          priorExploredSummary: summary,
+          repoMemoryContext
+        });
+        return;
+      } finally {
+        startingTask = false;
+      }
+    }
     if (method === "POST" && (path === "/api/tasks/run" || path === "/api/chat/actor")) {
       if (workspaceBusy || startingTask || state.session?.status === "running") throw new InputError("An operation is already running", 409);
       const graph = state.graph;
@@ -569,17 +917,33 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         const task = isChat ? requiredText(body.message, "message", 8_000) : requiredText(body.task, "task", 12_000);
         const reset = !isChat || optionalBoolean(body.reset, "reset");
         const mode = body.mode === undefined ? "auto" : body.mode;
-        if (mode !== "auto" && mode !== "open-cot-api" && mode !== "local-guided") throw new InputError("Invalid task mode");
+        if (mode !== "auto" && mode !== "open-cot-api" && mode !== "local-guided" && mode !== "acp-agent") {
+          throw new InputError("Invalid task mode");
+        }
         const maxSteps = optionalInteger(body.maxSteps, "maxSteps", 1, 60);
-        await Promise.all([state.refreshProviders(), state.refreshSkills()]);
-        const endpoint = mode === "local-guided" ? null : await state.endpoint("actor");
+        await Promise.all([state.refreshProviders(true), state.refreshSkills()]);
+        const priorSession = !reset && state.session?.repoRoot === graph.repoRoot ? state.session : null;
+        const pinnedOverride = priorSession ? state.getSessionActorOverride(priorSession.id) : undefined;
+        const acpEndpoint = mode === "local-guided" || mode === "open-cot-api"
+          ? null
+          : pinnedOverride
+            ? state.resolveAcpOverride(pinnedOverride)
+            : state.resolveAcpEndpoint("actor");
+        if (mode === "acp-agent" && !acpEndpoint) throw new InputError("Configure an ACP actor agent first", 409);
+        const endpoint = mode === "local-guided" || acpEndpoint
+          ? null
+          : pinnedOverride
+            ? await state.resolveApiOverride(pinnedOverride)
+            : await state.endpoint("actor");
         if (mode === "open-cot-api" && !endpoint) throw new InputError("Configure the actor endpoint first", 409);
         if (closing || ticket !== taskTicket) throw new InputError("Task start was cancelled", 409);
-        const sourceKind = endpoint ? "open-cot-api" : "local-guided";
-        const priorSession = !reset && state.session?.repoRoot === graph.repoRoot ? state.session : null;
+        const sourceKind = acpEndpoint ? "acp-agent" : endpoint ? "open-cot-api" : "local-guided";
+        const actorModel = acpEndpoint
+          ? (acpEndpoint.model || `${acpEndpoint.agentId ?? "acp"}:${acpEndpoint.command}`)
+          : endpoint?.model;
         const session = priorSession ?? await state.newSession({
           title: task.split(/\r?\n/, 1)[0].slice(0, 120), task, repoRoot: graph.repoRoot,
-          sourceKind, status: "running", actorModel: endpoint?.model
+          sourceKind, status: "running", actorModel
         });
         if (closing || ticket !== taskTicket) {
           if (!priorSession) state.setStatus(session, "stopped");
@@ -588,12 +952,12 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         const priorMessages = session.actorMessages?.filter(({ status }) => status !== "pending" && status !== "error")
           .slice(-10).map(({ role, content }) => ({ role, content }));
         const priorExploredSummary = priorExploration(session);
-        const repoMemoryContext = endpoint ? await state.promptRepoMemoryContext(task) : "";
+        const repoMemoryContext = endpoint || acpEndpoint ? await state.promptRepoMemoryContext(task) : "";
         if (closing || ticket !== taskTicket) throw new InputError("Task start was cancelled", 409);
-        if (priorSession) state.startActorTurn(session, task, sourceKind, endpoint?.model);
+        if (priorSession) state.startActorTurn(session, task, sourceKind, actorModel);
         const userMessage = state.appendChatMessage(session, { channel: "actor", role: "user", content: task });
         const assistantMessage = state.appendChatMessage(session, {
-          channel: "actor", role: "assistant", content: "", status: "pending", model: endpoint?.model
+          channel: "actor", role: "assistant", content: "", status: "pending", model: actorModel
         });
         json(202, { session, userMessage, assistantMessage });
         startActorBackgroundRun({
@@ -601,6 +965,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           task,
           graph,
           endpoint,
+          acpEndpoint,
           assistantMessage,
           maxSteps,
           priorMessages,
@@ -635,17 +1000,27 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         if (forkStepIndex === undefined) throw new InputError("forkStepIndex is required");
         const guidance = optionalText(body.guidance, "guidance", 4_000);
         const mode = body.mode === undefined ? "auto" : body.mode;
-        if (mode !== "auto" && mode !== "open-cot-api" && mode !== "local-guided") throw new InputError("Invalid task mode");
+        if (mode !== "auto" && mode !== "open-cot-api" && mode !== "local-guided" && mode !== "acp-agent") {
+          throw new InputError("Invalid task mode");
+        }
         const maxSteps = optionalInteger(body.maxSteps, "maxSteps", 1, 60);
         const actorModelOverride = optionalText(body.actorModel, "actorModel", 200);
         if (actorModelOverride && /[\x00-\x1f]/.test(actorModelOverride)) throw new InputError("Invalid actorModel");
         const reasoningEffortOverride = optionalReasoningEffort(body.reasoningEffort);
 
-        await Promise.all([state.refreshProviders(), state.refreshSkills()]);
-        const baseEndpoint = mode === "local-guided" ? null : await state.endpoint("actor");
+        await Promise.all([state.refreshProviders(true), state.refreshSkills()]);
+        const baseAcp = mode === "local-guided" || mode === "open-cot-api" ? null : state.resolveAcpEndpoint("actor");
+        if (mode === "acp-agent" && !baseAcp) throw new InputError("Configure an ACP actor agent first", 409);
+        const baseEndpoint = mode === "local-guided" || baseAcp ? null : await state.endpoint("actor");
         if (mode === "open-cot-api" && !baseEndpoint) throw new InputError("Configure the actor endpoint first", 409);
         if (closing || ticket !== taskTicket) throw new InputError("Task start was cancelled", 409);
 
+        const effectiveAcp = baseAcp
+          ? {
+              ...baseAcp,
+              ...(actorModelOverride ? { model: actorModelOverride } : {})
+            }
+          : null;
         const effectiveEndpoint = baseEndpoint
           ? {
               ...baseEndpoint,
@@ -653,7 +1028,10 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
               ...(reasoningEffortOverride ? { reasoningEffort: reasoningEffortOverride } : {})
             }
           : null;
-        const sourceKind = effectiveEndpoint ? "open-cot-api" : "local-guided";
+        const sourceKind = effectiveAcp ? "acp-agent" : effectiveEndpoint ? "open-cot-api" : "local-guided";
+        const actorModel = effectiveAcp
+          ? (effectiveAcp.model || `${effectiveAcp.agentId ?? "acp"}:${effectiveAcp.command}`)
+          : effectiveEndpoint?.model;
         const prefixSteps = structuredClone(sourceSession.steps.slice(0, forkStepIndex));
         const forkOrigin: SessionForkOrigin = {
           parentSessionId: sourceSession.id,
@@ -675,7 +1053,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           repoRoot: graph.repoRoot,
           sourceKind,
           status: "running",
-          actorModel: effectiveEndpoint?.model,
+          actorModel,
           forkOrigin
         }, prefixSteps);
         if (closing || ticket !== taskTicket) {
@@ -688,7 +1066,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           : `[Fork #${forkStepIndex + 1}] 从第 #${forkStepIndex + 1} 步重跑`;
         const userMessage = state.appendChatMessage(session, { channel: "actor", role: "user", content: userPrompt });
         const assistantMessage = state.appendChatMessage(session, {
-          channel: "actor", role: "assistant", content: "", status: "pending", model: effectiveEndpoint?.model
+          channel: "actor", role: "assistant", content: "", status: "pending", model: actorModel
         });
 
         json(202, { session, parentSessionId: sourceSession.id, userMessage, assistantMessage });
@@ -697,6 +1075,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           task,
           graph,
           endpoint: effectiveEndpoint,
+          acpEndpoint: effectiveAcp,
           assistantMessage,
           maxSteps,
           forkPrefixSteps: prefixSteps,
@@ -709,7 +1088,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
     }
     if (method === "POST" && path === "/api/session/analyze") {
       const body = await readJson(req);
-      await state.refreshSkills();
+      await Promise.all([state.refreshProviders(true), state.refreshSkills()]);
       if (workspaceBusy) throw new InputError("A workspace operation is already in progress", 409);
       const skillId = body.skillId === undefined ? undefined : state.validateSkillId(body.skillId);
       const forceLlm = optionalBoolean(body.forceLlm, "forceLlm");
@@ -721,7 +1100,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
     }
     if (method === "POST" && path === "/api/chat/narrator") {
       const body = await readJson(req);
-      await state.refreshSkills();
+      await Promise.all([state.refreshProviders(true), state.refreshSkills()]);
       if (workspaceBusy) throw new InputError("A workspace operation is already in progress", 409);
       const question = requiredText(body.message, "message", 8_000);
       const skillId = body.skillId === undefined ? undefined : state.validateSkillId(body.skillId);
@@ -828,6 +1207,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         state.select(index);
         return json(200, { activeStepIndex: session.activeStepIndex, liveFollow: session.liveFollow });
       }
+      await state.refreshProviders(true);
       await state.narrate(session, index);
       return json(200, { stepIndex: index, narrator: session.steps[index].narrator });
     }
@@ -924,6 +1304,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
     close() {
       if (closed) return closed;
       closing = true;
+      activePickerAbort?.abort();
       const persistence = state.close();
       for (const socket of wss.clients) socket.terminate();
       wss.close();

@@ -1,4 +1,7 @@
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import {
@@ -7,13 +10,19 @@ import {
   validateOtelTracePayload,
   type ChatMessage,
   type CodeGraph,
+  type DualModelConfig,
+  type DualModelConfigSummary,
+  type RemoteModelListResponse,
   type ServerWsEvent,
   type TourSession,
-  type TourStep
+  type TourStep,
+  type WorkbenchStateResponse
 } from "@thought-tour/shared";
 import { ChatStreamBuffer } from "./chat-stream.js";
+import { InputError, summarizeEndpoint, updateConfig } from "./config-store.js";
 import { buildNarratorInput } from "./narration-scheduler.js";
 import { SecretVault } from "./secrets.js";
+import { startServer } from "./server.js";
 import { SessionTelemetryTracker } from "./telemetry-store.js";
 import { WsClientHub } from "./ws-hub.js";
 
@@ -43,8 +52,12 @@ class MockSocket extends EventEmitter {
 }
 
 describe("Server decomposed service modules", () => {
-  afterEach(() => {
+  const tempRoots: string[] = [];
+
+  afterEach(async () => {
     vi.useRealTimers();
+    vi.unstubAllEnvs();
+    await Promise.all(tempRoots.splice(0).map((dir) => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })));
   });
 
   it("SecretVault redacts nested object keys/values and holds split stream secret prefixes", () => {
@@ -311,5 +324,621 @@ describe("Server decomposed service modules", () => {
 
     tracker.reset();
     expect(tracker.summary()).toBeUndefined();
+  });
+
+  it("updateConfig and summarizeEndpoint preserve manual apiStyle and reject invalid values", () => {
+    const base: DualModelConfig = {
+      actor: { source: "manual", baseUrl: "https://api.deepseek.com/v1", apiKey: "k1", model: "deepseek-chat" },
+      narrator: { source: "manual", baseUrl: "https://api.deepseek.com/v1", apiKey: "k2", model: "deepseek-chat", enabled: true, language: "zh" }
+    };
+    const updated = updateConfig(base, {
+      actor: {
+        source: "manual",
+        apiStyle: "anthropic-messages",
+        baseUrl: "https://api.anthropic.com",
+        model: "claude-sonnet-4-6",
+        apiKey: "sk-ant-manual"
+      }
+    }, []);
+    expect(updated.actor.apiStyle).toBe("anthropic-messages");
+    expect(summarizeEndpoint(updated.actor, [])).toMatchObject({
+      source: "manual",
+      apiStyle: "anthropic-messages",
+      model: "claude-sonnet-4-6",
+      hasApiKey: true
+    });
+
+    const partial = updateConfig(updated, {
+      actor: { model: "claude-opus-4-6" }
+    }, []);
+    expect(partial.actor.apiStyle).toBe("anthropic-messages");
+    expect(partial.actor.apiKey).toBe("sk-ant-manual");
+
+    expect(() => updateConfig(base, { actor: { source: "manual", apiStyle: "invalid-style" } }, []))
+      .toThrowError(new InputError("Invalid API style"));
+  });
+
+  it("exposes Claude Code, Codex, and Gemini CLI credentials in /api/config without leaking secrets and persists manual apiStyle", async () => {
+    for (const key of [
+      "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY",
+      "GOOGLE_API_KEY", "DASHSCOPE_API_KEY", "MOONSHOT_API_KEY", "SILICONFLOW_API_KEY", "OLLAMA_API_KEY",
+      "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "GOOGLE_GEMINI_BASE_URL"
+    ]) {
+      vi.stubEnv(key, "");
+    }
+
+    const root = await mkdtemp(join(import.meta.dirname, ".state-mod-fx-"));
+    tempRoots.push(root);
+    const dshHome = join(root, "dsh");
+    const claudeHome = join(root, "claude");
+    const codexHome = join(root, "codex");
+    const geminiHome = join(root, "gemini");
+    const webDist = join(root, "web");
+    await Promise.all([
+      mkdir(dshHome, { recursive: true }),
+      mkdir(claudeHome, { recursive: true }),
+      mkdir(codexHome, { recursive: true }),
+      mkdir(geminiHome, { recursive: true }),
+      mkdir(webDist, { recursive: true })
+    ]);
+
+    const CLAUDE_SECRET = "sk-ant-fixture-state-claude";
+    const CODEX_SECRET = "sk-fixture-state-codex";
+    const GEMINI_SECRET = "AIza-fixture-state-gemini";
+    const MANUAL_SECRET = "sk-ant-fixture-state-manual";
+
+    await writeFile(join(claudeHome, "settings.json"), JSON.stringify({
+      env: { ANTHROPIC_API_KEY: CLAUDE_SECRET, ANTHROPIC_BASE_URL: "https://claude.invalid" }
+    }));
+    await writeFile(join(codexHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: CODEX_SECRET }));
+    await writeFile(join(geminiHome, ".env"), `GEMINI_API_KEY=${GEMINI_SECRET}\n`);
+    await writeFile(join(webDist, "index.html"), "<!doctype html><main>Ok</main>");
+
+    const srv = await startServer({
+      port: 0,
+      configPath: join(root, "config/config.json"),
+      dshHome,
+      claudeHome,
+      codexHome,
+      geminiHome,
+      webDist
+    });
+    try {
+      const res = await fetch(srv.url + "/api/config");
+      expect(res.status).toBe(200);
+      const bodyText = await res.text();
+      expect(bodyText).not.toContain(CLAUDE_SECRET);
+      expect(bodyText).not.toContain(CODEX_SECRET);
+      expect(bodyText).not.toContain(GEMINI_SECRET);
+
+      const state = JSON.parse(bodyText) as WorkbenchStateResponse;
+      expect(state.dshProviders.find((p) => p.providerId === "claude-code")).toMatchObject({
+        sourceKind: "claude-code",
+        apiStyle: "anthropic-messages",
+        hasCredential: true
+      });
+      expect(state.dshProviders.find((p) => p.providerId === "codex-openai")).toMatchObject({
+        sourceKind: "codex",
+        apiStyle: "openai-responses",
+        hasCredential: true
+      });
+      expect(state.dshProviders.find((p) => p.providerId === "gemini-cli")).toMatchObject({
+        sourceKind: "gemini-cli",
+        apiStyle: "openai-completions",
+        hasCredential: true
+      });
+
+      const postRes = await fetch(srv.url + "/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          actor: {
+            source: "manual",
+            apiStyle: "anthropic-messages",
+            baseUrl: "https://api.anthropic.com",
+            model: "claude-sonnet-4-6",
+            apiKey: MANUAL_SECRET
+          }
+        })
+      });
+      expect(postRes.status).toBe(200);
+
+      const afterRes = await fetch(srv.url + "/api/config");
+      const after = (await afterRes.json()) as { config: DualModelConfigSummary };
+      expect(after.config.actor).toMatchObject({
+        source: "manual",
+        apiStyle: "anthropic-messages",
+        baseUrl: "https://api.anthropic.com",
+        model: "claude-sonnet-4-6",
+        hasApiKey: true
+      });
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("refreshes switched agent credentials in real time, supports auto-follow model '', and serves POST /api/providers/models", async () => {
+    for (const key of [
+      "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY",
+      "GOOGLE_API_KEY", "DASHSCOPE_API_KEY", "MOONSHOT_API_KEY", "SILICONFLOW_API_KEY", "OLLAMA_API_KEY",
+      "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "GOOGLE_GEMINI_BASE_URL"
+    ]) {
+      vi.stubEnv(key, "");
+    }
+
+    const MODELS_KEY = "sk-ant-fixture-models-key";
+    const MANUAL_KEY = "sk-fixture-manual-models-key";
+    const mockApi = createServer((req, res) => {
+      if (req.url === "/anthropic/v1/models" && req.headers["x-api-key"] === MODELS_KEY) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "thirdparty-claude-v2", display_name: "ThirdParty Claude v2" }] }));
+        return;
+      }
+      if (req.url === "/v1/models" && req.headers.authorization === `Bearer ${MANUAL_KEY}`) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "relay-r1" }] }));
+        return;
+      }
+      res.writeHead(401);
+      res.end("Unauthorized");
+    });
+    mockApi.listen(0, "127.0.0.1");
+    await once(mockApi, "listening");
+    const addr = mockApi.address();
+    if (!addr || typeof addr === "string") throw new Error("Failed to bind mock API");
+    const mockBase = `http://127.0.0.1:${addr.port}`;
+
+    const root = await mkdtemp(join(import.meta.dirname, ".state-live-fx-"));
+    tempRoots.push(root);
+    const dshHome = join(root, "dsh");
+    const claudeHome = join(root, "claude");
+    const webDist = join(root, "web");
+    await Promise.all([
+      mkdir(dshHome, { recursive: true }),
+      mkdir(claudeHome, { recursive: true }),
+      mkdir(webDist, { recursive: true })
+    ]);
+    await writeFile(join(webDist, "index.html"), "<!doctype html><main>Ok</main>");
+    await writeFile(join(claudeHome, "settings.json"), JSON.stringify({
+      env: {
+        ANTHROPIC_API_KEY: "sk-ant-initial",
+        ANTHROPIC_BASE_URL: `${mockBase}/initial`,
+        ANTHROPIC_MODEL: "claude-initial-model"
+      }
+    }));
+
+    const srv = await startServer({
+      port: 0,
+      configPath: join(root, "config/config.json"),
+      dshHome,
+      claudeHome,
+      webDist
+    });
+    try {
+      // Enable auto-follow model: "" on claude-code
+      const setAuto = await fetch(srv.url + "/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          actor: { source: "dsh", dshProviderId: "claude-code", model: "" }
+        })
+      });
+      expect(setAuto.status).toBe(200);
+      const initialCfg = (await setAuto.json()) as WorkbenchStateResponse;
+      expect(initialCfg.config.actor).toMatchObject({
+        source: "dsh",
+        dshProviderId: "claude-code",
+        model: "",
+        effectiveModel: "claude-initial-model"
+      });
+
+      // Immediately switch credential & model on disk (<100ms, bypassing old 5s TTL)
+      await writeFile(join(claudeHome, "settings.json"), JSON.stringify({
+        env: {
+          ANTHROPIC_API_KEY: MODELS_KEY,
+          ANTHROPIC_BASE_URL: `${mockBase}/anthropic`,
+          ANTHROPIC_MODEL: "claude-switched-model"
+        }
+      }));
+
+      const refreshedRes = await fetch(srv.url + "/api/config");
+      expect(refreshedRes.status).toBe(200);
+      const refreshedText = await refreshedRes.text();
+      expect(refreshedText).not.toContain(MODELS_KEY);
+      const refreshed = JSON.parse(refreshedText) as WorkbenchStateResponse;
+      expect(refreshed.dshProviders.find((p) => p.providerId === "claude-code")).toMatchObject({
+        baseUrl: `${mockBase}/anthropic`,
+        hasCredential: true
+      });
+      expect(refreshed.dshProviders.find((p) => p.providerId === "claude-code")?.models[0]?.id).toBe(
+        "claude-switched-model"
+      );
+      expect(refreshed.config.actor).toMatchObject({
+        model: "",
+        effectiveModel: "claude-switched-model",
+        baseUrl: `${mockBase}/anthropic`
+      });
+
+      // Query remote /models via DSH/agent provider
+      const dshModelsRes = await fetch(srv.url + "/api/providers/models", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ source: "dsh", dshProviderId: "claude-code" })
+      });
+      expect(dshModelsRes.status).toBe(200);
+      const dshModelsText = await dshModelsRes.text();
+      expect(dshModelsText).not.toContain(MODELS_KEY);
+      expect(JSON.parse(dshModelsText) as RemoteModelListResponse).toMatchObject({
+        ok: true,
+        models: [{ id: "thirdparty-claude-v2", name: "ThirdParty Claude v2" }]
+      });
+
+      // Query remote /models via manual endpoint
+      const manualModelsRes = await fetch(srv.url + "/api/providers/models", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source: "manual",
+          baseUrl: `${mockBase}/v1`,
+          apiKey: MANUAL_KEY,
+          apiStyle: "openai-completions"
+        })
+      });
+      expect(manualModelsRes.status).toBe(200);
+      const manualModelsText = await manualModelsRes.text();
+      expect(manualModelsText).not.toContain(MANUAL_KEY);
+      expect(JSON.parse(manualModelsText) as RemoteModelListResponse).toMatchObject({
+        ok: true,
+        models: [{ id: "relay-r1" }]
+      });
+    } finally {
+      await srv.close();
+      await new Promise<void>((resolve) => mockApi.close(() => resolve()));
+    }
+  });
+
+  it("supports source=acp config roundtrip, model probing, Actor ACP execution, and Narrator customTransport", async () => {
+    const root = await mkdtemp(join(import.meta.dirname, ".state-acp-fx-"));
+    tempRoots.push(root);
+    const repoRoot = join(root, "repo");
+    const webDist = join(root, "web");
+    const dshHome = join(root, "dsh");
+    await Promise.all([
+      mkdir(join(repoRoot, "src"), { recursive: true }),
+      mkdir(webDist, { recursive: true }),
+      mkdir(dshHome, { recursive: true })
+    ]);
+    await writeFile(join(repoRoot, "src", "entry.ts"), "export const entry = 'ok';\n");
+    await writeFile(join(webDist, "index.html"), "<!doctype html><main>Ok</main>");
+
+    const mockAcp = join(root, "mock-acp-srv.mjs");
+    await writeFile(
+      mockAcp,
+      `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  } else if (msg.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: "acp-s1",
+        models: { currentModelId: "mock-acp-1", availableModels: [{ modelId: "mock-acp-1", name: "Mock ACP 1" }] }
+      }
+    });
+  } else if (msg.method === "session/set_model") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { ok: true } });
+  } else if (msg.method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "acp-s1", update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "ACP thinking..." } } }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "acp-s1",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "t1",
+          title: "Read src/entry.ts",
+          kind: "read",
+          status: "completed",
+          rawInput: { path: "src/entry.ts", startLine: 1 },
+          locations: [{ path: "src/entry.ts", line: 1 }],
+          rawOutput: "export const entry = 'ok';"
+        }
+      }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "acp-s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ACP reply from src/entry.ts." } } }
+    });
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { stopReason: "end_turn", usage: { inputTokens: 30, outputTokens: 12, thoughtTokens: 8 } }
+    });
+  }
+});
+`,
+      "utf8"
+    );
+
+    const base: DualModelConfig = {
+      actor: { source: "manual", baseUrl: "", apiKey: "", model: "" },
+      narrator: { source: "manual", baseUrl: "", apiKey: "", model: "", enabled: true, language: "zh" }
+    };
+    const updatedCfg = updateConfig(
+      base,
+      {
+        actor: {
+          source: "acp",
+          acpAgentId: "custom",
+          acpCommand: process.execPath,
+          acpArgs: [mockAcp],
+          acpPermissionMode: "read-only",
+          model: ""
+        },
+        narrator: {
+          enabled: true,
+          source: "acp",
+          acpAgentId: "custom",
+          acpCommand: process.execPath,
+          acpArgs: [mockAcp],
+          model: "mock-acp-1"
+        }
+      },
+      []
+    );
+    expect(updatedCfg.actor.source).toBe("acp");
+    expect(summarizeEndpoint(updatedCfg.actor, [])).toMatchObject({
+      source: "acp",
+      acpAgentId: "custom",
+      acpPermissionMode: "read-only",
+      hasApiKey: true
+    });
+
+    const srv = await startServer({
+      port: 0,
+      configPath: join(root, "config/config.json"),
+      dshHome,
+      webDist
+    });
+    try {
+      const scanRes = await fetch(srv.url + "/api/workspace/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repoRoot })
+      });
+      expect(scanRes.status).toBe(200);
+
+      const cfgRes = (await (await fetch(srv.url + "/api/config")).json()) as WorkbenchStateResponse;
+      expect(cfgRes.acpAgents?.some((a) => a.id === "dsh")).toBe(true);
+      expect(cfgRes.acpAgents?.some((a) => a.id === "claude")).toBe(true);
+      expect(cfgRes.acpAgents?.some((a) => a.id === "codex")).toBe(true);
+      expect(cfgRes.acpAgents?.some((a) => a.id === "antigravity")).toBe(true);
+
+      const probeRes = (await (
+        await fetch(srv.url + "/api/providers/models", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            source: "acp",
+            acpAgentId: "custom",
+            acpCommand: process.execPath,
+            acpArgs: [mockAcp]
+          })
+        })
+      ).json()) as RemoteModelListResponse;
+      expect(probeRes).toMatchObject({
+        ok: true,
+        models: [{ id: "mock-acp-1", name: "Mock ACP 1" }]
+      });
+
+      const saveRes = await fetch(srv.url + "/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          actor: {
+            source: "acp",
+            acpAgentId: "custom",
+            acpCommand: process.execPath,
+            acpArgs: [mockAcp],
+            acpPermissionMode: "read-only",
+            model: "mock-acp-1"
+          },
+          narrator: {
+            enabled: true,
+            source: "acp",
+            acpAgentId: "custom",
+            acpCommand: process.execPath,
+            acpArgs: [mockAcp],
+            model: "mock-acp-1"
+          }
+        })
+      });
+      expect(saveRes.status).toBe(200);
+
+      const runRes = await fetch(srv.url + "/api/tasks/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ task: "Trace src/entry.ts", mode: "acp-agent" })
+      });
+      expect(runRes.status).toBe(202);
+
+      let completed: TourSession | null = null;
+      for (let i = 0; i < 60; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        const stateJson = (await (await fetch(srv.url + "/api/state")).json()) as WorkbenchStateResponse;
+        if (stateJson.session && stateJson.session.status !== "running") {
+          completed = stateJson.session;
+          break;
+        }
+      }
+      expect(completed?.sourceKind).toBe("acp-agent");
+      expect(completed?.status).toBe("completed");
+      expect(completed?.steps.some((s) => s.primaryFile === "src/entry.ts" && s.rawReasoning.includes("ACP thinking"))).toBe(true);
+
+      const chatRes = await fetch(srv.url + "/api/chat/narrator", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: "Summarize entry.ts" })
+      });
+      expect(chatRes.status).toBe(200);
+      const chatJson = (await chatRes.json()) as { assistantMessage?: ChatMessage };
+      expect(chatJson.assistantMessage?.status).toBe("ready");
+      expect(chatJson.assistantMessage?.content).toContain("ACP reply from src/entry.ts.");
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("distills external conversations, hands off to an ACP executor with pinned override, and reuses the pooled ACP session on follow-ups", async () => {
+    const root = await mkdtemp(join(import.meta.dirname, ".state-handoff-fx-"));
+    tempRoots.push(root);
+    const repoRoot = join(root, "repo");
+    const webDist = join(root, "web");
+    const dshHome = join(root, "dsh");
+    await Promise.all([
+      mkdir(join(repoRoot, "src"), { recursive: true }),
+      mkdir(webDist, { recursive: true }),
+      mkdir(dshHome, { recursive: true })
+    ]);
+    await writeFile(join(repoRoot, "src", "entry.ts"), "export const entry = 'ok';\n");
+    await writeFile(join(webDist, "index.html"), "<!doctype html><main>Ok</main>");
+
+    const statefulAcp = join(root, "handoff-acp.mjs");
+    await writeFile(
+      statefulAcp,
+      `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+let sessionNewCount = 0;
+let turnCount = 0;
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  } else if (msg.method === "session/new") {
+    sessionNewCount++;
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "handoff-s-" + sessionNewCount } });
+  } else if (msg.method === "session/prompt") {
+    turnCount++;
+    const sid = msg.params?.sessionId;
+    const text = "turn=" + turnCount + " sid=" + sid + " newCalls=" + sessionNewCount;
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } }
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+rl.on("close", () => process.exit(0));
+`,
+      "utf8"
+    );
+
+    const srv = await startServer({
+      port: 0,
+      configPath: join(root, "config/config.json"),
+      dshHome,
+      webDist
+    });
+    try {
+      const scanRes = await fetch(srv.url + "/api/workspace/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repoRoot })
+      });
+      expect(scanRes.status).toBe(200);
+
+      const distillRes = await fetch(srv.url + "/api/conversations/distill", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fileName: "external.md",
+          useLlm: false,
+          content: [
+            "# 交接 src/entry.ts 重构",
+            "## User",
+            "把 src/entry.ts 的逻辑补全",
+            "## Assistant",
+            "- [x] 已建立 src/entry.ts\n- [ ] 为 src/entry.ts 增加版本号导出"
+          ].join("\n")
+        })
+      });
+      expect(distillRes.status).toBe(200);
+      const { plan } = (await distillRes.json()) as {
+        plan: { title: string; tasks: Array<{ title: string }>; handoffPrompt: string };
+      };
+      expect(plan.title).toContain("src/entry.ts");
+      expect(plan.tasks.some((t) => t.title.includes("版本号导出"))).toBe(true);
+
+      const handoffRes = await fetch(srv.url + "/api/conversations/handoff", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: plan.title,
+          summary: "Imported context summary",
+          prompt: plan.handoffPrompt,
+          mode: "acp-agent",
+          actorOverride: {
+            source: "acp",
+            acpAgentId: "custom",
+            acpCommand: process.execPath,
+            acpArgs: [statefulAcp],
+            acpPermissionMode: "yolo"
+          },
+          persistAsDefault: false
+        })
+      });
+      expect(handoffRes.status).toBe(202);
+
+      let turn1Session: TourSession | null = null;
+      for (let i = 0; i < 60; i++) {
+        await new Promise((r) => setTimeout(r, 80));
+        const st = (await (await fetch(srv.url + "/api/state")).json()) as WorkbenchStateResponse;
+        if (st.session && st.session.status !== "running") {
+          turn1Session = st.session;
+          break;
+        }
+      }
+      expect(turn1Session?.status).toBe("completed");
+      expect(turn1Session?.actorMessages?.some((m) => m.content.includes("turn=1 sid=handoff-s-1 newCalls=1"))).toBe(true);
+
+      // Follow up on same session without setting global default config: should reuse pinned override & pooled session
+      const followRes = await fetch(srv.url + "/api/chat/actor", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: "Continue turn 2", reset: false })
+      });
+      expect(followRes.status).toBe(202);
+
+      let turn2Session: TourSession | null = null;
+      for (let i = 0; i < 60; i++) {
+        await new Promise((r) => setTimeout(r, 80));
+        const st = (await (await fetch(srv.url + "/api/state")).json()) as WorkbenchStateResponse;
+        if (st.session && st.session.status !== "running" && (st.session.steps.length ?? 0) >= 2) {
+          turn2Session = st.session;
+          break;
+        }
+      }
+      expect(turn2Session?.status).toBe("completed");
+      expect(turn2Session?.actorMessages?.some((m) => m.content.includes("turn=2 sid=handoff-s-1 newCalls=1"))).toBe(true);
+    } finally {
+      await srv.close();
+    }
   });
 });
