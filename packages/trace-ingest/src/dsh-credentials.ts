@@ -61,6 +61,29 @@ const SOURCE_LABELS: Record<ProviderSourceKind, string> = {
   preset: "内置预设"
 };
 
+const KNOWN_DSH_PROVIDER_BASE_URLS: Record<string, string> = {
+  "zai-coding-cn": "https://open.bigmodel.cn/api/coding/paas/v4"
+};
+
+const CODEX_AUTH_SECRET_KEY =
+  /(?:^|[_-])(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|token|secret|password|credential|key)$/i;
+
+function collectCodexAuthSecrets(auth: Data, target: Set<string>): void {
+  for (const [key, val] of Object.entries(auth)) {
+    if (typeof val === "string") {
+      const trimmed = val.trim();
+      if (trimmed && CODEX_AUTH_SECRET_KEY.test(key)) {
+        target.add(trimmed);
+      }
+    }
+  }
+  const tokens = object(auth.tokens);
+  for (const tokenKey of ["access_token", "refresh_token", "id_token"] as const) {
+    const trimmed = str(tokens[tokenKey]);
+    if (trimmed) target.add(trimmed);
+  }
+}
+
 export function getDshHome(): string {
   return process.env.DSH_HOME ?? join(homedir(), ".dsh");
 }
@@ -583,9 +606,7 @@ async function load(homesInput?: string | ProviderDiscoveryHomes) {
       readJson(join(homes.codexHome, "auth.json")),
       readFile(join(homes.codexHome, "config.toml"), "utf8").catch(() => "")
     ]);
-    for (const val of Object.values(auth)) {
-      if (typeof val === "string" && val.trim()) directSecrets.add(val.trim());
-    }
+    collectCodexAuthSecrets(auth, directSecrets);
     const authKey = str(auth.OPENAI_API_KEY);
     const { topLevel, providers: codexProviders, providerHeaders, profiles: codexProfiles } = parseCodexToml(rawToml);
     const activeProfileName = str(topLevel.profile);
@@ -878,7 +899,7 @@ async function load(homesInput?: string | ProviderDiscoveryHomes) {
           providers.set(id, {
             displayName: str(raw.displayName ?? raw.name) || previous?.displayName || id,
             apiStyle: style,
-            baseUrl: str(raw.baseUrl ?? raw.baseURL) || previous?.baseUrl || "",
+            baseUrl: str(raw.baseUrl ?? raw.baseURL) || previous?.baseUrl || KNOWN_DSH_PROVIDER_BASE_URLS[id] || "",
             apiKeyEnv: keyRef,
             keyRef,
             literalKey:
@@ -987,21 +1008,23 @@ export async function discoverProviders(homes?: string | ProviderDiscoveryHomes)
     for (const secret of sorted) value = value.replaceAll(secret, "[redacted]");
     return value;
   };
-  return [...providers].map(([providerId, provider]) => {
-    const sourceKind = resolveSourceKind(provider);
-    return {
-      providerId: safe(providerId),
-      displayName: safe(provider.displayName),
-      apiStyle: provider.apiStyle,
-      baseUrl: safe(provider.baseUrl),
-      apiKeyEnv: safe(provider.apiKeyEnv),
-      hasCredential: Boolean(apiKey(provider)),
-      hasCustomHeaders: Object.keys(provider.headers).length > 0,
-      sourceKind,
-      sourceLabel: SOURCE_LABELS[sourceKind],
-      models: provider.models.map((model) => ({ ...model, id: safe(model.id), name: safe(model.name) }))
-    };
-  });
+  return [...providers]
+    .filter(([, provider]) => Boolean(provider.baseUrl))
+    .map(([providerId, provider]) => {
+      const sourceKind = resolveSourceKind(provider);
+      return {
+        providerId: safe(providerId),
+        displayName: safe(provider.displayName),
+        apiStyle: provider.apiStyle,
+        baseUrl: safe(provider.baseUrl),
+        apiKeyEnv: safe(provider.apiKeyEnv),
+        hasCredential: Boolean(provider.baseUrl && apiKey(provider)),
+        hasCustomHeaders: Object.keys(provider.headers).length > 0,
+        sourceKind,
+        sourceLabel: SOURCE_LABELS[sourceKind],
+        models: provider.models.map((model) => ({ ...model, id: safe(model.id), name: safe(model.name) }))
+      };
+    });
 }
 
 export async function discoverDshProviders(dshHome = getDshHome()): Promise<DshProviderPreset[]> {

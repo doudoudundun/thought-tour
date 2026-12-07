@@ -73,6 +73,11 @@ function loopback(hostname: string): boolean {
   return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
 }
 
+function wantsForceRefresh(url: URL): boolean {
+  const value = url.searchParams.get("refresh");
+  return value === "1" || value === "true";
+}
+
 function requestAllowed(req: IncomingMessage): boolean {
   try {
     const host = req.headers.host;
@@ -351,7 +356,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
     }
     if (method === "GET" && path === "/api/health") return json(200, { ok: true });
     if (method === "GET" && path === "/api/state") {
-      await Promise.all([state.refreshProviders(true), state.refreshSkills()]);
+      await Promise.all([state.refreshProviders(wantsForceRefresh(url)), state.refreshSkills()]);
       return json(200, state.snapshot());
     }
     if (method === "GET" && path === "/api/skills") {
@@ -388,7 +393,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       if (method === "POST") {
         const body = await readJson(req);
         await state.update(body.config ?? body);
-      } else if (method === "GET") await state.refreshProviders(true);
+      } else if (method === "GET") await state.refreshProviders(wantsForceRefresh(url));
       else throw new InputError("Method not allowed", 405);
       return json(200, state.configResponse());
     }

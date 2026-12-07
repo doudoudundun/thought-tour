@@ -487,16 +487,13 @@ async function pickWindowsDirectory(
   );
 }
 
-async function pickMacDirectory(
-  env: NodeJS.ProcessEnv,
-  timeoutMs: number,
-  signal?: AbortSignal
-): Promise<PickDirectoryResult> {
-  const script = `
+export function buildMacPickerScript(): string {
+  return `
 set initialDir to system attribute "THOUGHT_TOUR_PICKER_INITIAL_DIR"
 set dialogTitle to system attribute "THOUGHT_TOUR_PICKER_TITLE"
 if dialogTitle is "" then set dialogTitle to "${DEFAULT_TITLE}"
 try
+  activate
   if initialDir is not "" then
     try
       set chosenFolder to choose folder with prompt dialogTitle default location (POSIX file initialDir)
@@ -513,6 +510,14 @@ on error errMsg number errNum
   error errMsg number errNum
 end try
 `;
+}
+
+async function pickMacDirectory(
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<PickDirectoryResult> {
+  const script = buildMacPickerScript();
   let output: CommandOutput;
   try {
     output = await runPickerCommand("osascript", ["-e", script], env, timeoutMs, signal);

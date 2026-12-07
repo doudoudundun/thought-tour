@@ -631,6 +631,63 @@ describe("Multi-agent sessions & provider discovery", () => {
     });
   });
 
+  it("extracts only secret keys/tokens from Codex OAuth auth.json without over-redacting metadata like chatgpt", async () => {
+    stubEmptyProviderEnvs();
+    const root = await fixture();
+    const codexHome = join(root, "codex-oauth");
+    await mkdir(codexHome, { recursive: true });
+    await writeFile(
+      join(codexHome, "auth.json"),
+      JSON.stringify({
+        auth_mode: "chatgpt",
+        OPENAI_API_KEY: null,
+        last_refresh: "2026-12-07T00:00:00.000Z",
+        tokens: {
+          id_token: "fixture-id-tok",
+          access_token: "fixture-access-tok",
+          refresh_token: "fixture-refresh-tok",
+          account_id: "acct-uuid-1234",
+          login_owner_id: "owner-1234",
+          oauth_provenance: {
+            issuer: "https://auth.openai.com",
+            client_id: "app-client-id"
+          }
+        }
+      })
+    );
+    await writeFile(
+      join(codexHome, "config.toml"),
+      [
+        "[model_providers.openai_http]",
+        'name = "OpenAI ChatGPT"',
+        'base_url = "https://chatgpt.com/backend-api/codex"',
+        'wire_api = "responses"'
+      ].join("\n")
+    );
+
+    const homes = { codexHome };
+    const redactions = await getProviderRedactions(homes);
+    expect(redactions).toEqual(
+      expect.arrayContaining(["fixture-id-tok", "fixture-access-tok", "fixture-refresh-tok"])
+    );
+    for (const nonSecret of [
+      "chatgpt",
+      "2026-12-07T00:00:00.000Z",
+      "acct-uuid-1234",
+      "owner-1234",
+      "https://auth.openai.com",
+      "app-client-id"
+    ]) {
+      expect(redactions).not.toContain(nonSecret);
+    }
+
+    const providers = await discoverProviders(homes);
+    expect(providers.find((p) => p.providerId === "openai_http")).toMatchObject({
+      baseUrl: "https://chatgpt.com/backend-api/codex",
+      hasCredential: false
+    });
+  });
+
   it("tails Claude Code and Codex JSONL logs incrementally by byte offset across partial lines and truncation", async () => {
     const root = await fixture();
     const repo = await createRepo(root);

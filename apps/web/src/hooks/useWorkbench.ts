@@ -1028,7 +1028,7 @@ export function useWorkbench() {
         config: DualModelConfigSummary;
         dshProviders: DshProviderPreset[];
         acpAgents?: AcpAgentPreset[];
-      }>("/api/config");
+      }>("/api/config?refresh=1");
       setConfig(res.config);
       setDshProviders(res.dshProviders ?? []);
       setAcpAgents(res.acpAgents ?? []);

@@ -214,7 +214,14 @@ describe("ThoughtTour server", () => {
       expect(await credentialStatus()).toBe(true);
       await rm(credentials);
       expect(await credentialStatus()).toBe(true);
+      const forcedJson = await (await get("/api/config?refresh=1")).json() as WorkbenchStateResponse;
+      expect(forcedJson.dshProviders.find(({ providerId }) => providerId === "deepseek")?.hasCredential).toBe(false);
+      await writeFile(credentials, "refs:\n  DEEPSEEK_API_KEY: " + DSH_FIXTURE + "\n");
+      expect(await credentialStatus()).toBe(false);
       expect((await post("/api/config", { narrator: { enabled: false } })).status).toBe(200);
+      expect(await credentialStatus()).toBe(true);
+      await rm(credentials);
+      expect((await post("/api/config", { narrator: { enabled: true } })).status).toBe(200);
       expect(await credentialStatus()).toBe(false);
     } finally {
       clock.mockRestore();

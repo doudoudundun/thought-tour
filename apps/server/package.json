@@ -10,7 +10,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "dev": "tsx watch src/cli.ts open . --no-browser",
+    "dev": "tsx watch src/cli.ts open . --no-browser --dev",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
   },

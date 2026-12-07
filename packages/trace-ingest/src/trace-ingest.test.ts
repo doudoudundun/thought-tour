@@ -10,7 +10,7 @@ import { scanCodeGraph } from "@thought-tour/code-graph";
 import {
   compactActorHistory,
   decodeZstdFrames, discoverDshProviders, discoverDshSessions, DshSessionWatcher, extractReasoningAndText,
-  getDefaultDshConfig, parseDshSessionFile, readSessionText, resolveDshEndpoint, runLocalGuidedTask, runOpenCotTask
+  getDefaultDshConfig, getDshRedactions, parseDshSessionFile, readSessionText, resolveDshEndpoint, runLocalGuidedTask, runOpenCotTask
 } from "./index.js";
 import { listWorkspaceFiles, makeStep, observeTool } from "./repository-tools.js";
 
@@ -119,6 +119,49 @@ describe("DSH compression and providers", () => {
     expect((await getDefaultDshConfig(fallback)).actor.source).toBe("manual");
     await writeFile(join(fallback, ".credentials.yaml"), "refs:\n  DEEPSEEK_API_KEY: " + KEY + "\n");
     expect((await getDefaultDshConfig(fallback)).actor).toMatchObject({ source: "dsh", dshProviderId: "deepseek" });
+  });
+
+  it("backfills known DSH baseUrl like zai-coding-cn and hides providers still missing baseUrl while keeping redactions", async () => {
+    const root = await fixture();
+    for (const envName of [
+      "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY",
+      "GOOGLE_API_KEY", "DASHSCOPE_API_KEY", "MOONSHOT_API_KEY", "SILICONFLOW_API_KEY", "OLLAMA_API_KEY",
+      "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ZAI_CODING_CN_API_KEY"
+    ]) {
+      vi.stubEnv(envName, "");
+    }
+    const zaiKey = "fixture-zai-key-123";
+    const missingUrlKey = "fixture-missing-url-key-456";
+    await writeFile(
+      join(root, ".credentials.yaml"),
+      `refs:\n  ZAI_CODING_CN_API_KEY: ${zaiKey}\n  MISSING_URL_KEY: ${missingUrlKey}\n`
+    );
+    await mkdir(join(root, "profiles/acp"), { recursive: true });
+    await writeFile(
+      join(root, "profiles/acp/cordis.patch.yml"),
+      [
+        "- id: llm-pi-ai",
+        "  config:",
+        "    providers:",
+        "      zai-coding-cn:",
+        "        apiKeyEnv: ZAI_CODING_CN_API_KEY",
+        "        models:",
+        "          - id: glm-5.4",
+        "      missing-url-provider:",
+        "        apiKeyEnv: MISSING_URL_KEY",
+        "        models:",
+        "          - id: some-model"
+      ].join("\n")
+    );
+
+    const providers = await discoverDshProviders(root);
+    expect(providers.find((p) => p.providerId === "zai-coding-cn")).toMatchObject({
+      baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4",
+      hasCredential: true
+    });
+    expect(providers.find((p) => p.providerId === "missing-url-provider")).toBeUndefined();
+    expect(await resolveDshEndpoint("missing-url-provider", undefined, root)).toBeNull();
+    expect(await getDshRedactions(root)).toEqual(expect.arrayContaining([zaiKey, missingUrlKey]));
   });
 });
 

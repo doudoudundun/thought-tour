@@ -1,7 +1,8 @@
 import { EventEmitter, once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import {
@@ -19,10 +20,12 @@ import {
   type WorkbenchStateResponse
 } from "@thought-tour/shared";
 import { ChatStreamBuffer } from "./chat-stream.js";
+import { parseCli } from "./cli-options.js";
 import { InputError, summarizeEndpoint, updateConfig } from "./config-store.js";
 import { buildNarratorInput } from "./narration-scheduler.js";
 import { SecretVault } from "./secrets.js";
 import { startServer } from "./server.js";
+import { WorkbenchState } from "./state.js";
 import { SessionTelemetryTracker } from "./telemetry-store.js";
 import { WsClientHub } from "./ws-hub.js";
 
@@ -532,7 +535,7 @@ describe("Server decomposed service modules", () => {
         effectiveModel: "claude-initial-model"
       });
 
-      // Immediately switch credential & model on disk (<100ms, bypassing old 5s TTL)
+      // Immediately switch credential & model on disk (<100ms, explicitly bypassing 5s TTL with ?refresh=1)
       await writeFile(join(claudeHome, "settings.json"), JSON.stringify({
         env: {
           ANTHROPIC_API_KEY: MODELS_KEY,
@@ -541,7 +544,7 @@ describe("Server decomposed service modules", () => {
         }
       }));
 
-      const refreshedRes = await fetch(srv.url + "/api/config");
+      const refreshedRes = await fetch(srv.url + "/api/config?refresh=1");
       expect(refreshedRes.status).toBe(200);
       const refreshedText = await refreshedRes.text();
       expect(refreshedText).not.toContain(MODELS_KEY);
@@ -940,5 +943,62 @@ rl.on("close", () => process.exit(0));
     } finally {
       await srv.close();
     }
+  });
+
+  it("isolates Dev vs Stable runtime defaults via parseCli and THOUGHT_TOUR_HOME", async () => {
+    expect(parseCli(["--no-browser", "--no-scan"], {})).toMatchObject({
+      port: 4318,
+      browser: false,
+      repoRoot: undefined
+    });
+    expect(parseCli(["--no-browser", "--no-scan"], {}).configPath).toBeUndefined();
+
+    expect(parseCli(["open", ".", "--no-browser", "--dev"], {})).toMatchObject({
+      port: 4319,
+      browser: false,
+      configPath: join(homedir(), ".thought-tour-dev", "config.json")
+    });
+
+    expect(
+      parseCli(["open", ".", "--port", "4400", "--home", "/tmp/custom-tt-home"], {
+        THOUGHT_TOUR_DEV: "1",
+        THOUGHT_TOUR_PORT: "4500",
+        THOUGHT_TOUR_HOME: "/tmp/env-tt-home"
+      })
+    ).toMatchObject({
+      port: 4400,
+      configPath: join(resolve("/tmp/custom-tt-home"), "config.json")
+    });
+
+    expect(
+      parseCli(["--no-scan"], {
+        THOUGHT_TOUR_PORT: "4500",
+        THOUGHT_TOUR_HOME: "/tmp/env-tt-home"
+      })
+    ).toMatchObject({
+      port: 4500,
+      configPath: join(resolve("/tmp/env-tt-home"), "config.json")
+    });
+
+    const root = await mkdtemp(join(import.meta.dirname, ".state-home-"));
+    tempRoots.push(root);
+    const customHome = join(root, "dev-home");
+    vi.stubEnv("THOUGHT_TOUR_HOME", customHome);
+    const state = await WorkbenchState.create({ dshHome: join(root, "none-dsh") });
+    await state.update({ narrator: { enabled: false } });
+    expect((await stat(join(customHome, "config.json"))).isFile()).toBe(true);
+    await state.newSession(
+      {
+        title: "Home test",
+        task: "Check sessions dir",
+        repoRoot: root,
+        sourceKind: "open-cot-api",
+        status: "completed"
+      },
+      [makeStep()]
+    );
+    await state.listSavedSessions();
+    expect((await stat(join(customHome, "sessions"))).isDirectory()).toBe(true);
+    await state.close();
   });
 });

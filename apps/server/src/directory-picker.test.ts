@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   browseLocalDirectory,
+  buildMacPickerScript,
   buildWindowsPickerScript,
   DirectoryPickerError,
   encodePowerShellCommand,
@@ -83,6 +84,14 @@ describe("directory-picker", () => {
     expect(script).toContain(PICKER_RESULT_PREFIX);
     expect(script).toContain(PICKER_CANCELLED_MARKER);
     expect(script).toContain(PICKER_UNSUPPORTED_PREFIX);
+  });
+
+  it("builds macOS AppleScript picker with foreground activate and cancel marker", () => {
+    const script = buildMacPickerScript();
+    expect(script).toContain("activate");
+    expect(script).toContain("choose folder");
+    expect(script).toContain(PICKER_CANCELLED_MARKER);
+    expect(script).toContain("THOUGHT_TOUR_PICKER_INITIAL_DIR");
   });
 
   it("browseLocalDirectory lists subdirectories, detects repo hints, toggles hidden dirs, and validates path", async () => {

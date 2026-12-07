@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 import {
@@ -184,7 +184,9 @@ export class WorkbenchState {
   }
 
   static async create(options: StateOptions = {}): Promise<WorkbenchState> {
-    const path = options.configPath ?? join(homedir(), ".thought-tour", "config.json");
+    const envHome = process.env.THOUGHT_TOUR_HOME?.trim();
+    const defaultHome = envHome ? resolve(envHome) : join(homedir(), ".thought-tour");
+    const path = options.configPath ?? join(defaultHome, "config.json");
     const hasExplicitHomes =
       options.dshHome !== undefined ||
       options.claudeHome !== undefined ||
