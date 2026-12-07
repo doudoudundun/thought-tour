@@ -8,7 +8,7 @@ import {
   generateHeuristicSessionDossier, generateLlmNarratorNote, loadDissectionSkills, parseNarratorJson, resolveDissectionSkill,
   synthesizeSessionDossier, type NarratorInput, type NarratorLlmConfig, type NarratorNextStepContext
 } from "./index.js";
-import { requestNarratorText } from "./model.js";
+import { requestNarratorText, requestNarratorToolTurn } from "./model.js";
 
 const input: NarratorInput = {
   task: "Understand the store", stepIndex: 0, phase: "read", actionKind: "read",
@@ -598,5 +598,113 @@ describe("dissection skills and session intent", () => {
     }
     const totalEdits = dossier.phases.reduce((sum, ph) => sum + (ph.editCount ?? 0), 0);
     expect(totalEdits).toBe(15);
+  });
+
+  it("supports anthropic-messages for requestNarratorText and requestNarratorToolTurn", async () => {
+    const anthropicConfig: NarratorLlmConfig = {
+      ...config,
+      baseUrl: "https://anthropic.invalid",
+      apiStyle: "anthropic-messages",
+      reasoningEffort: "medium"
+    };
+
+    const sseEvents = [
+      { type: "message_start", message: { usage: { input_tokens: 40, cache_read_input_tokens: 15 } } },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "<think>hidden</think>Vis" } },
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ible" } },
+      { type: "message_delta", usage: { output_tokens: 8 } },
+      { type: "message_stop" }
+    ];
+    const sseBytes = Buffer.from(sseEvents.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(""));
+
+    const seenRequests: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(async (url: unknown, init?: RequestInit) => {
+        seenRequests.push({
+          url: String(url),
+          headers: Object.fromEntries(new Headers(init?.headers).entries()),
+          body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>
+        });
+        return new Response(sseBytes, { headers: { "Content-Type": "text/event-stream; charset=utf-8" } });
+      })
+      .mockImplementationOnce(async (url: unknown, init?: RequestInit) => {
+        seenRequests.push({
+          url: String(url),
+          headers: Object.fromEntries(new Headers(init?.headers).entries()),
+          body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>
+        });
+        return new Response(JSON.stringify({
+          content: [
+            { type: "thinking", thinking: "Need step 0", signature: "sig_n1" },
+            { type: "tool_use", id: "toolu_n1", name: "inspect_step", input: { stepIndex: 0 } }
+          ],
+          usage: { input_tokens: 60, output_tokens: 20 }
+        }), { headers: { "Content-Type": "application/json" } });
+      })
+      .mockImplementationOnce(async (url: unknown, init?: RequestInit) => {
+        seenRequests.push({
+          url: String(url),
+          headers: Object.fromEntries(new Headers(init?.headers).entries()),
+          body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>
+        });
+        return new Response(JSON.stringify({
+          content: [{ type: "text", text: "Step 0 reads store.ts." }],
+          usage: { input_tokens: 90, output_tokens: 10 }
+        }), { headers: { "Content-Type": "application/json" } });
+      });
+
+    vi.stubGlobal("fetch", fetchMock);
+
+    const streamed: string[] = [];
+    const textReply = await requestNarratorText(
+      anthropicConfig,
+      [
+        { role: "system", content: "Be concise." },
+        { role: "user", content: "Summarize." }
+      ],
+      undefined,
+      (delta) => streamed.push(delta)
+    );
+    expect(textReply).toBe("Visible");
+    expect(streamed.join("")).toBe("Visible");
+    expect(seenRequests[0].url).toBe("https://anthropic.invalid/v1/messages");
+    expect(seenRequests[0].headers["anthropic-version"]).toBe("2023-06-01");
+    expect(seenRequests[0].headers["x-api-key"]).toBe("fixture");
+    expect(seenRequests[0].body).toMatchObject({
+      system: "Be concise.",
+      thinking: { type: "enabled", budget_tokens: 4096 },
+      max_tokens: 8192
+    });
+
+    const toolSpec = [{
+      name: "inspect_step",
+      description: "Inspect one step",
+      parameters: { type: "object", properties: { stepIndex: { type: "integer" } } }
+    }];
+    const conv: Array<Record<string, unknown>> = [
+      { role: "system", content: "Forensic assistant" },
+      { role: "user", content: "What does step 0 do?" }
+    ];
+    const turn1 = await requestNarratorToolTurn(anthropicConfig, conv, toolSpec);
+    expect(turn1?.toolCalls).toEqual([{ id: "toolu_n1", name: "inspect_step", argumentsText: '{"stepIndex":0}' }]);
+    expect(turn1?.assistantMessage._anthropicThinkingBlocks).toEqual([
+      { type: "thinking", thinking: "Need step 0", signature: "sig_n1" }
+    ]);
+
+    conv.push(turn1!.assistantMessage, { role: "tool", tool_call_id: "toolu_n1", content: "Read store.ts" });
+    const turn2 = await requestNarratorToolTurn(anthropicConfig, conv, toolSpec);
+    expect(turn2?.text).toBe("Step 0 reads store.ts.");
+    const sentMsgs = seenRequests[2].body.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+    expect(sentMsgs.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+    expect(sentMsgs[1].content).toEqual(
+      expect.arrayContaining([
+        { type: "thinking", thinking: "Need step 0", signature: "sig_n1" },
+        { type: "tool_use", id: "toolu_n1", name: "inspect_step", input: { stepIndex: 0 } }
+      ])
+    );
+    expect(sentMsgs[2].content).toEqual([
+      { type: "tool_result", tool_use_id: "toolu_n1", content: "Read store.ts" }
+    ]);
   });
 });

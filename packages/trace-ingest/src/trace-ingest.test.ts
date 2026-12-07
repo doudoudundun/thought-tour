@@ -84,7 +84,8 @@ describe("DSH compression and providers", () => {
     const root = await fixture();
     for (const envName of [
       "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY",
-      "GOOGLE_API_KEY", "DASHSCOPE_API_KEY", "MOONSHOT_API_KEY", "SILICONFLOW_API_KEY", "OLLAMA_API_KEY"
+      "GOOGLE_API_KEY", "DASHSCOPE_API_KEY", "MOONSHOT_API_KEY", "SILICONFLOW_API_KEY", "OLLAMA_API_KEY",
+      "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "GOOGLE_GEMINI_BASE_URL"
     ]) {
       vi.stubEnv(envName, "");
     }
@@ -652,5 +653,154 @@ describe("read-only repository tools", () => {
     expect(String(compactedResp[0].output)).toContain("[Compacted earlier tool output");
     expect(compactedResp[0].call_id).toBe("resp_0");
     expect(compactedResp[7].output).toBe(responsesHistory[7].output);
+  });
+
+  it("executes Open-CoT multi-turn Anthropic Messages SSE streams with thinking round-trip and HTTP 400 fallback", async () => {
+    const repo = await sourceFixture(await fixture());
+    const requests: Array<{ url: string; headers: Record<string, string | string[] | undefined>; body: Record<string, unknown> }> = [];
+    const ssePayloads = [
+      [
+        { type: "message_start", message: { usage: { input_tokens: 100, cache_read_input_tokens: 40, cache_creation_input_tokens: 10 } } },
+        { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Check " } },
+        { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "loader" } },
+        { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "sig_123" } },
+        { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_1", name: "read_file", input: {} } },
+        { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '{"path":' } },
+        { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: '"loader.ts"}' } },
+        { type: "message_delta", usage: { output_tokens: 25 } },
+        { type: "message_stop" }
+      ],
+      [
+        { type: "message_start", message: { usage: { input_tokens: 180, cache_read_input_tokens: 120 } } },
+        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Verified " } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "load()" } },
+        { type: "message_delta", usage: { output_tokens: 12 } },
+        { type: "message_stop" }
+      ]
+    ];
+
+    let turnIdx = 0;
+    const server = createServer(async (request, response) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of request) chunks.push(chunk);
+      requests.push({
+        url: request.url ?? "",
+        headers: request.headers,
+        body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>
+      });
+      const events = ssePayloads[turnIdx++] ?? [];
+      response.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" });
+      for (const evt of events) {
+        response.write(`event: ${String((evt as { type: string }).type)}\ndata: ${JSON.stringify(evt)}\n\n`);
+      }
+      response.end();
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const addr = server.address();
+      if (!addr || typeof addr === "string") throw new Error("Server failed to bind");
+      const baseUrl = `http://127.0.0.1:${addr.port}/anthropic`;
+      const reasoning: string[] = [];
+      const visible: string[] = [];
+      const telemetry: Array<{ apiStyle?: string; promptTokens: number; cachedTokens: number; completionTokens: number }> = [];
+
+      const steps = await runOpenCotTask({
+        repoRoot: repo,
+        task: "Inspect load()",
+        onStep: () => undefined,
+        endpoint: {
+          baseUrl,
+          apiKey: KEY,
+          model: "claude-sonnet-4-6",
+          apiStyle: "anthropic-messages",
+          reasoningEffort: "medium"
+        },
+        onDelta: ({ reasoningDelta, textDelta }) => {
+          if (reasoningDelta) reasoning.push(reasoningDelta);
+          if (textDelta) visible.push(textDelta);
+        },
+        onTelemetry: (entry) => telemetry.push(entry)
+      });
+
+      expect(reasoning.join("")).toBe("Check loader");
+      expect(visible.join("")).toBe("Verified load()");
+      expect(steps).toMatchObject([
+        { toolName: "read_file", primaryFile: "loader.ts", rawReasoning: "Check loader" },
+        { assistantText: "Verified load()", actionKind: "summary" }
+      ]);
+
+      expect(requests[0].url).toBe("/anthropic/v1/messages");
+      expect(requests[0].headers["anthropic-version"]).toBe("2023-06-01");
+      expect(requests[0].headers["x-api-key"]).toBe(KEY);
+      expect(requests[0].body).toMatchObject({
+        model: "claude-sonnet-4-6",
+        max_tokens: 8192,
+        thinking: { type: "enabled", budget_tokens: 4096 },
+        stream: true
+      });
+      expect(typeof requests[0].body.system).toBe("string");
+      expect(Array.isArray(requests[0].body.tools)).toBe(true);
+      expect((requests[0].body.tools as Array<{ input_schema?: unknown }>)[0]?.input_schema).toBeDefined();
+
+      const secondMessages = requests[1].body.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+      expect(secondMessages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+      expect(secondMessages[1].content).toEqual(
+        expect.arrayContaining([
+          { type: "thinking", thinking: "Check loader", signature: "sig_123" },
+          { type: "tool_use", id: "toolu_1", name: "read_file", input: { path: "loader.ts" } }
+        ])
+      );
+      expect(secondMessages[2].content[0]).toMatchObject({
+        type: "tool_result",
+        tool_use_id: "toolu_1"
+      });
+
+      expect(telemetry[0]).toMatchObject({
+        apiStyle: "anthropic-messages",
+        promptTokens: 150,
+        cachedTokens: 40,
+        completionTokens: 25
+      });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    // HTTP 400 fallback without thinking + Bearer Authorization pass-through without x-api-key
+    const fallbackCalls: Array<{ headers: Record<string, string>; body: Record<string, unknown> }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const hdrs = Object.fromEntries(new Headers(init?.headers).entries());
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      fallbackCalls.push({ headers: hdrs, body });
+      if (body.thinking) {
+        return new Response(JSON.stringify({ error: { message: "thinking unsupported" } }), { status: 400 });
+      }
+      return new Response(JSON.stringify({
+        content: [{ type: "text", text: "Done without thinking." }],
+        usage: { input_tokens: 20, output_tokens: 5 }
+      }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+
+    const fallbackSteps = await runOpenCotTask({
+      repoRoot: repo,
+      task: "Quick check",
+      onStep: () => undefined,
+      endpoint: {
+        baseUrl: "https://anthropic-relay.invalid/v1",
+        apiKey: KEY,
+        model: "claude-sonnet-4-6",
+        apiStyle: "anthropic-messages",
+        headers: { authorization: `Bearer ${KEY}` },
+        reasoningEffort: "high"
+      }
+    });
+    expect(fallbackCalls).toHaveLength(2);
+    expect(fallbackCalls[0].body.thinking).toEqual({ type: "enabled", budget_tokens: 8192 });
+    expect(fallbackCalls[1].body.thinking).toBeUndefined();
+    expect(fallbackCalls[0].headers["x-api-key"]).toBeUndefined();
+    expect(fallbackCalls[0].headers.authorization).toBe(`Bearer ${KEY}`);
+    expect(fallbackSteps[0].assistantText).toBe("Done without thinking.");
   });
 });

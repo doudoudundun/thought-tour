@@ -388,7 +388,7 @@ export async function answerNarratorQuestion(
   ];
 
   // Preserve lightweight 1-shot legacy behavior when neither graph nor full trace is passed.
-  if (!isAgentic) {
+  if (!isAgentic || config.customTransport) {
     try {
       const meta = await requestNarratorWithMeta(
         config,

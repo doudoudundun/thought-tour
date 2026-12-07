@@ -245,11 +245,13 @@ export type LlmCallRole =
   | "narrator_dossier"
   | "narrator_chat";
 
+export type ModelApiStyle = "openai-completions" | "openai-responses" | "anthropic-messages";
+
 export interface LlmCallTelemetry {
   id: string;
   role: LlmCallRole;
   model: string;
-  apiStyle?: "openai-completions" | "openai-responses";
+  apiStyle?: ModelApiStyle | "acp";
   timestamp: string;
   latencyMs: number;
   ttftMs?: number;
@@ -473,7 +475,7 @@ export interface TourStep {
 
 export type AgentSourceId = "dsh" | "claude-code" | "codex" | "gemini-cli";
 
-export type ProviderSourceKind = "dsh" | "codex" | "env" | "preset";
+export type ProviderSourceKind = "dsh" | "claude-code" | "codex" | "gemini-cli" | "env" | "preset";
 
 export type TourSourceKind =
   | "dsh-replay"
@@ -481,7 +483,8 @@ export type TourSourceKind =
   | "agent-replay"
   | "agent-live"
   | "open-cot-api"
-  | "local-guided";
+  | "local-guided"
+  | "acp-agent";
 
 export type TourSessionStatus =
   | "idle"
@@ -715,7 +718,7 @@ export interface DshModelOption {
 export interface DshProviderPreset {
   providerId: string;
   displayName: string;
-  apiStyle: "openai-completions" | "openai-responses";
+  apiStyle: ModelApiStyle;
   baseUrl: string;
   apiKeyEnv: string;
   hasCredential: boolean;
@@ -727,9 +730,34 @@ export interface DshProviderPreset {
 
 export type ModelProviderPreset = DshProviderPreset;
 
+export type AcpTransportKind = "acp-stdio" | "claude-stream-json" | "codex-exec-jsonl";
+
+export type AcpPermissionMode = "read-only" | "approve-reads" | "yolo";
+
+export interface AcpAgentPreset {
+  id: string;
+  name: string;
+  vendor: string;
+  description: string;
+  command: string;
+  args: string[];
+  resolvedCommand?: string;
+  available: boolean;
+  transport: AcpTransportKind;
+  t3ProviderId?: string;
+  supportsCot: boolean;
+  cotNote?: string;
+  models?: DshModelOption[];
+}
+
 export interface ModelEndpointConfig {
-  source: "dsh" | "manual";
+  source: "dsh" | "manual" | "acp";
   dshProviderId?: string;
+  acpAgentId?: string;
+  acpCommand?: string;
+  acpArgs?: string[];
+  acpPermissionMode?: AcpPermissionMode;
+  apiStyle?: ModelApiStyle;
   baseUrl: string;
   apiKey: string;
   model: string;
@@ -746,14 +774,28 @@ export interface DualModelConfig {
 }
 
 export interface ModelEndpointConfigSummary {
-  source: "dsh" | "manual";
+  source: "dsh" | "manual" | "acp";
   dshProviderId?: string;
   dshProviderName?: string;
+  acpAgentId?: string;
+  acpAgentName?: string;
+  acpCommand?: string;
+  acpArgs?: string[];
+  acpPermissionMode?: AcpPermissionMode;
+  apiStyle?: ModelApiStyle;
   baseUrl: string;
   model: string;
+  effectiveModel?: string;
   hasApiKey: boolean;
   maskedApiKey: string;
   reasoningEffort?: ReasoningEffort;
+}
+
+export interface RemoteModelListResponse {
+  ok: boolean;
+  models: DshModelOption[];
+  endpointUrl?: string;
+  error?: string;
 }
 
 export interface DualModelConfigSummary {
@@ -788,6 +830,7 @@ export interface WorkbenchStateResponse {
   session: TourSession | null;
   config: DualModelConfigSummary;
   dshProviders: DshProviderPreset[];
+  acpAgents?: AcpAgentPreset[];
   clients: ClientsStatus;
   skills?: DissectionSkillSummary[];
 }
@@ -814,6 +857,27 @@ export interface WorkspaceFileEntry {
 export interface WorkspaceFilesResponse {
   repoRoot: string;
   files: WorkspaceFileEntry[];
+  truncated: boolean;
+}
+
+export interface WorkspacePickResponse {
+  path: string | null;
+  canceled: boolean;
+}
+
+export interface WorkspaceDirectoryEntry {
+  name: string;
+  path: string;
+  isGitRepo?: boolean;
+  projectKind?: "node" | "python" | "go" | "rust" | "java";
+}
+
+export interface WorkspaceBrowseResponse {
+  currentDir: string;
+  parentDir: string | null;
+  homeDir: string;
+  roots: string[];
+  entries: WorkspaceDirectoryEntry[];
   truncated: boolean;
 }
 
@@ -915,3 +979,54 @@ export type ClientWsCommand =
       startLine?: number;
       endLine?: number;
     };
+
+export type ConversationFileFormat =
+  | "markdown"
+  | "jsonl-claude"
+  | "jsonl-codex"
+  | "jsonl-dsh"
+  | "json-chat"
+  | "plain-text";
+
+export interface ImportedConversationMessage {
+  role: "user" | "assistant" | "system";
+  content: string;
+  reasoning?: string;
+  timestamp?: string;
+}
+
+export interface DistilledTaskItem {
+  id: string;
+  title: string;
+  description: string;
+  priority: "high" | "medium" | "low";
+  targetFiles: string[];
+  acceptanceCriteria?: string;
+  selected: boolean;
+}
+
+export interface ConversationTaskPlan {
+  id: string;
+  fileName: string;
+  format: ConversationFileFormat;
+  source: "llm" | "heuristic";
+  messageCount: number;
+  title: string;
+  summary: string;
+  completedItems: string[];
+  constraints: string[];
+  referencedFiles: string[];
+  tasks: DistilledTaskItem[];
+  handoffPrompt: string;
+  recentMessages: ImportedConversationMessage[];
+}
+
+export interface ActorExecutionOverride {
+  source: "acp" | "dsh" | "manual";
+  acpAgentId?: string;
+  acpCommand?: string;
+  acpArgs?: string[];
+  acpPermissionMode?: AcpPermissionMode;
+  dshProviderId?: string;
+  model?: string;
+}

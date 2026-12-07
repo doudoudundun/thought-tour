@@ -1,14 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { estimateTokens } from "@thought-tour/code-graph";
-import type { LlmCallTelemetry, ModelEndpointConfig } from "@thought-tour/shared";
+import type { LlmCallTelemetry, ModelApiStyle, ModelEndpointConfig } from "@thought-tour/shared";
 
 type Data = Record<string, unknown>;
+
+export type NarratorCustomTransport = (
+  messages: ReadonlyArray<{ role: "system" | "user" | "assistant"; content: string }>,
+  signal?: AbortSignal,
+  onDelta?: (textDelta: string) => void
+) => Promise<NarratorRequestMeta>;
 
 export interface NarratorLlmConfig extends ModelEndpointConfig {
   enabled: boolean;
   language: "zh" | "en";
-  apiStyle?: "openai-completions" | "openai-responses";
+  apiStyle?: ModelApiStyle;
   onTelemetry?: (entry: LlmCallTelemetry) => void;
+  customTransport?: NarratorCustomTransport;
 }
 
 export interface NarratorUsageCounts {
@@ -59,6 +66,16 @@ function extractUsage(usageRaw: unknown): NarratorUsageCounts {
   const usage = object(usageRaw);
   const promptDetails = object(usage.prompt_tokens_details ?? usage.input_tokens_details);
   const completionDetails = object(usage.completion_tokens_details ?? usage.output_tokens_details);
+  if (usage.cache_read_input_tokens !== undefined || usage.cache_creation_input_tokens !== undefined) {
+    const cachedTokens = intOrZero(usage.cache_read_input_tokens);
+    const cacheCreationTokens = intOrZero(usage.cache_creation_input_tokens);
+    return {
+      promptTokens: intOrZero(usage.input_tokens) + cachedTokens + cacheCreationTokens,
+      cachedTokens,
+      completionTokens: intOrZero(usage.output_tokens),
+      reasoningTokens: intOrZero(completionDetails.reasoning_tokens ?? usage.reasoning_tokens)
+    };
+  }
   return {
     promptTokens: intOrZero(usage.prompt_tokens ?? usage.input_tokens),
     cachedTokens: intOrZero(promptDetails.cached_tokens ?? usage.cached_tokens),
@@ -101,15 +118,221 @@ export function extractJsonObject(raw: string): Record<string, unknown> | null {
   return null;
 }
 
-function endpointUrl(baseUrl: string, responses: boolean): URL {
+function endpointUrl(baseUrl: string, apiStyle: ModelApiStyle = "openai-completions"): URL {
   const url = new URL(baseUrl);
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
     throw new Error("Invalid narrator endpoint");
   }
-  const suffix = responses ? "/responses" : "/chat/completions";
   const path = url.pathname.replace(/\/+$/, "");
+  if (apiStyle === "anthropic-messages") {
+    url.pathname = path.endsWith("/messages")
+      ? path
+      : path.endsWith("/v1")
+        ? path + "/messages"
+        : path + "/v1/messages";
+    return url;
+  }
+  const suffix = apiStyle === "openai-responses" ? "/responses" : "/chat/completions";
   url.pathname = path.endsWith(suffix) ? path : (path || "/v1") + suffix;
   return url;
+}
+
+const ANTHROPIC_THINKING_BUDGETS: Record<string, number> = {
+  low: 2048,
+  medium: 4096,
+  high: 8192,
+  xhigh: 12288,
+  max: 16384
+};
+
+function buildNarratorHeaders(config: NarratorLlmConfig, anthropic: boolean): Headers {
+  const headers = new Headers({ "Content-Type": "application/json" });
+  if (anthropic) {
+    headers.set("anthropic-version", "2023-06-01");
+    for (const [name, value] of Object.entries(config.headers ?? {})) headers.set(name, value);
+    if (config.apiKey.trim() && !headers.has("x-api-key") && !headers.has("authorization")) {
+      headers.set("x-api-key", config.apiKey.trim());
+    }
+    return headers;
+  }
+  if (config.apiKey.trim()) headers.set("Authorization", `Bearer ${config.apiKey.trim()}`);
+  for (const [name, value] of Object.entries(config.headers ?? {})) headers.set(name, value);
+  return headers;
+}
+
+function contentText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    return value
+      .map((part) => {
+        if (typeof part === "string") return part;
+        const item = object(part);
+        return typeof item.text === "string" ? item.text : contentText(item.content);
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  return "";
+}
+
+function parseToolInputObject(raw: unknown): Data {
+  if (typeof raw === "string") {
+    try {
+      return object(JSON.parse(raw));
+    } catch {
+      return {};
+    }
+  }
+  return object(raw);
+}
+
+function buildAnthropicNarratorBody(
+  messages: ReadonlyArray<Data>,
+  tools: ReadonlyArray<NarratorToolSpec>,
+  model: string,
+  effort: NarratorLlmConfig["reasoningEffort"],
+  stream: boolean,
+  disableThinking: boolean
+): Data {
+  const systemParts: string[] = [];
+  const merged: Array<{ role: "user" | "assistant"; content: Data[] }> = [];
+
+  const appendMessage = (role: "user" | "assistant", blocks: Data[]) => {
+    if (!blocks.length) return;
+    const prev = merged.at(-1);
+    if (prev && prev.role === role) {
+      prev.content.push(...blocks);
+    } else {
+      merged.push({ role, content: [...blocks] });
+    }
+  };
+
+  const immediateAssistantToolIds = (): Set<string> => {
+    const last = merged.at(-1);
+    let assistantMsg: { role: "user" | "assistant"; content: Data[] } | undefined;
+    if (last?.role === "assistant") {
+      assistantMsg = last;
+    } else if (
+      last?.role === "user" &&
+      last.content.length > 0 &&
+      last.content.every((b) => b.type === "tool_result") &&
+      merged.at(-2)?.role === "assistant"
+    ) {
+      assistantMsg = merged.at(-2);
+    }
+    if (!assistantMsg) return new Set();
+    return new Set(
+      assistantMsg.content
+        .filter((b) => b.type === "tool_use" && typeof b.id === "string" && b.id)
+        .map((b) => b.id as string)
+    );
+  };
+
+  for (const item of messages) {
+    const role = item.role;
+    if (role === "system") {
+      const text = contentText(item.content).trim();
+      if (text) systemParts.push(text);
+      continue;
+    }
+    if (role === "user") {
+      const text = contentText(item.content);
+      if (text) appendMessage("user", [{ type: "text", text }]);
+      continue;
+    }
+    if (role === "assistant") {
+      const blocks: Data[] = [];
+      if (Array.isArray(item._anthropicThinkingBlocks)) {
+        for (const tb of item._anthropicThinkingBlocks) {
+          const obj = object(tb);
+          if (obj.type === "thinking" || obj.type === "redacted_thinking") {
+            blocks.push({ ...obj });
+          }
+        }
+      }
+      const text = contentText(item.content);
+      if (text) blocks.push({ type: "text", text });
+      if (Array.isArray(item.tool_calls)) {
+        for (const tcRaw of item.tool_calls) {
+          const tc = object(tcRaw);
+          const fn = object(tc.function);
+          const name = typeof fn.name === "string" ? fn.name : "";
+          const id = typeof tc.id === "string" && tc.id ? tc.id : randomUUID();
+          if (!name) continue;
+          blocks.push({
+            type: "tool_use",
+            id,
+            name,
+            input: parseToolInputObject(fn.arguments)
+          });
+        }
+      }
+      appendMessage("assistant", blocks);
+      continue;
+    }
+    if (role === "tool") {
+      const toolUseId = typeof item.tool_call_id === "string" ? item.tool_call_id : "";
+      const text = contentText(item.content);
+      if (toolUseId && immediateAssistantToolIds().has(toolUseId)) {
+        appendMessage("user", [{ type: "tool_result", tool_use_id: toolUseId, content: text }]);
+      } else {
+        appendMessage("user", [{ type: "text", text: `[Tool result] ${text}` }]);
+      }
+    }
+  }
+
+  for (let i = 0; i < merged.length; i++) {
+    const msg = merged[i];
+    if (msg.role !== "assistant") continue;
+    const toolUses = msg.content.filter((b) => b.type === "tool_use" && typeof b.id === "string");
+    if (!toolUses.length) continue;
+    const next = merged[i + 1];
+    const existingResultIds = new Set(
+      next?.role === "user"
+        ? next.content
+            .filter((b) => b.type === "tool_result" && typeof b.tool_use_id === "string")
+            .map((b) => b.tool_use_id as string)
+        : []
+    );
+    const missing = toolUses
+      .map((b) => b.id as string)
+      .filter((id) => !existingResultIds.has(id))
+      .map((id) => ({ type: "tool_result", tool_use_id: id, content: "(no output)" }));
+    if (missing.length) {
+      if (next?.role === "user") {
+        next.content = [...missing, ...next.content];
+      } else {
+        merged.splice(i + 1, 0, { role: "user", content: missing });
+      }
+    }
+  }
+
+  if (merged[0]?.role !== "user") {
+    merged.unshift({ role: "user", content: [{ type: "text", text: "Continue." }] });
+  }
+
+  const budgetTokens =
+    !disableThinking && effort && effort !== "off"
+      ? ANTHROPIC_THINKING_BUDGETS[effort] ?? 4096
+      : undefined;
+
+  return {
+    model,
+    ...(systemParts.length ? { system: systemParts.join("\n\n") } : {}),
+    messages: merged,
+    ...(tools.length
+      ? {
+          tools: tools.map((tool) => ({
+            name: tool.name,
+            description: tool.description,
+            input_schema: tool.parameters
+          }))
+        }
+      : {}),
+    max_tokens: budgetTokens ? budgetTokens + 4096 : 8192,
+    ...(budgetTokens ? { thinking: { type: "enabled", budget_tokens: budgetTokens } } : {}),
+    ...(stream ? { stream: true } : {})
+  };
 }
 
 function createThinkStripper(onVisible: (ready: string) => void) {
@@ -157,25 +380,30 @@ function createThinkStripper(onVisible: (ready: string) => void) {
 
 async function streamNarratorTurn(
   body: ReadableStream<Uint8Array>,
-  responses: boolean,
+  apiStyle: ModelApiStyle,
   onDelta?: (text: string) => void
 ): Promise<{
   text: string;
   toolCalls: NarratorToolCall[];
   responseItems?: Data[];
+  thinkingBlocks?: Data[];
   usage: NarratorUsageCounts;
   firstDeltaAt?: number;
 }> {
+  const responses = apiStyle === "openai-responses";
+  const anthropic = apiStyle === "anthropic-messages";
   const reader = body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   let firstDeltaAt: number | undefined;
   let usageRaw: unknown;
+  const anthropicUsage: Data = {};
   let completedResponse: Data | undefined;
 
   const completionsToolCalls = new Map<number, { id: string; name: string; argumentsText: string }>();
   const responseItems = new Map<number, Data>();
   const responseItemIds = new Map<string, number>();
+  const anthropicBlocks = new Map<number, Data>();
   let lastIdx = -1;
 
   const stripper = createThinkStripper((ready) => {
@@ -202,13 +430,68 @@ async function streamNarratorTurn(
           break;
         }
         const event = object(JSON.parse(data));
-        const type = (typeof event.type === "string" ? event.type : undefined) ?? lines.find((line) => line.startsWith("event:"))?.slice(6).trim();
+        const type =
+          (typeof event.type === "string" ? event.type : undefined) ??
+          lines.find((line) => line.startsWith("event:"))?.slice(6).trim();
         if (event.error || type === "error" || type === "response.failed") {
           throw new Error("Narrator endpoint reported a streaming error");
         }
-        if (event.usage) usageRaw = event.usage;
+        if (event.usage && !anthropic) usageRaw = event.usage;
 
-        if (responses) {
+        if (anthropic) {
+          if (type === "message_start") {
+            Object.assign(anthropicUsage, object(object(event.message).usage));
+          } else if (type === "message_delta") {
+            Object.assign(anthropicUsage, object(event.usage));
+          } else if (type === "message_stop") {
+            finished = true;
+            break;
+          } else if (type === "content_block_start") {
+            const index = typeof event.index === "number" ? event.index : anthropicBlocks.size;
+            const block = object(event.content_block);
+            const blockType = typeof block.type === "string" ? block.type : "";
+            if (blockType === "tool_use") {
+              anthropicBlocks.set(index, {
+                type: "tool_use",
+                id: typeof block.id === "string" ? block.id : "",
+                name: typeof block.name === "string" ? block.name : "",
+                argumentsText: ""
+              });
+            } else if (blockType === "thinking") {
+              anthropicBlocks.set(index, {
+                type: "thinking",
+                thinking: typeof block.thinking === "string" ? block.thinking : "",
+                signature: typeof block.signature === "string" ? block.signature : ""
+              });
+            } else if (blockType === "redacted_thinking") {
+              anthropicBlocks.set(index, { type: "redacted_thinking", data: block.data });
+            } else if (blockType === "text") {
+              const initial = typeof block.text === "string" ? block.text : "";
+              if (initial) stripper.push(initial);
+              anthropicBlocks.set(index, { type: "text", text: initial });
+            }
+          } else if (type === "content_block_delta") {
+            const index = typeof event.index === "number" ? event.index : 0;
+            const delta = object(event.delta);
+            const deltaType = typeof delta.type === "string" ? delta.type : "";
+            const block = anthropicBlocks.get(index) ?? {};
+            if (deltaType === "text_delta" && typeof delta.text === "string") {
+              block.type = "text";
+              block.text = String(block.text ?? "") + delta.text;
+              stripper.push(delta.text);
+            } else if (deltaType === "thinking_delta" && typeof delta.thinking === "string") {
+              block.type = "thinking";
+              block.thinking = String(block.thinking ?? "") + delta.thinking;
+            } else if (deltaType === "signature_delta" && typeof delta.signature === "string") {
+              block.type = block.type ?? "thinking";
+              block.signature = String(block.signature ?? "") + delta.signature;
+            } else if (deltaType === "input_json_delta" && typeof delta.partial_json === "string") {
+              block.type = "tool_use";
+              block.argumentsText = String(block.argumentsText ?? "") + delta.partial_json;
+            }
+            anthropicBlocks.set(index, block);
+          }
+        } else if (responses) {
           if (type === "response.completed") {
             completedResponse = object(event.response);
             if (completedResponse.usage) usageRaw = completedResponse.usage;
@@ -257,6 +540,27 @@ async function streamNarratorTurn(
       finished ||= done;
     }
     stripper.push("", true);
+
+    if (anthropic) {
+      const sortedBlocks = [...anthropicBlocks.entries()].sort(([a], [b]) => a - b).map(([, b]) => b);
+      const thinkingBlocks = sortedBlocks.filter(
+        (b) => b.type === "thinking" || b.type === "redacted_thinking"
+      );
+      const calls: NarratorToolCall[] = sortedBlocks
+        .filter((b) => b.type === "tool_use" && typeof b.name === "string" && b.name.trim().length > 0)
+        .map((b) => ({
+          id: typeof b.id === "string" && b.id ? b.id : randomUUID(),
+          name: String(b.name),
+          argumentsText: typeof b.argumentsText === "string" && b.argumentsText ? b.argumentsText : "{}"
+        }));
+      return {
+        text: stripper.text,
+        toolCalls: calls,
+        ...(thinkingBlocks.length ? { thinkingBlocks } : {}),
+        usage: extractUsage(anthropicUsage),
+        firstDeltaAt
+      };
+    }
 
     if (responses) {
       const output = Array.isArray(completedResponse?.output)
@@ -315,33 +619,54 @@ export async function requestNarratorWithMeta(
     completionTokens: 0,
     reasoningTokens: 0
   };
-  if (!config.enabled || !config.baseUrl.trim() || !config.model.trim()) {
+  if (!config.enabled) {
+    return { text: undefined, usage: emptyUsage, latencyMs: 0 };
+  }
+  if (config.customTransport) {
+    return config.customTransport(messages, signal, onDelta);
+  }
+  if (!config.baseUrl.trim() || !config.model.trim()) {
     return { text: undefined, usage: emptyUsage, latencyMs: 0 };
   }
 
-  const responses = config.apiStyle === "openai-responses";
-  const headers = new Headers({ "Content-Type": "application/json" });
-  if (config.apiKey.trim()) headers.set("Authorization", `Bearer ${config.apiKey.trim()}`);
-  for (const [name, value] of Object.entries(config.headers ?? {})) headers.set(name, value);
+  const apiStyle: ModelApiStyle = config.apiStyle ?? "openai-completions";
+  const responses = apiStyle === "openai-responses";
+  const anthropic = apiStyle === "anthropic-messages";
+  const headers = buildNarratorHeaders(config, anthropic);
   const effort = config.reasoningEffort && config.reasoningEffort !== "off"
     ? config.reasoningEffort
     : undefined;
-  const body = JSON.stringify({
-    model: config.model,
-    stream: onDelta ? true : undefined,
-    ...(responses
-      ? { input: messages, reasoning: effort ? { effort } : undefined }
-      : { messages, reasoning_effort: effort })
-  });
+  const makeBody = (disableThinking: boolean) =>
+    JSON.stringify(
+      anthropic
+        ? buildAnthropicNarratorBody(messages, [], config.model, effort, Boolean(onDelta), disableThinking)
+        : {
+            model: config.model,
+            stream: onDelta ? true : undefined,
+            ...(responses
+              ? { input: messages, reasoning: effort ? { effort } : undefined }
+              : { messages, reasoning_effort: effort })
+          }
+    );
 
-  const timeout = AbortSignal.timeout(25_000);
-  const resp = await fetch(endpointUrl(config.baseUrl, responses), {
-    method: "POST",
-    headers,
-    redirect: "error",
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    body
-  });
+  const url = endpointUrl(config.baseUrl, apiStyle);
+  let body = makeBody(false);
+  const send = (payload: string) => {
+    const timeout = AbortSignal.timeout(25_000);
+    return fetch(url, {
+      method: "POST",
+      headers,
+      redirect: "error",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      body: payload
+    });
+  };
+  let resp = await send(body);
+  if (anthropic && effort && resp.status === 400) {
+    await resp.body?.cancel();
+    body = makeBody(true);
+    resp = await send(body);
+  }
 
   if (!resp.ok) {
     await resp.body?.cancel();
@@ -349,7 +674,7 @@ export async function requestNarratorWithMeta(
   }
 
   if (resp.body && resp.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
-    const streamed = await streamNarratorTurn(resp.body, responses, onDelta);
+    const streamed = await streamNarratorTurn(resp.body, apiStyle, onDelta);
     const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
     const ttftMs = streamed.firstDeltaAt !== undefined ? Math.max(0, Math.round(streamed.firstDeltaAt - startedAt)) : undefined;
     const usage: NarratorUsageCounts = {
@@ -365,14 +690,20 @@ export async function requestNarratorWithMeta(
   const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
   const outputArr = Array.isArray(data.output) ? data.output.map(object) : [];
   const choicesArr = Array.isArray(data.choices) ? data.choices.map(object) : [];
-  const rawContent = responses
-    ? outputArr
-        .flatMap((item) => (Array.isArray(item.content) ? item.content.map(object) : []))
-        .filter((part) => part.type === "output_text" && typeof part.text === "string")
-        .map((part) => part.text as string)
+  const anthropicBlocksArr = Array.isArray(data.content) ? data.content.map(object) : [];
+  const rawContent = anthropic
+    ? anthropicBlocksArr
+        .filter((block) => block.type === "text" && typeof block.text === "string")
+        .map((block) => block.text as string)
         .join("\n")
-    : object(choicesArr[0]?.message).content;
-  const text = typeof rawContent === "string" ? rawContent : undefined;
+    : responses
+      ? outputArr
+          .flatMap((item) => (Array.isArray(item.content) ? item.content.map(object) : []))
+          .filter((part) => part.type === "output_text" && typeof part.text === "string")
+          .map((part) => part.text as string)
+          .join("\n")
+      : object(choicesArr[0]?.message).content;
+  const text = typeof rawContent === "string" ? (anthropic ? rawContent || undefined : rawContent) : undefined;
   const parsedUsage = extractUsage(data.usage);
   const usage: NarratorUsageCounts = {
     promptTokens: parsedUsage.promptTokens || estimateTokens(body),
@@ -402,10 +733,10 @@ export async function requestNarratorToolTurn(
 ): Promise<NarratorToolTurnResult | undefined> {
   if (!config.enabled || !config.baseUrl.trim() || !config.model.trim()) return undefined;
   const startedAt = performance.now();
-  const responses = config.apiStyle === "openai-responses";
-  const headers = new Headers({ "Content-Type": "application/json" });
-  if (config.apiKey.trim()) headers.set("Authorization", `Bearer ${config.apiKey.trim()}`);
-  for (const [name, value] of Object.entries(config.headers ?? {})) headers.set(name, value);
+  const apiStyle: ModelApiStyle = config.apiStyle ?? "openai-completions";
+  const responses = apiStyle === "openai-responses";
+  const anthropic = apiStyle === "anthropic-messages";
+  const headers = buildNarratorHeaders(config, anthropic);
   const effort = config.reasoningEffort && config.reasoningEffort !== "off"
     ? config.reasoningEffort
     : undefined;
@@ -416,23 +747,38 @@ export async function requestNarratorToolTurn(
       : tools.map((tool) => ({ type: "function", function: tool }))
     : undefined;
 
-  const body = JSON.stringify({
-    model: config.model,
-    stream: onDelta ? true : undefined,
-    ...(toolPayload ? { tools: toolPayload } : {}),
-    ...(responses
-      ? { input: conversation, reasoning: effort ? { effort } : undefined }
-      : { messages: conversation, reasoning_effort: effort })
-  });
+  const makeBody = (disableThinking: boolean) =>
+    JSON.stringify(
+      anthropic
+        ? buildAnthropicNarratorBody(conversation, tools, config.model, effort, Boolean(onDelta), disableThinking)
+        : {
+            model: config.model,
+            stream: onDelta ? true : undefined,
+            ...(toolPayload ? { tools: toolPayload } : {}),
+            ...(responses
+              ? { input: conversation, reasoning: effort ? { effort } : undefined }
+              : { messages: conversation, reasoning_effort: effort })
+          }
+    );
 
-  const timeout = AbortSignal.timeout(25_000);
-  const resp = await fetch(endpointUrl(config.baseUrl, responses), {
-    method: "POST",
-    headers,
-    redirect: "error",
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    body
-  });
+  const url = endpointUrl(config.baseUrl, apiStyle);
+  let body = makeBody(false);
+  const send = (payload: string) => {
+    const timeout = AbortSignal.timeout(25_000);
+    return fetch(url, {
+      method: "POST",
+      headers,
+      redirect: "error",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      body: payload
+    });
+  };
+  let resp = await send(body);
+  if (anthropic && effort && resp.status === 400) {
+    await resp.body?.cancel();
+    body = makeBody(true);
+    resp = await send(body);
+  }
 
   if (!resp.ok) {
     await resp.body?.cancel();
@@ -440,7 +786,7 @@ export async function requestNarratorToolTurn(
   }
 
   if (resp.body && resp.headers.get("content-type")?.toLowerCase().includes("text/event-stream")) {
-    const streamed = await streamNarratorTurn(resp.body, responses, onDelta);
+    const streamed = await streamNarratorTurn(resp.body, apiStyle, onDelta);
     const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
     const ttftMs = streamed.firstDeltaAt !== undefined ? Math.max(0, Math.round(streamed.firstDeltaAt - startedAt)) : undefined;
     const usage: NarratorUsageCounts = {
@@ -460,6 +806,9 @@ export async function requestNarratorToolTurn(
           }))
         }
       : { role: "assistant", content: streamed.text };
+    if (anthropic && streamed.thinkingBlocks?.length) {
+      assistantMessage._anthropicThinkingBlocks = streamed.thinkingBlocks;
+    }
 
     return {
       text: streamed.text || undefined,
@@ -475,6 +824,51 @@ export async function requestNarratorToolTurn(
   const data = object(await resp.json());
   const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
   const parsedUsage = extractUsage(data.usage);
+
+  if (anthropic) {
+    const blocks = Array.isArray(data.content) ? data.content.map(object) : [];
+    const thinkingBlocks = blocks.filter(
+      (block) => block.type === "thinking" || block.type === "redacted_thinking"
+    );
+    const text = stripThinkBlocks(
+      blocks
+        .filter((block) => block.type === "text" && typeof block.text === "string")
+        .map((block) => block.text as string)
+        .join("\n")
+    );
+    const calls: NarratorToolCall[] = blocks
+      .filter((block) => block.type === "tool_use" && typeof block.name === "string")
+      .map((block) => ({
+        id: typeof block.id === "string" && block.id ? block.id : randomUUID(),
+        name: String(block.name),
+        argumentsText: JSON.stringify(object(block.input))
+      }));
+    const usage: NarratorUsageCounts = {
+      promptTokens: parsedUsage.promptTokens || estimateTokens(body),
+      cachedTokens: parsedUsage.cachedTokens,
+      completionTokens: parsedUsage.completionTokens || estimateTokens(text + JSON.stringify(calls)),
+      reasoningTokens: parsedUsage.reasoningTokens
+    };
+    const assistantMessage: Data = calls.length
+      ? {
+          role: "assistant",
+          content: text || null,
+          tool_calls: calls.map((tc) => ({
+            id: tc.id,
+            type: "function",
+            function: { name: tc.name, arguments: tc.argumentsText }
+          }))
+        }
+      : { role: "assistant", content: text };
+    if (thinkingBlocks.length) assistantMessage._anthropicThinkingBlocks = thinkingBlocks;
+    return {
+      text: text || undefined,
+      assistantMessage,
+      toolCalls: calls,
+      usage,
+      latencyMs
+    };
+  }
 
   if (responses) {
     const output = Array.isArray(data.output) ? data.output.map(object) : [];

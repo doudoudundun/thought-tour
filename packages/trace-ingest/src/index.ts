@@ -6,6 +6,9 @@ export * from "./context-manager.js";
 export * from "./loop-guard.js";
 export * from "./open-cot-runner.js";
 export * from "./local-guided-runner.js";
+export * from "./acp-registry.js";
+export * from "./acp-runner.js";
+export * from "./conversation-import.js";
 export {
   listWorkspaceFiles,
   observeTool,

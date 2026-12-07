@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { estimateTokens } from "@thought-tour/code-graph";
-import type { LlmCallTelemetry, ModelEndpointConfig, TourStep } from "@thought-tour/shared";
+import type { LlmCallTelemetry, ModelApiStyle, ModelEndpointConfig, TourStep } from "@thought-tour/shared";
 import { buildBudgetSteeringHint, PrefixStableContextManager } from "./context-manager.js";
 import { ToolCallGuard } from "./loop-guard.js";
 import { makeStep, observeTool, RepositoryPathError, taskGraph, type TaskBase, type ToolObservation } from "./repository-tools.js";
 
 type Data = Record<string, unknown>;
 type Endpoint = Pick<ModelEndpointConfig, "baseUrl" | "apiKey" | "model" | "headers" | "reasoningEffort"> & {
-  apiStyle?: "openai-completions" | "openai-responses";
+  apiStyle?: ModelApiStyle;
 };
 
 function object(value: unknown): Data {
@@ -182,6 +182,16 @@ function extractUsageCounts(usageRaw: unknown): UsageCounts {
   const usage = object(usageRaw);
   const promptDetails = object(usage.prompt_tokens_details ?? usage.input_tokens_details);
   const completionDetails = object(usage.completion_tokens_details ?? usage.output_tokens_details);
+  if (usage.cache_read_input_tokens !== undefined || usage.cache_creation_input_tokens !== undefined) {
+    const cachedTokens = intOrZero(usage.cache_read_input_tokens);
+    const cacheCreationTokens = intOrZero(usage.cache_creation_input_tokens);
+    return {
+      promptTokens: intOrZero(usage.input_tokens) + cachedTokens + cacheCreationTokens,
+      cachedTokens,
+      completionTokens: intOrZero(usage.output_tokens),
+      reasoningTokens: intOrZero(completionDetails.reasoning_tokens ?? usage.reasoning_tokens)
+    };
+  }
   return {
     promptTokens: intOrZero(usage.prompt_tokens ?? usage.input_tokens),
     cachedTokens: intOrZero(promptDetails.cached_tokens ?? usage.cached_tokens),
@@ -301,6 +311,111 @@ async function streamResponses(events: AsyncIterable<Data>, emit: EmitDelta): Pr
   return { output, ...(usage ? { usage } : {}) };
 }
 
+async function streamAnthropic(events: AsyncIterable<Data>, emit: EmitDelta): Promise<Data> {
+  const blocks = new Map<number, Data>();
+  const usage: Data = {};
+  const routeText = routeThinkText(emit);
+
+  for await (const event of events) {
+    const type = typeof event.type === "string" ? event.type : "";
+    if (event.error || type === "error") {
+      throw new Error("Actor endpoint reported a streaming error");
+    }
+    if (type === "message_start") {
+      Object.assign(usage, object(object(event.message).usage));
+      continue;
+    }
+    if (type === "message_delta") {
+      Object.assign(usage, object(event.usage));
+      continue;
+    }
+    if (type === "message_stop") {
+      break;
+    }
+    const index = typeof event.index === "number" ? event.index : 0;
+    if (type === "content_block_start") {
+      const block = object(event.content_block);
+      const blockType = typeof block.type === "string" ? block.type : "";
+      if (blockType === "tool_use") {
+        blocks.set(index, {
+          type: "tool_use",
+          id: typeof block.id === "string" ? block.id : "",
+          name: typeof block.name === "string" ? block.name : "",
+          input: object(block.input),
+          _rawInput: ""
+        });
+      } else if (blockType === "thinking") {
+        const initialThinking = stringValue(block.thinking);
+        if (initialThinking) emit({ reasoningDelta: initialThinking });
+        blocks.set(index, {
+          type: "thinking",
+          thinking: initialThinking,
+          signature: stringValue(block.signature)
+        });
+      } else if (blockType === "redacted_thinking") {
+        blocks.set(index, { type: "redacted_thinking", data: block.data });
+      } else {
+        const initialText = stringValue(block.text);
+        if (initialText) routeText(initialText);
+        blocks.set(index, { type: "text", text: initialText });
+      }
+      continue;
+    }
+    if (type === "content_block_delta") {
+      const delta = object(event.delta);
+      const deltaType = typeof delta.type === "string" ? delta.type : "";
+      const block = blocks.get(index) ?? {};
+      if (deltaType === "thinking_delta") {
+        const part = stringValue(delta.thinking);
+        block.type = "thinking";
+        block.thinking = stringValue(block.thinking) + part;
+        if (part) emit({ reasoningDelta: part });
+      } else if (deltaType === "signature_delta") {
+        block.type = block.type ?? "thinking";
+        block.signature = stringValue(block.signature) + stringValue(delta.signature);
+      } else if (deltaType === "text_delta") {
+        const part = stringValue(delta.text);
+        block.type = "text";
+        block.text = stringValue(block.text) + part;
+        if (part) routeText(part);
+      } else if (deltaType === "input_json_delta") {
+        const part = typeof delta.partial_json === "string" ? delta.partial_json : "";
+        block.type = "tool_use";
+        block._rawInput = stringValue(block._rawInput) + part;
+      }
+      blocks.set(index, block);
+    }
+  }
+  routeText("", true);
+
+  const content = [...blocks.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([, block]) => {
+      if (block.type === "tool_use") {
+        const rawInput = typeof block._rawInput === "string" ? block._rawInput : "";
+        let parsedInput = object(block.input);
+        let rawArguments: string | undefined;
+        if (rawInput.trim()) {
+          try {
+            parsedInput = object(JSON.parse(rawInput));
+          } catch {
+            rawArguments = rawInput;
+          }
+        }
+        return {
+          type: "tool_use",
+          id: block.id,
+          name: block.name,
+          input: parsedInput,
+          ...(rawArguments !== undefined ? { _rawArguments: rawArguments } : {})
+        };
+      }
+      return block;
+    });
+
+  return { content, ...(Object.keys(usage).length ? { usage } : {}) };
+}
+
 async function mapWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
@@ -340,15 +455,188 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function requestUrl(baseUrl: string, responses: boolean): URL {
+function requestUrl(baseUrl: string, apiStyle: ModelApiStyle = "openai-completions"): URL {
   const url = new URL(baseUrl);
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) {
     throw new Error("Invalid actor endpoint");
   }
-  const suffix = responses ? "/responses" : "/chat/completions";
   const path = url.pathname.replace(/\/+$/, "");
+  if (apiStyle === "anthropic-messages") {
+    url.pathname = path.endsWith("/messages")
+      ? path
+      : path.endsWith("/v1")
+        ? path + "/messages"
+        : path + "/v1/messages";
+    return url;
+  }
+  const suffix = apiStyle === "openai-responses" ? "/responses" : "/chat/completions";
   url.pathname = path.endsWith(suffix) ? path : (path || "/v1") + suffix;
   return url;
+}
+
+const ANTHROPIC_THINKING_BUDGETS: Record<string, number> = {
+  low: 2048,
+  medium: 4096,
+  high: 8192,
+  xhigh: 12288,
+  max: 16384
+};
+
+function parseToolInputObject(raw: unknown): Data {
+  if (typeof raw === "string") {
+    try {
+      return object(JSON.parse(raw));
+    } catch {
+      return {};
+    }
+  }
+  return object(raw);
+}
+
+function buildAnthropicActorBody(
+  messages: readonly Data[],
+  model: string,
+  effort: Endpoint["reasoningEffort"],
+  stream: boolean,
+  disableThinking: boolean
+): Data {
+  const systemParts: string[] = [];
+  const merged: Array<{ role: "user" | "assistant"; content: Data[] }> = [];
+
+  const appendMessage = (role: "user" | "assistant", blocks: Data[]) => {
+    if (!blocks.length) return;
+    const prev = merged.at(-1);
+    if (prev && prev.role === role) {
+      prev.content.push(...blocks);
+    } else {
+      merged.push({ role, content: [...blocks] });
+    }
+  };
+
+  const immediateAssistantToolIds = (): Set<string> => {
+    const last = merged.at(-1);
+    let assistantMsg: { role: "user" | "assistant"; content: Data[] } | undefined;
+    if (last?.role === "assistant") {
+      assistantMsg = last;
+    } else if (
+      last?.role === "user" &&
+      last.content.length > 0 &&
+      last.content.every((b) => b.type === "tool_result") &&
+      merged.at(-2)?.role === "assistant"
+    ) {
+      assistantMsg = merged.at(-2);
+    }
+    if (!assistantMsg) return new Set();
+    return new Set(
+      assistantMsg.content
+        .filter((b) => b.type === "tool_use" && typeof b.id === "string" && b.id)
+        .map((b) => b.id as string)
+    );
+  };
+
+  for (const item of messages) {
+    const role = item.role;
+    if (role === "system") {
+      const text = stringValue(item.content).trim();
+      if (text) systemParts.push(text);
+      continue;
+    }
+    if (role === "user") {
+      const text = stringValue(item.content);
+      if (text) appendMessage("user", [{ type: "text", text }]);
+      continue;
+    }
+    if (role === "assistant") {
+      const blocks: Data[] = [];
+      if (Array.isArray(item._anthropicThinkingBlocks)) {
+        for (const tb of item._anthropicThinkingBlocks) {
+          const obj = object(tb);
+          if (obj.type === "thinking" || obj.type === "redacted_thinking") {
+            blocks.push({ ...obj });
+          }
+        }
+      }
+      const text = stringValue(item.content);
+      if (text) blocks.push({ type: "text", text });
+      if (Array.isArray(item.tool_calls)) {
+        for (const tcRaw of item.tool_calls) {
+          const tc = object(tcRaw);
+          const fn = object(tc.function);
+          const name = typeof fn.name === "string" ? fn.name : "";
+          const id = typeof tc.id === "string" && tc.id ? tc.id : randomUUID();
+          if (!name) continue;
+          blocks.push({
+            type: "tool_use",
+            id,
+            name,
+            input: parseToolInputObject(fn.arguments)
+          });
+        }
+      }
+      appendMessage("assistant", blocks);
+      continue;
+    }
+    if (role === "tool") {
+      const toolUseId = typeof item.tool_call_id === "string" ? item.tool_call_id : "";
+      const text = stringValue(item.content);
+      const validIds = immediateAssistantToolIds();
+      if (toolUseId && validIds.has(toolUseId)) {
+        appendMessage("user", [{ type: "tool_result", tool_use_id: toolUseId, content: text }]);
+      } else {
+        appendMessage("user", [{ type: "text", text: `[Tool result] ${text}` }]);
+      }
+    }
+  }
+
+  // Ensure every assistant tool_use block has a matching tool_result in the following user message.
+  for (let i = 0; i < merged.length; i++) {
+    const msg = merged[i];
+    if (msg.role !== "assistant") continue;
+    const toolUses = msg.content.filter((b) => b.type === "tool_use" && typeof b.id === "string");
+    if (!toolUses.length) continue;
+    const next = merged[i + 1];
+    const existingResultIds = new Set(
+      next?.role === "user"
+        ? next.content
+            .filter((b) => b.type === "tool_result" && typeof b.tool_use_id === "string")
+            .map((b) => b.tool_use_id as string)
+        : []
+    );
+    const missing = toolUses
+      .map((b) => b.id as string)
+      .filter((id) => !existingResultIds.has(id))
+      .map((id) => ({ type: "tool_result", tool_use_id: id, content: "(no output)" }));
+    if (missing.length) {
+      if (next?.role === "user") {
+        next.content = [...missing, ...next.content];
+      } else {
+        merged.splice(i + 1, 0, { role: "user", content: missing });
+      }
+    }
+  }
+
+  if (merged[0]?.role !== "user") {
+    merged.unshift({ role: "user", content: [{ type: "text", text: "Continue." }] });
+  }
+
+  const budgetTokens =
+    !disableThinking && effort && effort !== "off"
+      ? ANTHROPIC_THINKING_BUDGETS[effort] ?? 4096
+      : undefined;
+
+  return {
+    model,
+    ...(systemParts.length ? { system: systemParts.join("\n\n") } : {}),
+    messages: merged,
+    tools: TOOL_DEFINITIONS.map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      input_schema: tool.parameters
+    })),
+    max_tokens: budgetTokens ? budgetTokens + 4096 : 8192,
+    ...(budgetTokens ? { thinking: { type: "enabled", budget_tokens: budgetTokens } } : {}),
+    ...(stream ? { stream: true } : {})
+  };
 }
 
 function reconstructForkHistory(
@@ -428,8 +716,10 @@ function reconstructForkHistory(
 
 export async function runOpenCotTask(input: OpenCotTaskOptions): Promise<TourStep[]> {
   const { endpoint, signal } = input;
-  const responses = endpoint.apiStyle === "openai-responses";
-  const url = requestUrl(endpoint.baseUrl, responses);
+  const apiStyle: ModelApiStyle = endpoint.apiStyle ?? "openai-completions";
+  const responses = apiStyle === "openai-responses";
+  const anthropic = apiStyle === "anthropic-messages";
+  const url = requestUrl(endpoint.baseUrl, apiStyle);
   if (!endpoint.model.trim() || !endpoint.apiKey.trim()) throw new Error("Actor endpoint is missing its model or credential");
   const graph = await taskGraph(input);
   const max = Number.isSafeInteger(input.maxSteps) ? Math.max(1, Math.min(input.maxSteps!, 60)) : 16;
@@ -456,9 +746,19 @@ export async function runOpenCotTask(input: OpenCotTaskOptions): Promise<TourSte
     ...(!isFork ? (input.priorMessages ?? []).slice(-10).map(({ role, content }) => ({ role, content: redact(content.slice(0, 4_000)) })) : []),
     { role: "user", content: redact(input.task) }
   ];
-  const headers = new Headers({ "Content-Type": "application/json", Authorization: "Bearer " + endpoint.apiKey });
-  for (const [key, value] of Object.entries(endpoint.headers ?? {})) headers.set(key, value);
+  const headers = new Headers({ "Content-Type": "application/json" });
+  if (anthropic) {
+    headers.set("anthropic-version", "2023-06-01");
+    for (const [key, value] of Object.entries(endpoint.headers ?? {})) headers.set(key, value);
+    if (!headers.has("x-api-key") && !headers.has("authorization")) {
+      headers.set("x-api-key", endpoint.apiKey.trim());
+    }
+  } else {
+    headers.set("Authorization", "Bearer " + endpoint.apiKey);
+    for (const [key, value] of Object.entries(endpoint.headers ?? {})) headers.set(key, value);
+  }
   const effort = endpoint.reasoningEffort && endpoint.reasoningEffort !== "off" ? endpoint.reasoningEffort : undefined;
+  let anthropicThinkingDisabled = false;
 
   const usePrefixStable = input.enablePrefixStableContext !== false;
   const useLoopGuard = input.enableLoopGuard !== false;
@@ -483,12 +783,26 @@ export async function runOpenCotTask(input: OpenCotTaskOptions): Promise<TourSte
     const compactMessages = contextManager
       ? contextManager.prepareMessages(history, responses)
       : compactActorHistory(history, responses);
-    const body = responses
-      ? { input: compactMessages, tools: TOOL_DEFINITIONS.map((tool) => ({ type: "function", ...tool })),
-          reasoning: effort ? { effort } : undefined }
-      : { messages: compactMessages, tools: TOOL_DEFINITIONS.map((tool) => ({ type: "function", function: tool })),
-          reasoning_effort: effort };
-    const payload = JSON.stringify({ model: endpoint.model, ...body, stream: input.onDelta ? true : undefined });
+    const buildPayload = () => {
+      if (anthropic) {
+        return JSON.stringify(
+          buildAnthropicActorBody(
+            compactMessages,
+            endpoint.model,
+            effort,
+            Boolean(input.onDelta),
+            anthropicThinkingDisabled
+          )
+        );
+      }
+      const body = responses
+        ? { input: compactMessages, tools: TOOL_DEFINITIONS.map((tool) => ({ type: "function", ...tool })),
+            reasoning: effort ? { effort } : undefined }
+        : { messages: compactMessages, tools: TOOL_DEFINITIONS.map((tool) => ({ type: "function", function: tool })),
+            reasoning_effort: effort };
+      return JSON.stringify({ model: endpoint.model, ...body, stream: input.onDelta ? true : undefined });
+    };
+    let payload = buildPayload();
     const turnStartedAt = performance.now();
     let firstTokenAt: number | undefined;
     let retries = 0;
@@ -516,6 +830,11 @@ export async function runOpenCotTask(input: OpenCotTaskOptions): Promise<TourSte
       }
       if (response.ok) break;
       await response.body?.cancel();
+      if (anthropic && effort && !anthropicThinkingDisabled && response.status === 400) {
+        anthropicThinkingDisabled = true;
+        payload = buildPayload();
+        continue;
+      }
       if (!RETRYABLE_HTTP.has(response.status) || attempt >= RETRY_DELAYS_MS.length) {
         throw new Error("Actor endpoint rejected the request (HTTP " + response.status + ")");
       }
@@ -523,7 +842,7 @@ export async function runOpenCotTask(input: OpenCotTaskOptions): Promise<TourSte
       await sleep(RETRY_DELAYS_MS[attempt], signal);
     }
     const isStream = response.body && response.headers.get("content-type")?.toLowerCase().includes("text/event-stream");
-    const readStream = responses ? streamResponses : streamCompletions;
+    const readStream = anthropic ? streamAnthropic : responses ? streamResponses : streamCompletions;
     const raw = isStream && response.body
       ? await readStream(streamEvents(response.body), emitDelta)
       : object(await response.json());
@@ -535,9 +854,38 @@ export async function runOpenCotTask(input: OpenCotTaskOptions): Promise<TourSte
       .filter((part) => part.type === "output_text").map((part) => part.text);
     const summary = output.filter((item) => item.type === "reasoning")
       .flatMap((item) => Array.isArray(item.summary) && item.summary.length ? item.summary : Array.isArray(item.content) ? item.content : []);
-    const extracted = extractReasoningAndText(responses ? { content: outputText, reasoning: summary } : message);
-    const calls = responses ? output.filter((item) => item.type === "function_call")
-      : Array.isArray(message.tool_calls) ? message.tool_calls.map(object) : [];
+    const anthropicContent = Array.isArray(raw.content) ? raw.content.map(object) : [];
+    const anthropicThinkingBlocks = anthropic
+      ? anthropicContent.filter((block) => block.type === "thinking" || block.type === "redacted_thinking")
+      : [];
+    const anthropicReasoning = anthropicContent
+      .filter((block) => block.type === "thinking" && typeof block.thinking === "string")
+      .map((block) => block.thinking as string)
+      .join("\n\n");
+    const anthropicText = anthropicContent
+      .filter((block) => block.type === "text" && typeof block.text === "string")
+      .map((block) => block.text as string)
+      .join("\n");
+    const extracted = anthropic
+      ? extractReasoningAndText({ reasoning: anthropicReasoning, content: anthropicText })
+      : extractReasoningAndText(responses ? { content: outputText, reasoning: summary } : message);
+    const calls = anthropic
+      ? anthropicContent
+          .filter((block) => block.type === "tool_use" && typeof block.name === "string")
+          .map((block) => ({
+            id: typeof block.id === "string" && block.id ? block.id : randomUUID(),
+            type: "function",
+            function: {
+              name: block.name as string,
+              arguments:
+                typeof block._rawArguments === "string"
+                  ? block._rawArguments
+                  : JSON.stringify(object(block.input))
+            }
+          }))
+      : responses
+        ? output.filter((item) => item.type === "function_call")
+        : Array.isArray(message.tool_calls) ? message.tool_calls.map(object) : [];
     const latencyMs = Math.max(0, Math.round(performance.now() - turnStartedAt));
     const ttftMs = firstTokenAt !== undefined ? Math.max(0, Math.round(firstTokenAt - turnStartedAt)) : undefined;
     const usage = extractUsageCounts(raw.usage);
@@ -578,7 +926,16 @@ export async function runOpenCotTask(input: OpenCotTaskOptions): Promise<TourSte
 
     if (responses) history.push(...output);
     else {
-      const assistant: Data = { role: "assistant", content: typeof message.content === "string" ? message.content : null, tool_calls: calls };
+      const assistant: Data = {
+        role: "assistant",
+        content: anthropic
+          ? (extracted.text || null)
+          : (typeof message.content === "string" ? message.content : null),
+        tool_calls: calls
+      };
+      if (anthropic && anthropicThinkingBlocks.length) {
+        assistant._anthropicThinkingBlocks = anthropicThinkingBlocks;
+      }
       // Some thinking endpoints require their exact reasoning field on the next tool turn.
       if (message.reasoning_content !== undefined) assistant.reasoning_content = message.reasoning_content;
       if (message.reasoning !== undefined) assistant.reasoning = message.reasoning;

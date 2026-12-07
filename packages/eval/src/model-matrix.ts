@@ -11,6 +11,7 @@ import {
   type CodeGraph,
   type JudgeRubricScore,
   type LlmCallTelemetry,
+  type ModelApiStyle,
   type NarratorNote,
   type TourStep
 } from "@thought-tour/shared";
@@ -47,7 +48,7 @@ export interface LiveMatrixTarget {
   model: string;
   baseUrl: string;
   apiKey: string;
-  apiStyle?: "openai-completions" | "openai-responses";
+  apiStyle?: ModelApiStyle;
 }
 
 export interface LiveMatrixModelResult extends ParetoEvaluatedModel {

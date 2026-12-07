@@ -67,7 +67,7 @@ export async function generateLlmNarratorNote(
   signal?: AbortSignal
 ): Promise<NarratorNote> {
   const fallback = generateHeuristicNarratorNote(input);
-  if (!config.enabled || !config.baseUrl.trim() || !config.model.trim()) {
+  if (!config.enabled || (!config.customTransport && (!config.baseUrl.trim() || !config.model.trim()))) {
     return fallback;
   }
 

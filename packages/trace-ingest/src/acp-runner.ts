@@ -1,0 +1,1904 @@
+import { randomUUID } from "node:crypto";
+import { lstat, mkdir, realpath, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { estimateTokens } from "@thought-tour/code-graph";
+import type {
+  AcpPermissionMode,
+  AcpTransportKind,
+  CodeGraph,
+  DshModelOption,
+  FocusRange,
+  LlmCallTelemetry,
+  RemoteModelListResponse,
+  SearchHit,
+  StepActionKind,
+  StepPhase,
+  TourStep
+} from "@thought-tour/shared";
+import { getAcpAgentSpec, spawnAcpProcess, terminateProcessTree } from "./acp-registry.js";
+import { discoverProviders } from "./dsh-credentials.js";
+import {
+  makeStep,
+  readRepositoryText,
+  relativeRepositoryPath,
+  RepositoryPathError,
+  taskGraph,
+  type TaskBase,
+  type ToolObservation
+} from "./repository-tools.js";
+
+type Data = Record<string, unknown>;
+
+export interface AcpTaskOptions extends TaskBase {
+  agentId?: string;
+  command: string;
+  args?: string[];
+  transport?: AcpTransportKind;
+  model?: string;
+  permissionMode?: AcpPermissionMode;
+  requestTimeoutMs?: number;
+  sessionPool?: AcpSessionPool;
+  sessionHandleKey?: string;
+  redact?: (text: string) => string;
+  env?: NodeJS.ProcessEnv;
+  onDelta?: (delta: { reasoningDelta?: string; textDelta?: string }) => void;
+  onTelemetry?: (telemetry: LlmCallTelemetry) => void;
+}
+
+export interface AcpTextPromptOptions {
+  agentId?: string;
+  command: string;
+  args?: string[];
+  transport?: AcpTransportKind;
+  model?: string;
+  cwd: string;
+  permissionMode?: AcpPermissionMode;
+  messages: ReadonlyArray<{ role: "system" | "user" | "assistant"; content: string }>;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  redact?: (text: string) => string;
+  env?: NodeJS.ProcessEnv;
+  onDelta?: (textDelta: string) => void;
+  onTelemetry?: (telemetry: LlmCallTelemetry) => void;
+}
+
+export interface AcpProbeModelsOptions {
+  agentId?: string;
+  command: string;
+  args?: string[];
+  transport?: AcpTransportKind;
+  cwd: string;
+  timeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface AcpTextPromptResult {
+  text?: string;
+  usage: {
+    promptTokens: number;
+    cachedTokens: number;
+    completionTokens: number;
+    reasoningTokens: number;
+  };
+  latencyMs: number;
+  ttftMs?: number;
+}
+
+interface PendingRpcRequest {
+  resolve: (value: unknown) => void;
+  reject: (reason: unknown) => void;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+interface TrackedToolCall {
+  id: string;
+  name: string;
+  title: string;
+  kind?: string;
+  status?: string;
+  rawInput?: Data;
+  rawOutput?: unknown;
+  contentText: string[];
+  locations: Array<{ path: string; line?: number }>;
+  emitted: boolean;
+}
+
+function asObject(value: unknown): Data {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Data) : {};
+}
+
+function asString(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function redactText(redact: ((text: string) => string) | undefined, text: string): string {
+  return redact ? redact(text) : text;
+}
+
+function extractTextContent(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => {
+        if (typeof item === "string") return item;
+        const obj = asObject(item);
+        if (typeof obj.text === "string") return obj.text;
+        if (obj.content) return extractTextContent(obj.content);
+        if (obj.output) return extractTextContent(obj.output);
+        return "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+  const obj = asObject(value);
+  if (typeof obj.text === "string") return obj.text;
+  if (obj.content !== undefined) return extractTextContent(obj.content);
+  if (obj.output !== undefined) return extractTextContent(obj.output);
+  return Object.keys(obj).length ? JSON.stringify(obj, null, 2) : "";
+}
+
+function normalizeCandidateRepoPath(rawPath: string, realRepoRoot: string): string | undefined {
+  const cleaned = rawPath.trim().replace(/^file:\/\//i, "").replace(/^["']|["']$/g, "");
+  if (!cleaned || cleaned.includes("\0")) return undefined;
+  const forward = cleaned.replace(/\\/g, "/");
+  try {
+    if (isAbsolute(cleaned) || /^[a-zA-Z]:/.test(cleaned)) {
+      return relativeRepositoryPath(realRepoRoot, resolve(cleaned)).split("\\").join("/");
+    }
+    const resolved = resolve(realRepoRoot, forward.replace(/^\.\//, ""));
+    return relativeRepositoryPath(realRepoRoot, resolved).split("\\").join("/");
+  } catch {
+    return undefined;
+  }
+}
+
+function extractGraphPathsFromText(text: string, graph: CodeGraph | null | undefined): string[] {
+  if (!text || !graph?.nodes.length) return [];
+  const hits: string[] = [];
+  const seen = new Set<string>();
+  const normalizedText = text.replace(/\\/g, "/");
+  for (const node of graph.nodes) {
+    if (seen.has(node.id)) continue;
+    if (normalizedText.includes(node.id)) {
+      seen.add(node.id);
+      hits.push(node.id);
+      if (hits.length >= 6) break;
+    }
+  }
+  return hits;
+}
+
+function collectCandidateFiles(
+  locations: ReadonlyArray<{ path: string; line?: number }>,
+  rawInput: Data | undefined,
+  outputText: string,
+  realRepoRoot: string,
+  graph: CodeGraph | null | undefined
+): { files: string[]; focusRange?: FocusRange; searchHits?: SearchHit[] } {
+  const files: string[] = [];
+  const seen = new Set<string>();
+  let focusRange: FocusRange | undefined;
+  const searchHits: SearchHit[] = [];
+
+  const pushFile = (candidate: string | undefined, line?: number) => {
+    if (!candidate) return;
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      files.push(candidate);
+    }
+    if (line && line > 0) {
+      if (!focusRange) focusRange = { startLine: line, endLine: line };
+      searchHits.push({ file: candidate, line });
+    }
+  };
+
+  for (const loc of locations) {
+    pushFile(normalizeCandidateRepoPath(loc.path, realRepoRoot), loc.line);
+  }
+
+  if (rawInput) {
+    for (const key of ["path", "file", "file_path", "filePath", "target_file", "target", "directory", "dir"]) {
+      const val = asString(rawInput[key]);
+      if (val) {
+        const line = asNumber(rawInput.startLine) ?? asNumber(rawInput.start_line) ?? asNumber(rawInput.line) ?? asNumber(rawInput.offset);
+        const endLine = asNumber(rawInput.endLine) ?? asNumber(rawInput.end_line) ?? (line && asNumber(rawInput.limit) ? line + (asNumber(rawInput.limit) ?? 0) - 1 : line);
+        const rel = normalizeCandidateRepoPath(val, realRepoRoot);
+        pushFile(rel, line);
+        if (rel && line && endLine && (!focusRange || focusRange.startLine === line)) {
+          focusRange = { startLine: Math.max(1, Math.floor(line)), endLine: Math.max(Math.floor(line), Math.floor(endLine)) };
+        }
+      }
+    }
+    if (Array.isArray(rawInput.files)) {
+      for (const item of rawInput.files) {
+        const rel = typeof item === "string"
+          ? normalizeCandidateRepoPath(item, realRepoRoot)
+          : normalizeCandidateRepoPath(asString(asObject(item).path), realRepoRoot);
+        pushFile(rel);
+      }
+    }
+  }
+
+  if (!files.length && outputText) {
+    for (const rel of extractGraphPathsFromText(outputText, graph)) {
+      pushFile(rel);
+    }
+  }
+
+  return {
+    files: files.slice(0, 8),
+    focusRange,
+    searchHits: searchHits.length ? searchHits.slice(0, 6) : undefined
+  };
+}
+
+function classifyToolAction(kind: string | undefined, nameOrTitle: string, hasFiles: boolean): {
+  phase: StepPhase;
+  actionKind: StepActionKind;
+} {
+  const lowerKind = (kind ?? "").toLowerCase();
+  const lower = nameOrTitle.toLowerCase();
+
+  if (lowerKind === "think" || /\b(think|plan|reason)\b/.test(lower)) {
+    return { phase: "think", actionKind: "thought" };
+  }
+  if (lowerKind === "edit" || lowerKind === "delete" || lowerKind === "move" || /\b(edit|patch|write|replace|apply_diff|create_file)\b/.test(lower)) {
+    const isWrite = /\b(write|create)\b/.test(lower);
+    return { phase: "edit", actionKind: isWrite ? "write" : "edit" };
+  }
+  if (lowerKind === "read" || /\b(read|view|open|show_file|cat)\b/.test(lower)) {
+    return { phase: "read", actionKind: "read" };
+  }
+  if (/\b(glob|list|ls|tree|overview|find_files)\b/.test(lower)) {
+    return { phase: "search", actionKind: "glob" };
+  }
+  if (lowerKind === "search" || /\b(grep|ripgrep|search|find|symbol|reference|rg)\b/.test(lower)) {
+    return { phase: "search", actionKind: "grep" };
+  }
+  if (lowerKind === "execute" || /\b(bash|shell|exec|terminal|command|run|powershell|pwsh)\b/.test(lower)) {
+    return { phase: "command", actionKind: "bash" };
+  }
+  if (hasFiles) {
+    return { phase: "read", actionKind: "read" };
+  }
+  return { phase: "search", actionKind: "grep" };
+}
+
+function buildToolObservation(
+  call: TrackedToolCall,
+  realRepoRoot: string,
+  graph: CodeGraph | null | undefined,
+  redact?: (text: string) => string
+): ToolObservation {
+  const outputRaw = [
+    ...call.contentText,
+    call.rawOutput !== undefined ? extractTextContent(call.rawOutput) : ""
+  ].filter(Boolean).join("\n").trim();
+  const output = redactText(redact, outputRaw || `${call.status === "failed" ? "Failed" : "Completed"}: ${call.title || call.name}`);
+  const collected = collectCandidateFiles(call.locations, call.rawInput, output, realRepoRoot, graph);
+  const { phase, actionKind } = classifyToolAction(call.kind, `${call.name} ${call.title}`, collected.files.length > 0);
+  const searchHits = actionKind === "grep"
+    ? (collected.searchHits ?? collected.files.map((file) => ({ file, line: collected.focusRange?.startLine })))
+    : collected.searchHits;
+
+  return {
+    phase,
+    actionKind,
+    summary: redactText(redact, (call.title || call.name || "ACP 工具调用").slice(0, 140)),
+    output: output.slice(0, 8_000),
+    files: collected.files,
+    focusRange: collected.focusRange,
+    searchHits
+  };
+}
+
+function buildActorPrompt(input: TaskBase): string {
+  const lines: string[] = [
+    "You are exploring a code repository inside ThoughtTour's ACP inspection channel.",
+    "Work strictly with real files in the repository, verify symbols/line numbers before making claims, and stay read-only unless editing is explicitly permitted.",
+    `Repository root: ${input.repoRoot}`
+  ];
+
+  if (input.repoMemoryContext?.trim()) {
+    lines.push("", "## Repository Architecture Memory", input.repoMemoryContext.trim().slice(0, 6_000));
+  }
+  if (input.priorExploredSummary?.trim()) {
+    lines.push("", "## Already Explored Context", input.priorExploredSummary.trim().slice(0, 4_000));
+  }
+  if (input.forkPrefixSteps?.length) {
+    const recent = input.forkPrefixSteps.slice(-6).map((s) =>
+      `#${s.index + 1} [${s.actionKind}] ${s.primaryFile ?? ""} - ${s.toolSummary}`
+    ).join("\n");
+    lines.push("", "## Forked Prefix Steps", recent);
+  }
+  if (input.forkGuidance?.trim()) {
+    lines.push("", "## Fork Guidance", input.forkGuidance.trim());
+  }
+  if (input.priorMessages?.length) {
+    const history = input.priorMessages
+      .slice(-6)
+      .map((msg) => `${msg.role === "assistant" ? "Assistant" : "User"}: ${msg.content.slice(0, 1_500)}`)
+      .join("\n\n");
+    lines.push("", "## Conversation History", history);
+  }
+  lines.push("", "## Current Task", input.task);
+  return lines.join("\n");
+}
+
+function formatMessagesPrompt(messages: ReadonlyArray<{ role: "system" | "user" | "assistant"; content: string }>): string {
+  const systemParts = messages.filter((m) => m.role === "system").map((m) => m.content.trim()).filter(Boolean);
+  const convParts = messages.filter((m) => m.role !== "system").map((m) =>
+    messages.length <= 2 && m.role === "user"
+      ? m.content.trim()
+      : `[${m.role.toUpperCase()}]\n${m.content.trim()}`
+  ).filter(Boolean);
+  if (systemParts.length && convParts.length) {
+    return `${systemParts.join("\n\n")}\n\n---\n\n${convParts.join("\n\n")}`;
+  }
+  return [...systemParts, ...convParts].join("\n\n");
+}
+
+function parseAcpModelList(sessionResult: Data): DshModelOption[] {
+  const models: DshModelOption[] = [];
+  const seen = new Set<string>();
+  const add = (idRaw: unknown, labelRaw?: unknown) => {
+    const id = asString(idRaw).trim();
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    const name = asString(labelRaw).trim() || id;
+    models.push({ id, name });
+  };
+
+  const modelsObj = sessionResult.models;
+  if (Array.isArray(modelsObj)) {
+    for (const item of modelsObj) {
+      if (typeof item === "string") add(item);
+      else {
+        const obj = asObject(item);
+        add(obj.modelId ?? obj.id, obj.name ?? obj.label);
+      }
+    }
+  } else {
+    const obj = asObject(modelsObj);
+    const list = Array.isArray(obj.availableModels) ? obj.availableModels : Array.isArray(obj.models) ? obj.models : [];
+    for (const item of list) {
+      if (typeof item === "string") add(item);
+      else {
+        const entry = asObject(item);
+        add(entry.modelId ?? entry.id, entry.name ?? entry.label);
+      }
+    }
+    if (typeof obj.currentModelId === "string" && obj.currentModelId.trim()) {
+      add(obj.currentModelId, `${obj.currentModelId} (当前默认)`);
+    }
+  }
+
+  const configOptions = Array.isArray(sessionResult.configOptions) ? sessionResult.configOptions : [];
+  for (const optRaw of configOptions) {
+    const opt = asObject(optRaw);
+    if (opt.category === "model" || opt.id === "model") {
+      const choices = Array.isArray(opt.options) ? opt.options : [];
+      for (const choice of choices) {
+        const c = asObject(choice);
+        add(c.value ?? c.id, c.name ?? c.label);
+      }
+    }
+  }
+
+  return models;
+}
+
+function findModelConfigOptionId(sessionResult: Data): string | undefined {
+  const configOptions = Array.isArray(sessionResult.configOptions) ? sessionResult.configOptions : [];
+  for (const optRaw of configOptions) {
+    const opt = asObject(optRaw);
+    if (opt.category === "model" || opt.id === "model") {
+      return asString(opt.id) || undefined;
+    }
+  }
+  return undefined;
+}
+
+function selectPermissionOutcome(
+  params: Data,
+  mode: AcpPermissionMode
+): Data {
+  const toolCall = asObject(params.toolCall);
+  const kind = asString(toolCall.kind).toLowerCase();
+  const title = asString(toolCall.title).toLowerCase();
+  const isReadOnlyTool =
+    kind === "read"
+    || kind === "search"
+    || kind === "think"
+    || kind === "fetch"
+    || /\b(read|view|list|glob|grep|search|find|inspect)\b/.test(title);
+  const isMutating =
+    kind === "edit"
+    || kind === "delete"
+    || kind === "move"
+    || kind === "execute"
+    || (!isReadOnlyTool && /\b(write|edit|delete|remove|bash|shell|exec|command)\b/.test(title));
+
+  const allow = mode === "yolo" ? true : (mode === "approve-reads" || mode === "read-only") ? !isMutating : false;
+
+  const options = Array.isArray(params.options) ? params.options.map((o) => asObject(o)) : [];
+  if (allow) {
+    const picked = options.find((o) => o.kind === "allow_once" || o.kind === "allow_always") ?? options[0];
+    if (picked?.optionId) {
+      return { outcome: { outcome: "selected", optionId: picked.optionId } };
+    }
+    return { outcome: { outcome: "cancelled" } };
+  }
+
+  const reject = options.find((o) => o.kind === "reject_once" || o.kind === "reject_always");
+  if (reject?.optionId) {
+    return { outcome: { outcome: "selected", optionId: reject.optionId } };
+  }
+  return { outcome: { outcome: "cancelled" } };
+}
+
+class AcpJsonRpcClient {
+  private nextId = 1;
+  private pending = new Map<number | string, PendingRpcRequest>();
+  private stderrTail = "";
+  private nonJsonTail = "";
+  private exited = false;
+  private exitError: Error | null = null;
+  private notificationHandler: (method: string, params: Data) => void | Promise<void>;
+
+  constructor(
+    private readonly child: Awaited<ReturnType<typeof spawnAcpProcess>>,
+    onNotification: (method: string, params: Data) => void | Promise<void>,
+    private readonly onRequest: (method: string, params: Data) => Promise<unknown>,
+    private readonly redact?: (text: string) => string
+  ) {
+    this.notificationHandler = onNotification;
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on("line", (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let msg: Data;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          this.appendNonJson(trimmed);
+          return;
+        }
+        msg = parsed as Data;
+      } catch {
+        this.appendNonJson(trimmed);
+        return;
+      }
+
+      if (msg.id !== undefined && msg.method === undefined) {
+        const key = typeof msg.id === "number" || typeof msg.id === "string" ? msg.id : String(msg.id);
+        const entry = this.pending.get(key);
+        if (!entry) return;
+        this.pending.delete(key);
+        if (entry.timer) clearTimeout(entry.timer);
+        if (msg.error !== undefined) {
+          const errObj = asObject(msg.error);
+          const err = new Error(redactText(this.redact, asString(errObj.message) || "ACP JSON-RPC error")) as Error & { code?: unknown };
+          err.code = errObj.code;
+          entry.reject(err);
+        } else {
+          entry.resolve(msg.result);
+        }
+        return;
+      }
+
+      if (typeof msg.method === "string") {
+        if (msg.id !== undefined && msg.id !== null) {
+          void this.handleIncomingRequest(msg.id, msg.method, asObject(msg.params));
+        } else {
+          void Promise.resolve(this.notificationHandler(msg.method, asObject(msg.params))).catch(() => {});
+        }
+      }
+    });
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      this.stderrTail = (this.stderrTail + chunk.toString("utf8")).slice(-3_000);
+    });
+
+    child.on("error", (err) => {
+      this.failAll(err instanceof Error ? err : new Error(String(err)));
+    });
+
+    child.on("exit", (code, signal) => {
+      this.exited = true;
+      const tail = redactText(this.redact, (this.stderrTail || this.nonJsonTail).trim());
+      const detail = tail ? `: ${tail.slice(-400)}` : "";
+      this.failAll(new Error(`ACP process exited (${code ?? signal ?? "unknown"})${detail}`));
+    });
+  }
+
+  private appendNonJson(line: string) {
+    this.nonJsonTail = `${this.nonJsonTail}\n${line}`.slice(-2_000);
+  }
+
+  private async handleIncomingRequest(id: unknown, method: string, params: Data) {
+    try {
+      const result = await this.onRequest(method, params);
+      this.writeMessage({ jsonrpc: "2.0", id, result: result ?? null });
+    } catch (error) {
+      const code = error instanceof RepositoryPathError ? -32602 : -32603;
+      const message = redactText(this.redact, error instanceof Error ? error.message : String(error));
+      this.writeMessage({ jsonrpc: "2.0", id, error: { code, message } });
+    }
+  }
+
+  private failAll(error: Error) {
+    this.exitError = error;
+    for (const [id, entry] of this.pending.entries()) {
+      this.pending.delete(id);
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.reject(error);
+    }
+  }
+
+  private writeMessage(payload: Data) {
+    if (this.exited || !this.child.stdin.writable) return;
+    this.child.stdin.write(`${JSON.stringify(payload)}\n`);
+  }
+
+  sendNotification(method: string, params: Data) {
+    this.writeMessage({ jsonrpc: "2.0", method, params });
+  }
+
+  async request<T = unknown>(method: string, params: Data, timeoutMs: number, signal?: AbortSignal): Promise<T> {
+    if (this.exited) throw this.exitError ?? new Error("ACP process already exited");
+    if (signal?.aborted) throw signal.reason ?? new Error("Aborted");
+
+    const id = this.nextId++;
+    return new Promise<T>((resolvePromise, rejectPromise) => {
+      const onAbort = () => {
+        this.pending.delete(id);
+        if (entry.timer) clearTimeout(entry.timer);
+        rejectPromise(signal?.reason ?? new Error("Aborted"));
+      };
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        signal?.removeEventListener("abort", onAbort);
+        rejectPromise(new Error(`ACP request "${method}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      timer.unref?.();
+
+      const entry: PendingRpcRequest = {
+        resolve: (val) => {
+          signal?.removeEventListener("abort", onAbort);
+          resolvePromise(val as T);
+        },
+        reject: (err) => {
+          signal?.removeEventListener("abort", onAbort);
+          rejectPromise(err);
+        },
+        timer
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.pending.set(id, entry);
+      this.writeMessage({ jsonrpc: "2.0", id, method, params });
+    });
+  }
+
+  setNotificationHandler(fn: (method: string, params: Data) => void | Promise<void>): void {
+    this.notificationHandler = fn;
+  }
+
+  get isAlive(): boolean {
+    return !this.exited;
+  }
+
+  get diagnosticTail(): string {
+    return redactText(this.redact, (this.stderrTail || this.nonJsonTail).trim());
+  }
+}
+
+interface PooledAcpSession {
+  key: string;
+  fingerprint: string;
+  child: Awaited<ReturnType<typeof spawnAcpProcess>>;
+  client: AcpJsonRpcClient;
+  sessionId: string;
+  lastUsedAt: number;
+  idleTimer?: ReturnType<typeof setTimeout>;
+}
+
+const DEFAULT_POOL_IDLE_MS = 10 * 60 * 1000;
+
+export class AcpSessionPool {
+  private readonly entries = new Map<string, PooledAcpSession>();
+
+  constructor(private readonly idleTimeoutMs = DEFAULT_POOL_IDLE_MS) {}
+
+  getLive(key: string, fingerprint: string): PooledAcpSession | undefined {
+    const entry = this.entries.get(key);
+    if (!entry) return undefined;
+    if (
+      entry.fingerprint !== fingerprint ||
+      entry.child.killed ||
+      entry.child.exitCode !== null ||
+      entry.child.signalCode !== null ||
+      !entry.client.isAlive
+    ) {
+      this.dispose(key);
+      return undefined;
+    }
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = undefined;
+    }
+    entry.lastUsedAt = Date.now();
+    return entry;
+  }
+
+  set(
+    key: string,
+    data: {
+      fingerprint: string;
+      child: Awaited<ReturnType<typeof spawnAcpProcess>>;
+      client: AcpJsonRpcClient;
+      sessionId: string;
+    }
+  ): void {
+    this.dispose(key);
+    const entry: PooledAcpSession = {
+      key,
+      fingerprint: data.fingerprint,
+      child: data.child,
+      client: data.client,
+      sessionId: data.sessionId,
+      lastUsedAt: Date.now()
+    };
+    this.entries.set(key, entry);
+    data.child.once("exit", () => {
+      if (this.entries.get(key)?.child === data.child) {
+        this.dispose(key);
+      }
+    });
+    this.armIdleTimer(entry);
+  }
+
+  touch(key: string): void {
+    const entry = this.entries.get(key);
+    if (!entry) return;
+    entry.lastUsedAt = Date.now();
+    this.armIdleTimer(entry);
+  }
+
+  private armIdleTimer(entry: PooledAcpSession): void {
+    if (entry.idleTimer) clearTimeout(entry.idleTimer);
+    entry.idleTimer = setTimeout(() => {
+      if (this.entries.get(entry.key) === entry) {
+        this.dispose(entry.key);
+      }
+    }, this.idleTimeoutMs);
+    entry.idleTimer.unref?.();
+  }
+
+  dispose(key: string): void {
+    const entry = this.entries.get(key);
+    if (!entry) return;
+    if (entry.idleTimer) clearTimeout(entry.idleTimer);
+    this.entries.delete(key);
+    terminateProcessTree(entry.child);
+  }
+
+  disposeAll(): void {
+    for (const key of [...this.entries.keys()]) {
+      this.dispose(key);
+    }
+  }
+}
+
+async function resolveAcpCommandConfig(options: {
+  agentId?: string;
+  command: string;
+  args?: string[];
+  transport?: AcpTransportKind;
+}): Promise<{ command: string; args: string[]; transport: AcpTransportKind }> {
+  const preset = getAcpAgentSpec(options.agentId);
+  const command = options.command.trim() || preset?.command || "";
+  if (!command) {
+    throw new Error("未配置 ACP Agent 启动命令");
+  }
+  const args = options.args !== undefined ? options.args : preset?.args ?? [];
+  const transport = options.transport
+    ?? (command === "claude-agent-acp" || command === "codex-acp" ? "acp-stdio" : preset?.transport ?? "acp-stdio");
+  return { command, args: [...args], transport };
+}
+
+async function writeRepositoryTextInYoloMode(
+  realRepoRoot: string,
+  rawPath: string,
+  content: string
+): Promise<void> {
+  const rel = normalizeCandidateRepoPath(rawPath, realRepoRoot);
+  if (!rel) {
+    throw new RepositoryPathError(`Write access outside repository is not allowed: ${rawPath}`);
+  }
+  const destAbs = resolve(realRepoRoot, rel);
+  const targetDir = dirname(destAbs);
+
+  // Verify the deepest existing ancestor inside repoRoot is not a symlink escape.
+  let probe = targetDir;
+  while (true) {
+    const realProbe = await realpath(probe).catch(() => null);
+    if (realProbe) {
+      if (realProbe !== realRepoRoot) {
+        relativeRepositoryPath(realRepoRoot, realProbe);
+      }
+      break;
+    }
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+
+  await mkdir(targetDir, { recursive: true });
+  const realDir = await realpath(targetDir);
+  if (realDir !== realRepoRoot) {
+    relativeRepositoryPath(realRepoRoot, realDir);
+  }
+  const safeDest = resolve(realDir, basename(destAbs));
+  const existing = await lstat(safeDest).catch(() => null);
+  if (existing?.isSymbolicLink()) {
+    throw new RepositoryPathError("Refusing to write through symbolic link");
+  }
+  await writeFile(safeDest, content, "utf8");
+}
+
+async function handleAcpClientRequest(
+  method: string,
+  params: Data,
+  realRepoRoot: string,
+  permissionMode: AcpPermissionMode
+): Promise<unknown> {
+  if (method === "session/request_permission") {
+    return selectPermissionOutcome(params, permissionMode);
+  }
+  if (method === "fs/read_text_file") {
+    const rawPath = asString(params.path);
+    const rel = normalizeCandidateRepoPath(rawPath, realRepoRoot);
+    if (!rel) {
+      throw new RepositoryPathError(`Access outside repository is not allowed: ${rawPath}`);
+    }
+    const { content } = await readRepositoryText(realRepoRoot, rel);
+    const startLine = asNumber(params.line);
+    const limit = asNumber(params.limit);
+    if (!startLine && !limit) {
+      return { content };
+    }
+    const lines = content.split(/\r?\n/);
+    const offset = Math.max(0, Math.floor(startLine ?? 1) - 1);
+    const sliced = limit && limit > 0 ? lines.slice(offset, offset + Math.floor(limit)) : lines.slice(offset);
+    return { content: sliced.join("\n") };
+  }
+  if (method === "fs/write_text_file") {
+    if (permissionMode !== "yolo") {
+      throw new RepositoryPathError("Write operations are disabled in ThoughtTour ACP mode");
+    }
+    await writeRepositoryTextInYoloMode(realRepoRoot, asString(params.path), asString(params.content));
+    return {};
+  }
+  throw new Error(`Unsupported ACP client request method: ${method}`);
+}
+
+async function initializeAcpSession(
+  client: AcpJsonRpcClient,
+  realRepoRoot: string,
+  model: string | undefined,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  permissionMode: AcpPermissionMode = "read-only"
+): Promise<{ sessionId: string; sessionResult: Data }> {
+  await client.request(
+    "initialize",
+    {
+      protocolVersion: 1,
+      clientInfo: { name: "thought-tour", version: "1.0.0" },
+      clientCapabilities: {
+        fs: { readTextFile: true, writeTextFile: permissionMode === "yolo" },
+        terminal: false
+      }
+    },
+    timeoutMs,
+    signal
+  );
+
+  const sessionResult = asObject(
+    await client.request("session/new", { cwd: realRepoRoot, mcpServers: [] }, timeoutMs, signal)
+  );
+  const sessionId = asString(sessionResult.sessionId);
+  if (!sessionId) {
+    throw new Error("ACP session/new response did not include sessionId");
+  }
+
+  const trimmedModel = model?.trim();
+  const modelsMeta = asObject(sessionResult.models);
+  const configOptions = Array.isArray(sessionResult.configOptions) ? sessionResult.configOptions : [];
+  const modelConfigOpt = configOptions.find((opt) => {
+    const obj = asObject(opt);
+    return obj.category === "model" || obj.id === "model";
+  });
+  const currentModelId = asString(modelsMeta.currentModelId) || asString(asObject(modelConfigOpt).currentValue);
+  if (trimmedModel && trimmedModel !== currentModelId) {
+    try {
+      await client.request("session/set_model", { sessionId, modelId: trimmedModel }, Math.min(timeoutMs, 15_000), signal);
+    } catch {
+      const configId = findModelConfigOptionId(sessionResult);
+      if (configId) {
+        await client.request("session/set_config_option", { sessionId, configId, value: trimmedModel }, Math.min(timeoutMs, 15_000), signal).catch(() => {});
+      }
+    }
+  }
+
+  return { sessionId, sessionResult };
+}
+
+async function runAcpStdioTask(
+  input: AcpTaskOptions,
+  graph: CodeGraph,
+  realRepoRoot: string,
+  command: string,
+  args: string[]
+): Promise<TourStep[]> {
+  const permissionMode = input.permissionMode ?? "read-only";
+  const timeoutMs = input.requestTimeoutMs ?? 180_000;
+  const startedAt = performance.now();
+  const steps: TourStep[] = [];
+  const stepBase = input.stepOffset ?? 0;
+
+  let pendingThought = "";
+  let pendingAssistant = "";
+  let totalThought = "";
+  let totalAssistant = "";
+  let ttftMs: number | undefined;
+  let lastSessionId = "";
+
+  const toolCalls = new Map<string, TrackedToolCall>();
+  let emitChain = Promise.resolve();
+
+  const enqueueEmit = (call: TrackedToolCall) => {
+    if (call.emitted) return;
+    call.emitted = true;
+    const reasoningSnapshot = pendingThought.trim();
+    const assistantSnapshot = pendingAssistant.trim();
+    pendingThought = "";
+    pendingAssistant = "";
+    emitChain = emitChain.then(async () => {
+      const observation = buildToolObservation(call, realRepoRoot, graph, input.redact);
+      const step = makeStep(graph, stepBase + steps.length, observation, {
+        name: call.name,
+        args: call.rawInput,
+        reasoning: reasoningSnapshot,
+        assistant: assistantSnapshot || undefined
+      });
+      steps.push(step);
+      await input.onStep(step);
+    });
+  };
+
+  const pool = input.sessionPool;
+  const poolKey = input.sessionHandleKey;
+  const fingerprint = `${command}\0${args.join("\0")}\0${input.model ?? ""}\0${permissionMode}\0${realRepoRoot}`;
+  const pooled = pool && poolKey ? pool.getLive(poolKey, fingerprint) : undefined;
+  const keepAliveInPool = Boolean(pool && poolKey);
+
+  const handleNotification = (method: string, params: Data) => {
+    if (method !== "session/update") return;
+    const update = asObject(params.update);
+    const updateKind = asString(update.sessionUpdate);
+
+    if (updateKind === "agent_thought_chunk") {
+      const text = extractTextContent(update.content);
+      if (text) {
+        if (ttftMs === undefined) ttftMs = Math.round(performance.now() - startedAt);
+        const safe = redactText(input.redact, text);
+        pendingThought += safe;
+        totalThought += safe;
+        input.onDelta?.({ reasoningDelta: safe });
+      }
+      return;
+    }
+
+    if (updateKind === "agent_message_chunk") {
+      const text = extractTextContent(update.content);
+      if (text) {
+        if (ttftMs === undefined) ttftMs = Math.round(performance.now() - startedAt);
+        const safe = redactText(input.redact, text);
+        pendingAssistant += safe;
+        totalAssistant += safe;
+        input.onDelta?.({ textDelta: safe });
+      }
+      return;
+    }
+
+    if (updateKind === "plan") {
+      const entries = Array.isArray(update.entries) ? update.entries : [];
+      const planText = entries
+        .map((e) => {
+          const obj = asObject(e);
+          const content = asString(obj.content);
+          const status = asString(obj.status);
+          return content ? `${status ? `[${status}] ` : ""}${content}` : "";
+        })
+        .filter(Boolean)
+        .join("\n");
+      if (planText) {
+        const safe = redactText(input.redact, `\n[Plan]\n${planText}\n`);
+        pendingThought += safe;
+        totalThought += safe;
+        input.onDelta?.({ reasoningDelta: safe });
+      }
+      return;
+    }
+
+    if (updateKind === "tool_call" || updateKind === "tool_call_update") {
+      const id = asString(update.toolCallId) || `tool-${toolCalls.size + 1}`;
+      const existing = toolCalls.get(id) ?? {
+        id,
+        name: asString(update.title) || asString(update.kind) || "acp_tool",
+        title: asString(update.title) || "ACP Tool",
+        contentText: [],
+        locations: [],
+        emitted: false
+      };
+      if (asString(update.title)) existing.title = asString(update.title);
+      if (asString(update.kind)) existing.kind = asString(update.kind);
+      if (asString(update.status)) existing.status = asString(update.status);
+      if (update.rawInput && typeof update.rawInput === "object" && !Array.isArray(update.rawInput)) {
+        existing.rawInput = update.rawInput as Data;
+      }
+      if (update.rawOutput !== undefined) existing.rawOutput = update.rawOutput;
+      if (update.content !== undefined) {
+        const text = extractTextContent(update.content);
+        if (text) existing.contentText.push(text);
+      }
+      if (Array.isArray(update.locations)) {
+        const nextLocs: Array<{ path: string; line?: number }> = [];
+        for (const loc of update.locations) {
+          const obj = asObject(loc);
+          const p = asString(obj.path) || asString(obj.uri);
+          if (p) nextLocs.push({ path: p, line: asNumber(obj.line) });
+        }
+        if (nextLocs.length) existing.locations = nextLocs;
+      }
+      toolCalls.set(id, existing);
+
+      if (existing.status === "completed" || existing.status === "failed") {
+        enqueueEmit(existing);
+      }
+    }
+  };
+
+  let child: Awaited<ReturnType<typeof spawnAcpProcess>>;
+  let client: AcpJsonRpcClient;
+  let sessionId = pooled?.sessionId ?? "";
+  let failedOrAborted = false;
+
+  if (pooled) {
+    child = pooled.child;
+    client = pooled.client;
+    client.setNotificationHandler(handleNotification);
+    lastSessionId = sessionId;
+  } else {
+    child = await spawnAcpProcess(command, args, { cwd: realRepoRoot, env: input.env });
+    client = new AcpJsonRpcClient(
+      child,
+      handleNotification,
+      (method, params) => handleAcpClientRequest(method, params, realRepoRoot, permissionMode),
+      input.redact
+    );
+  }
+
+  const abortHandler = () => {
+    failedOrAborted = true;
+    if (lastSessionId) {
+      client.sendNotification("session/cancel", { sessionId: lastSessionId });
+    }
+    if (pool && poolKey) {
+      pool.dispose(poolKey);
+    } else {
+      terminateProcessTree(child);
+    }
+  };
+  input.signal?.addEventListener("abort", abortHandler, { once: true });
+
+  try {
+    const promptText = pooled ? input.task : buildActorPrompt(input);
+    if (!pooled) {
+      const initialized = await initializeAcpSession(
+        client,
+        realRepoRoot,
+        input.model,
+        Math.min(timeoutMs, 30_000),
+        input.signal,
+        permissionMode
+      );
+      sessionId = initialized.sessionId;
+      lastSessionId = sessionId;
+      if (keepAliveInPool && pool && poolKey) {
+        pool.set(poolKey, { fingerprint, child, client, sessionId });
+      }
+    }
+
+    const promptResult = asObject(
+      await client.request(
+        "session/prompt",
+        { sessionId, prompt: [{ type: "text", text: promptText }] },
+        timeoutMs,
+        input.signal
+      )
+    );
+
+    for (const call of toolCalls.values()) {
+      if (!call.emitted) enqueueEmit(call);
+    }
+    await emitChain;
+
+    if (!steps.length || pendingThought.trim() || pendingAssistant.trim()) {
+      const finalAssistant = (pendingAssistant || totalAssistant).trim();
+      const summaryText = finalAssistant || redactText(input.redact, `ACP Agent (${input.agentId ?? command}) 完成分析`);
+      const files = extractGraphPathsFromText(summaryText, graph);
+      const step = makeStep(
+        graph,
+        stepBase + steps.length,
+        {
+          phase: "think",
+          actionKind: "summary",
+          summary: summaryText.slice(0, 140),
+          output: summaryText.slice(0, 8_000),
+          files
+        },
+        {
+          name: "acp_summary",
+          reasoning: pendingThought.trim(),
+          assistant: finalAssistant
+        }
+      );
+      steps.push(step);
+      await input.onStep(step);
+    }
+
+    const usageObj = asObject(promptResult.usage);
+    const promptTokens = asNumber(usageObj.inputTokens ?? usageObj.promptTokens) ?? estimateTokens(promptText);
+    const completionTokens = asNumber(usageObj.outputTokens ?? usageObj.completionTokens) ?? estimateTokens(totalAssistant);
+    const reasoningTokens = asNumber(usageObj.thoughtTokens ?? usageObj.reasoningTokens) ?? estimateTokens(totalThought);
+    const cachedTokens = asNumber(usageObj.cachedReadTokens ?? usageObj.cachedInputTokens) ?? 0;
+
+    input.onTelemetry?.({
+      id: randomUUID(),
+      role: "actor",
+      model: input.model || `${input.agentId ?? "acp"}-default`,
+      apiStyle: "acp",
+      timestamp: new Date().toISOString(),
+      latencyMs: Math.round(performance.now() - startedAt),
+      ttftMs,
+      promptTokens,
+      cachedTokens,
+      completionTokens,
+      reasoningTokens,
+      retries: 0,
+      repairAttempts: 0,
+      fallbackUsed: false,
+      toolCallCount: steps.length,
+      status: "ok"
+    });
+
+    if (keepAliveInPool && pool && poolKey && !input.signal?.aborted) {
+      pool.touch(poolKey);
+    }
+
+    return steps;
+  } catch (err) {
+    failedOrAborted = true;
+    throw err;
+  } finally {
+    input.signal?.removeEventListener("abort", abortHandler);
+    if (!keepAliveInPool || failedOrAborted || input.signal?.aborted) {
+      if (keepAliveInPool && pool && poolKey) {
+        pool.dispose(poolKey);
+      } else {
+        terminateProcessTree(child);
+      }
+    }
+  }
+}
+
+async function runClaudeStreamJsonTask(
+  input: AcpTaskOptions,
+  graph: CodeGraph,
+  realRepoRoot: string,
+  command: string,
+  baseArgs: string[]
+): Promise<TourStep[]> {
+  const permissionMode = input.permissionMode ?? "read-only";
+  const timeoutMs = input.requestTimeoutMs ?? 180_000;
+  const startedAt = performance.now();
+  const args = [...baseArgs];
+  if (!args.includes("-p") && !args.includes("--print")) args.unshift("-p");
+  if (!args.includes("--output-format")) args.push("--output-format", "stream-json");
+  if (!args.includes("--verbose")) args.push("--verbose");
+  if (!args.includes("--include-partial-messages")) args.push("--include-partial-messages");
+  if (permissionMode === "read-only" || permissionMode === "approve-reads") {
+    if (!args.includes("--allowedTools") && !args.includes("--allowed-tools")) {
+      args.push("--allowedTools", "Read,Grep,Glob,LS");
+    }
+    if (!args.includes("--disallowedTools") && !args.includes("--disallowed-tools")) {
+      args.push("--disallowedTools", "Edit,Write,MultiEdit,NotebookEdit,Bash");
+    }
+  }
+  if (input.model?.trim() && !args.includes("--model")) {
+    args.push("--model", input.model.trim());
+  }
+
+  const promptText = buildActorPrompt(input);
+  const child = await spawnAcpProcess(command, args, { cwd: realRepoRoot, env: input.env });
+  const steps: TourStep[] = [];
+  const stepBase = input.stepOffset ?? 0;
+  const pendingTools = new Map<string, TrackedToolCall>();
+
+  let pendingThought = "";
+  let pendingAssistant = "";
+  let totalThought = "";
+  let totalAssistant = "";
+  let streamedThinkingDelta = false;
+  let streamedTextDelta = false;
+  let ttftMs: number | undefined;
+  let stderrTail = "";
+  let resultUsage: Data = {};
+  let emitChain = Promise.resolve();
+
+  const emitToolCall = (call: TrackedToolCall) => {
+    if (call.emitted) return;
+    call.emitted = true;
+    const reasoningSnapshot = pendingThought.trim();
+    const assistantSnapshot = pendingAssistant.trim();
+    pendingThought = "";
+    pendingAssistant = "";
+    emitChain = emitChain.then(async () => {
+      const obs = buildToolObservation(call, realRepoRoot, graph, input.redact);
+      const step = makeStep(graph, stepBase + steps.length, obs, {
+        name: call.name,
+        args: call.rawInput,
+        reasoning: reasoningSnapshot,
+        assistant: assistantSnapshot || undefined
+      });
+      steps.push(step);
+      await input.onStep(step);
+    });
+  };
+
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderrTail = (stderrTail + chunk.toString("utf8")).slice(-3_000);
+  });
+
+  const timeoutHandle = setTimeout(() => terminateProcessTree(child), timeoutMs);
+  timeoutHandle.unref?.();
+  const onAbort = () => terminateProcessTree(child);
+  input.signal?.addEventListener("abort", onAbort, { once: true });
+
+  const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let event: Data;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      event = parsed as Data;
+    } catch {
+      return;
+    }
+
+    const type = asString(event.type);
+    if (type === "stream_event") {
+      const inner = asObject(event.event);
+      if (inner.type === "content_block_delta") {
+        const delta = asObject(inner.delta);
+        if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+          streamedThinkingDelta = true;
+          if (ttftMs === undefined) ttftMs = Math.round(performance.now() - startedAt);
+          const safe = redactText(input.redact, delta.thinking);
+          pendingThought += safe;
+          totalThought += safe;
+          input.onDelta?.({ reasoningDelta: safe });
+        } else if (delta.type === "text_delta" && typeof delta.text === "string") {
+          streamedTextDelta = true;
+          if (ttftMs === undefined) ttftMs = Math.round(performance.now() - startedAt);
+          const safe = redactText(input.redact, delta.text);
+          pendingAssistant += safe;
+          totalAssistant += safe;
+          input.onDelta?.({ textDelta: safe });
+        }
+      }
+      return;
+    }
+
+    if (type === "assistant") {
+      const message = asObject(event.message);
+      const blocks = Array.isArray(message.content) ? message.content : [];
+      for (const blockRaw of blocks) {
+        const block = asObject(blockRaw);
+        if (block.type === "thinking" && typeof block.thinking === "string") {
+          if (!streamedThinkingDelta) {
+            if (ttftMs === undefined) ttftMs = Math.round(performance.now() - startedAt);
+            const safe = redactText(input.redact, block.thinking);
+            pendingThought += safe;
+            totalThought += safe;
+            input.onDelta?.({ reasoningDelta: safe });
+          }
+          streamedThinkingDelta = false;
+        } else if (block.type === "text" && typeof block.text === "string") {
+          if (!streamedTextDelta) {
+            if (ttftMs === undefined) ttftMs = Math.round(performance.now() - startedAt);
+            const safe = redactText(input.redact, block.text);
+            pendingAssistant += safe;
+            totalAssistant += safe;
+            input.onDelta?.({ textDelta: safe });
+          }
+          streamedTextDelta = false;
+        } else if (block.type === "tool_use") {
+          const id = asString(block.id) || `tool-${pendingTools.size + 1}`;
+          const name = asString(block.name) || "claude_tool";
+          pendingTools.set(id, {
+            id,
+            name,
+            title: name,
+            kind: name,
+            rawInput: asObject(block.input),
+            contentText: [],
+            locations: [],
+            emitted: false
+          });
+        }
+      }
+      return;
+    }
+
+    if (type === "user") {
+      const message = asObject(event.message);
+      const blocks = Array.isArray(message.content) ? message.content : [];
+      for (const blockRaw of blocks) {
+        const block = asObject(blockRaw);
+        if (block.type === "tool_result") {
+          const id = asString(block.tool_use_id);
+          const existing = pendingTools.get(id) ?? {
+            id,
+            name: "claude_tool",
+            title: "Claude Tool",
+            contentText: [],
+            locations: [],
+            emitted: false
+          };
+          existing.status = block.is_error ? "failed" : "completed";
+          existing.rawOutput = block.content;
+          emitToolCall(existing);
+        }
+      }
+      return;
+    }
+
+    if (type === "result") {
+      resultUsage = asObject(event.usage);
+      if (typeof event.result === "string" && !totalAssistant.trim()) {
+        const safe = redactText(input.redact, event.result);
+        totalAssistant = safe;
+        pendingAssistant += safe;
+        input.onDelta?.({ textDelta: safe });
+      }
+    }
+  });
+
+  child.stdin.write(promptText);
+  child.stdin.end();
+
+  const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+    child.on("error", rejectExit);
+    child.on("exit", (code) => resolveExit(code));
+  }).finally(() => {
+    clearTimeout(timeoutHandle);
+    input.signal?.removeEventListener("abort", onAbort);
+  });
+
+  for (const call of pendingTools.values()) {
+    if (!call.emitted) emitToolCall(call);
+  }
+  await emitChain;
+
+  if (exitCode !== 0 && !steps.length && !totalAssistant.trim()) {
+    throw new Error(`Claude CLI exited with ${exitCode}: ${redactText(input.redact, stderrTail.trim())}`);
+  }
+
+  if (!steps.length || pendingThought.trim() || pendingAssistant.trim()) {
+    const summaryText = (pendingAssistant || totalAssistant).trim() || "Claude CLI 分析完成";
+    const step = makeStep(
+      graph,
+      stepBase + steps.length,
+      {
+        phase: "think",
+        actionKind: "summary",
+        summary: summaryText.slice(0, 140),
+        output: summaryText.slice(0, 8_000),
+        files: extractGraphPathsFromText(summaryText, graph)
+      },
+      { name: "claude_summary", reasoning: pendingThought.trim(), assistant: totalAssistant.trim() }
+    );
+    steps.push(step);
+    await input.onStep(step);
+  }
+
+  input.onTelemetry?.({
+    id: randomUUID(),
+    role: "actor",
+    model: input.model || "claude-cli",
+    apiStyle: "acp",
+    timestamp: new Date().toISOString(),
+    latencyMs: Math.round(performance.now() - startedAt),
+    ttftMs,
+    promptTokens: asNumber(resultUsage.input_tokens) ?? estimateTokens(promptText),
+    cachedTokens: asNumber(resultUsage.cache_read_input_tokens) ?? 0,
+    completionTokens: asNumber(resultUsage.output_tokens) ?? estimateTokens(totalAssistant),
+    reasoningTokens: asNumber(asObject(resultUsage.output_tokens_details).thinking_tokens) ?? estimateTokens(totalThought),
+    retries: 0,
+    repairAttempts: 0,
+    fallbackUsed: false,
+    toolCallCount: steps.length,
+    status: exitCode === 0 ? "ok" : "error"
+  });
+
+  return steps;
+}
+
+async function runCodexExecJsonlTask(
+  input: AcpTaskOptions,
+  graph: CodeGraph,
+  realRepoRoot: string,
+  command: string,
+  baseArgs: string[]
+): Promise<TourStep[]> {
+  const permissionMode = input.permissionMode ?? "read-only";
+  const timeoutMs = input.requestTimeoutMs ?? 180_000;
+  const startedAt = performance.now();
+  const args = [...baseArgs];
+  if (!args.includes("exec")) args.unshift("exec");
+  if (!args.includes("--json")) args.push("--json");
+  if (!args.includes("-C") && !args.includes("--cd")) args.push("-C", realRepoRoot);
+  if (permissionMode !== "yolo" && !args.includes("-s") && !args.includes("--sandbox")) {
+    args.push("-s", "read-only");
+  }
+  if (input.model?.trim() && !args.includes("-m") && !args.includes("--model")) {
+    args.push("-m", input.model.trim());
+  }
+  if (!args.includes("-")) args.push("-");
+
+  const promptText = buildActorPrompt(input);
+  const child = await spawnAcpProcess(command, args, { cwd: realRepoRoot, env: input.env });
+  const steps: TourStep[] = [];
+  const stepBase = input.stepOffset ?? 0;
+
+  let pendingThought = "";
+  let pendingAssistant = "";
+  let totalThought = "";
+  let totalAssistant = "";
+  let ttftMs: number | undefined;
+  let stderrTail = "";
+  let fatalError = "";
+  let usageData: Data = {};
+  let emitChain = Promise.resolve();
+
+  const enqueueStep = (call: TrackedToolCall) => {
+    const reasoningSnapshot = pendingThought.trim();
+    const assistantSnapshot = pendingAssistant.trim();
+    pendingThought = "";
+    pendingAssistant = "";
+    emitChain = emitChain.then(async () => {
+      const obs = buildToolObservation(call, realRepoRoot, graph, input.redact);
+      const step = makeStep(graph, stepBase + steps.length, obs, {
+        name: call.name,
+        args: call.rawInput,
+        reasoning: reasoningSnapshot,
+        assistant: assistantSnapshot || undefined
+      });
+      steps.push(step);
+      await input.onStep(step);
+    });
+  };
+
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderrTail = (stderrTail + chunk.toString("utf8")).slice(-3_000);
+  });
+
+  const timeoutHandle = setTimeout(() => terminateProcessTree(child), timeoutMs);
+  timeoutHandle.unref?.();
+  const onAbort = () => terminateProcessTree(child);
+  input.signal?.addEventListener("abort", onAbort, { once: true });
+
+  const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let event: Data;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      event = parsed as Data;
+    } catch {
+      return;
+    }
+
+    const type = asString(event.type);
+    if (type === "turn.completed") {
+      usageData = asObject(event.usage);
+      return;
+    }
+    if (type === "turn.failed") {
+      fatalError = redactText(input.redact, asString(asObject(event.error).message) || asString(event.message) || "Codex turn failed");
+      return;
+    }
+    if (type === "error") {
+      fatalError = redactText(input.redact, asString(event.message) || "Codex error");
+      return;
+    }
+
+    if (type === "item.completed" || type === "item.updated") {
+      const item = asObject(event.item);
+      const itemType = asString(item.type);
+      const text = asString(item.text) || extractTextContent(item.content);
+      if (itemType === "reasoning" && type === "item.completed" && text) {
+        if (ttftMs === undefined) ttftMs = Math.round(performance.now() - startedAt);
+        const safe = redactText(input.redact, text);
+        pendingThought += (pendingThought ? "\n" : "") + safe;
+        totalThought += (totalThought ? "\n" : "") + safe;
+        input.onDelta?.({ reasoningDelta: safe });
+        return;
+      }
+      if (itemType === "agent_message" && type === "item.completed" && text) {
+        if (ttftMs === undefined) ttftMs = Math.round(performance.now() - startedAt);
+        const safe = redactText(input.redact, text);
+        pendingAssistant += (pendingAssistant ? "\n" : "") + safe;
+        totalAssistant += (totalAssistant ? "\n" : "") + safe;
+        input.onDelta?.({ textDelta: safe });
+        return;
+      }
+      if (type === "item.completed" && itemType === "command_execution") {
+        const cmd = asString(item.command);
+        const output = asString(item.aggregated_output);
+        enqueueStep({
+          id: asString(item.id) || `cmd-${steps.length + 1}`,
+          name: "codex_command",
+          title: cmd || "Codex Command",
+          kind: "execute",
+          status: item.exit_code === 0 || item.exit_code === undefined ? "completed" : "failed",
+          rawInput: cmd ? { command: cmd } : undefined,
+          rawOutput: output,
+          contentText: [output].filter(Boolean),
+          locations: [],
+          emitted: true
+        });
+        return;
+      }
+      if (type === "item.completed" && itemType === "file_change") {
+        const changes = Array.isArray(item.changes) ? item.changes : [];
+        const locations = changes
+          .map((c) => asString(asObject(c).path))
+          .filter(Boolean)
+          .map((path) => ({ path }));
+        enqueueStep({
+          id: asString(item.id) || `file-${steps.length + 1}`,
+          name: "codex_file_change",
+          title: "File Changes",
+          kind: "edit",
+          status: "completed",
+          rawOutput: changes,
+          contentText: [JSON.stringify(changes, null, 2)],
+          locations,
+          emitted: true
+        });
+        return;
+      }
+      if (type === "item.completed" && itemType === "mcp_tool_call") {
+        const toolName = asString(item.tool) || "mcp_tool";
+        enqueueStep({
+          id: asString(item.id) || `mcp-${steps.length + 1}`,
+          name: toolName,
+          title: toolName,
+          kind: "search",
+          status: asString(item.status) === "failed" ? "failed" : "completed",
+          rawInput: asObject(item.arguments),
+          rawOutput: item.result ?? item.error,
+          contentText: [],
+          locations: [],
+          emitted: true
+        });
+        return;
+      }
+    }
+
+    const msg = asObject(event.msg);
+    if (Object.keys(msg).length) {
+      const msgType = asString(msg.type);
+      if ((msgType === "agent_reasoning_delta" || msgType === "agent_reasoning") && typeof (msg.delta ?? msg.text) === "string") {
+        if (ttftMs === undefined) ttftMs = Math.round(performance.now() - startedAt);
+        const safe = redactText(input.redact, String(msg.delta ?? msg.text));
+        pendingThought += safe;
+        totalThought += safe;
+        input.onDelta?.({ reasoningDelta: safe });
+      } else if ((msgType === "agent_message_delta" || msgType === "agent_message") && typeof (msg.delta ?? msg.message) === "string") {
+        if (ttftMs === undefined) ttftMs = Math.round(performance.now() - startedAt);
+        const safe = redactText(input.redact, String(msg.delta ?? msg.message));
+        pendingAssistant += safe;
+        totalAssistant += safe;
+        input.onDelta?.({ textDelta: safe });
+      }
+    }
+  });
+
+  child.stdin.write(promptText);
+  child.stdin.end();
+
+  const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+    child.on("error", rejectExit);
+    child.on("exit", (code) => resolveExit(code));
+  }).finally(() => {
+    clearTimeout(timeoutHandle);
+    input.signal?.removeEventListener("abort", onAbort);
+  });
+
+  await emitChain;
+
+  if ((exitCode !== 0 || fatalError) && !steps.length && !totalAssistant.trim()) {
+    throw new Error(
+      fatalError
+        ? `Codex CLI failed: ${fatalError}`
+        : `Codex CLI exited with ${exitCode}: ${redactText(input.redact, stderrTail.trim())}`
+    );
+  }
+
+  if (!steps.length || pendingThought.trim() || pendingAssistant.trim()) {
+    const summaryText = (pendingAssistant || totalAssistant).trim() || "Codex CLI 分析完成";
+    const step = makeStep(
+      graph,
+      stepBase + steps.length,
+      {
+        phase: "think",
+        actionKind: "summary",
+        summary: summaryText.slice(0, 140),
+        output: summaryText.slice(0, 8_000),
+        files: extractGraphPathsFromText(summaryText, graph)
+      },
+      { name: "codex_summary", reasoning: pendingThought.trim(), assistant: totalAssistant.trim() }
+    );
+    steps.push(step);
+    await input.onStep(step);
+  }
+
+  input.onTelemetry?.({
+    id: randomUUID(),
+    role: "actor",
+    model: input.model || "codex-cli",
+    apiStyle: "acp",
+    timestamp: new Date().toISOString(),
+    latencyMs: Math.round(performance.now() - startedAt),
+    ttftMs,
+    promptTokens: asNumber(usageData.input_tokens) ?? estimateTokens(promptText),
+    cachedTokens: asNumber(usageData.cached_input_tokens) ?? 0,
+    completionTokens: asNumber(usageData.output_tokens) ?? estimateTokens(totalAssistant),
+    reasoningTokens: asNumber(usageData.reasoning_output_tokens) ?? estimateTokens(totalThought),
+    retries: 0,
+    repairAttempts: 0,
+    fallbackUsed: false,
+    toolCallCount: steps.length,
+    status: exitCode === 0 ? "ok" : "error"
+  });
+
+  return steps;
+}
+
+export async function runAcpAgentTask(input: AcpTaskOptions): Promise<TourStep[]> {
+  const graph = await taskGraph(input);
+  const realRepoRoot = await realpath(input.repoRoot);
+  const { command, args, transport } = await resolveAcpCommandConfig(input);
+
+  if (transport === "claude-stream-json") {
+    return runClaudeStreamJsonTask(input, graph, realRepoRoot, command, args);
+  }
+  if (transport === "codex-exec-jsonl") {
+    return runCodexExecJsonlTask(input, graph, realRepoRoot, command, args);
+  }
+  return runAcpStdioTask(input, graph, realRepoRoot, command, args);
+}
+
+export async function probeAcpAgentModels(options: AcpProbeModelsOptions): Promise<RemoteModelListResponse> {
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  try {
+    const { command, args, transport } = await resolveAcpCommandConfig(options);
+    if (transport === "claude-stream-json" || transport === "codex-exec-jsonl") {
+      const providers = await discoverProviders();
+      const models: DshModelOption[] = [];
+      const seen = new Set<string>();
+      for (const provider of providers) {
+        const matches = transport === "claude-stream-json"
+          ? provider.providerId === "claude-code" || provider.providerId === "anthropic" || provider.sourceKind === "claude-code"
+          : provider.providerId === "codex" || provider.providerId.startsWith("codex:") || provider.providerId === "openai" || provider.sourceKind === "codex";
+        if (!matches) continue;
+        for (const m of provider.models) {
+          if (seen.has(m.id)) continue;
+          seen.add(m.id);
+          models.push(m);
+        }
+      }
+      return { ok: true, models, endpointUrl: `acp://${command}` };
+    }
+
+    const realRepoRoot = await realpath(options.cwd);
+    const child = await spawnAcpProcess(command, args, { cwd: realRepoRoot, env: options.env });
+    const client = new AcpJsonRpcClient(
+      child,
+      () => {},
+      () => Promise.reject(new Error("Unexpected client request during probe"))
+    );
+    try {
+      const { sessionResult } = await initializeAcpSession(client, realRepoRoot, undefined, timeoutMs);
+      const models = parseAcpModelList(sessionResult);
+      if (models.length === 0 && options.agentId === "dsh") {
+        const providers = await discoverProviders();
+        const seen = new Set<string>();
+        for (const provider of providers) {
+          if (provider.sourceKind !== "dsh") continue;
+          for (const m of provider.models) {
+            if (seen.has(m.id)) continue;
+            seen.add(m.id);
+            models.push(m);
+          }
+        }
+      }
+      return { ok: true, models, endpointUrl: `acp://${command}` };
+    } finally {
+      terminateProcessTree(child);
+    }
+  } catch (error) {
+    return {
+      ok: false,
+      models: [],
+      error: error instanceof Error ? error.message : String(error)
+    };
+  }
+}
+
+export async function runAcpTextPrompt(options: AcpTextPromptOptions): Promise<AcpTextPromptResult> {
+  const timeoutMs = options.timeoutMs ?? 90_000;
+  const startedAt = performance.now();
+  const realRepoRoot = await realpath(options.cwd);
+  const { command, args, transport } = await resolveAcpCommandConfig(options);
+  const promptText = formatMessagesPrompt(options.messages);
+
+  if (transport === "claude-stream-json") {
+    let text = "";
+    let usage = { promptTokens: estimateTokens(promptText), cachedTokens: 0, completionTokens: 0, reasoningTokens: 0 };
+    let ttftMs: number | undefined;
+    const cliArgs = [...args];
+    if (!cliArgs.includes("-p") && !cliArgs.includes("--print")) cliArgs.unshift("-p");
+    if (!cliArgs.includes("--output-format")) cliArgs.push("--output-format", "stream-json");
+    if (!cliArgs.includes("--verbose")) cliArgs.push("--verbose");
+    if (!cliArgs.includes("--include-partial-messages")) cliArgs.push("--include-partial-messages");
+    if (!cliArgs.includes("--tools")) cliArgs.push("--tools", "");
+    if (options.model?.trim() && !cliArgs.includes("--model")) cliArgs.push("--model", options.model.trim());
+
+    const child = await spawnAcpProcess(command, cliArgs, { cwd: realRepoRoot, env: options.env });
+    const timeoutHandle = setTimeout(() => terminateProcessTree(child), timeoutMs);
+    timeoutHandle.unref?.();
+    const onAbort = () => terminateProcessTree(child);
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+
+    let streamedText = false;
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on("line", (line) => {
+      try {
+        const ev = JSON.parse(line) as Data;
+        if (ev.type === "stream_event") {
+          const inner = asObject(ev.event);
+          const delta = asObject(inner.delta);
+          if (inner.type === "content_block_delta" && delta.type === "text_delta" && typeof delta.text === "string") {
+            streamedText = true;
+            if (ttftMs === undefined) ttftMs = Math.round(performance.now() - startedAt);
+            const safe = redactText(options.redact, delta.text);
+            text += safe;
+            options.onDelta?.(safe);
+          }
+        } else if (ev.type === "assistant") {
+          const blocks = Array.isArray(asObject(ev.message).content) ? (asObject(ev.message).content as unknown[]) : [];
+          for (const b of blocks) {
+            const obj = asObject(b);
+            if (obj.type === "text" && typeof obj.text === "string") {
+              if (!streamedText) {
+                if (ttftMs === undefined) ttftMs = Math.round(performance.now() - startedAt);
+                const safe = redactText(options.redact, obj.text);
+                text += safe;
+                options.onDelta?.(safe);
+              }
+              streamedText = false;
+            }
+          }
+        } else if (ev.type === "result") {
+          const u = asObject(ev.usage);
+          usage = {
+            promptTokens: asNumber(u.input_tokens) ?? usage.promptTokens,
+            cachedTokens: asNumber(u.cache_read_input_tokens) ?? 0,
+            completionTokens: asNumber(u.output_tokens) ?? estimateTokens(text),
+            reasoningTokens: asNumber(asObject(u.output_tokens_details).thinking_tokens) ?? 0
+          };
+          if (typeof ev.result === "string" && !text.trim()) {
+            text = redactText(options.redact, ev.result);
+            options.onDelta?.(text);
+          }
+        }
+      } catch {
+        // Ignore non-JSON lines.
+      }
+    });
+
+    child.stdin.write(promptText);
+    child.stdin.end();
+
+    await new Promise<void>((resolveExit, rejectExit) => {
+      child.on("error", rejectExit);
+      child.on("exit", () => resolveExit());
+    }).finally(() => {
+      clearTimeout(timeoutHandle);
+      options.signal?.removeEventListener("abort", onAbort);
+    });
+
+    return {
+      text: text.trim() || undefined,
+      usage: { ...usage, completionTokens: usage.completionTokens || estimateTokens(text) },
+      latencyMs: Math.round(performance.now() - startedAt),
+      ttftMs
+    };
+  }
+
+  if (transport === "codex-exec-jsonl") {
+    let text = "";
+    let fatalError = "";
+    let usage = { promptTokens: estimateTokens(promptText), cachedTokens: 0, completionTokens: 0, reasoningTokens: 0 };
+    let ttftMs: number | undefined;
+    const cliArgs = [...args];
+    if (!cliArgs.includes("exec")) cliArgs.unshift("exec");
+    if (!cliArgs.includes("--json")) cliArgs.push("--json");
+    if (!cliArgs.includes("-C") && !cliArgs.includes("--cd")) cliArgs.push("-C", realRepoRoot);
+    if (!cliArgs.includes("-s") && !cliArgs.includes("--sandbox")) cliArgs.push("-s", "read-only");
+    if (!cliArgs.some((a) => a.includes("model_reasoning_effort"))) {
+      cliArgs.push("-c", 'model_reasoning_effort="low"');
+    }
+    if (options.model?.trim() && !cliArgs.includes("-m") && !cliArgs.includes("--model")) cliArgs.push("-m", options.model.trim());
+    if (!cliArgs.includes("-")) cliArgs.push("-");
+
+    const child = await spawnAcpProcess(command, cliArgs, { cwd: realRepoRoot, env: options.env });
+    let stderrTail = "";
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-3_000);
+    });
+    const timeoutHandle = setTimeout(() => terminateProcessTree(child), timeoutMs);
+    timeoutHandle.unref?.();
+    const onAbort = () => terminateProcessTree(child);
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on("line", (line) => {
+      try {
+        const ev = JSON.parse(line) as Data;
+        if (ev.type === "item.completed") {
+          const item = asObject(ev.item);
+          if (item.type === "agent_message" && typeof item.text === "string") {
+            if (ttftMs === undefined) ttftMs = Math.round(performance.now() - startedAt);
+            const safe = redactText(options.redact, item.text);
+            text += (text ? "\n" : "") + safe;
+            options.onDelta?.(safe);
+          }
+        } else if (ev.type === "turn.failed") {
+          fatalError = redactText(options.redact, asString(asObject(ev.error).message) || asString(ev.message) || "Codex turn failed");
+        } else if (ev.type === "error") {
+          fatalError = redactText(options.redact, asString(ev.message) || "Codex error");
+        } else if (ev.type === "turn.completed") {
+          const u = asObject(ev.usage);
+          usage = {
+            promptTokens: asNumber(u.input_tokens) ?? usage.promptTokens,
+            cachedTokens: asNumber(u.cached_input_tokens) ?? 0,
+            completionTokens: asNumber(u.output_tokens) ?? estimateTokens(text),
+            reasoningTokens: asNumber(u.reasoning_output_tokens) ?? 0
+          };
+        }
+      } catch {
+        // Ignore non-JSON lines.
+      }
+    });
+
+    child.stdin.write(promptText);
+    child.stdin.end();
+
+    const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+      child.on("error", rejectExit);
+      child.on("exit", (code) => resolveExit(code));
+    }).finally(() => {
+      clearTimeout(timeoutHandle);
+      options.signal?.removeEventListener("abort", onAbort);
+    });
+
+    if ((exitCode !== 0 || fatalError) && !text.trim()) {
+      throw new Error(
+        fatalError
+          ? `Codex CLI failed: ${fatalError}`
+          : `Codex CLI exited with ${exitCode}: ${redactText(options.redact, stderrTail.trim())}`
+      );
+    }
+
+    return {
+      text: text.trim() || undefined,
+      usage: { ...usage, completionTokens: usage.completionTokens || estimateTokens(text) },
+      latencyMs: Math.round(performance.now() - startedAt),
+      ttftMs
+    };
+  }
+
+  // Standard ACP JSON-RPC 2.0 text prompt
+  let assistantText = "";
+  let thoughtText = "";
+  let ttftMs: number | undefined;
+  let lastSessionId = "";
+
+  const child = await spawnAcpProcess(command, args, { cwd: realRepoRoot, env: options.env });
+  const client = new AcpJsonRpcClient(
+    child,
+    (method, params) => {
+      if (method !== "session/update") return;
+      const update = asObject(params.update);
+      if (update.sessionUpdate === "agent_thought_chunk") {
+        thoughtText += extractTextContent(update.content);
+      } else if (update.sessionUpdate === "agent_message_chunk") {
+        const chunk = redactText(options.redact, extractTextContent(update.content));
+        if (chunk) {
+          if (ttftMs === undefined) ttftMs = Math.round(performance.now() - startedAt);
+          assistantText += chunk;
+          options.onDelta?.(chunk);
+        }
+      }
+    },
+    (method, params) => handleAcpClientRequest(method, params, realRepoRoot, options.permissionMode ?? "read-only"),
+    options.redact
+  );
+
+  const onAbort = () => {
+    if (lastSessionId) client.sendNotification("session/cancel", { sessionId: lastSessionId });
+    terminateProcessTree(child);
+  };
+  options.signal?.addEventListener("abort", onAbort, { once: true });
+
+  try {
+    const { sessionId } = await initializeAcpSession(client, realRepoRoot, options.model, Math.min(timeoutMs, 30_000), options.signal);
+    lastSessionId = sessionId;
+    const promptResult = asObject(
+      await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: promptText }] }, timeoutMs, options.signal)
+    );
+    const usageObj = asObject(promptResult.usage);
+    const usage = {
+      promptTokens: asNumber(usageObj.inputTokens ?? usageObj.promptTokens) ?? estimateTokens(promptText),
+      cachedTokens: asNumber(usageObj.cachedReadTokens ?? usageObj.cachedInputTokens) ?? 0,
+      completionTokens: asNumber(usageObj.outputTokens ?? usageObj.completionTokens) ?? estimateTokens(assistantText),
+      reasoningTokens: asNumber(usageObj.thoughtTokens ?? usageObj.reasoningTokens) ?? estimateTokens(thoughtText)
+    };
+    return {
+      text: assistantText.trim() || undefined,
+      usage,
+      latencyMs: Math.round(performance.now() - startedAt),
+      ttftMs
+    };
+  } finally {
+    options.signal?.removeEventListener("abort", onAbort);
+    terminateProcessTree(child);
+  }
+}

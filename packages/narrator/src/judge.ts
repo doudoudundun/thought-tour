@@ -148,7 +148,7 @@ export async function evaluateNoteWithJudge(
   const grounding = verifyNarratorNote(note, ctx);
   const deterministic = scoreFromGrounding(note, ctx, grounding);
 
-  if (!judgeConfig?.enabled || !judgeConfig.baseUrl.trim() || !judgeConfig.model.trim()) {
+  if (!judgeConfig?.enabled || (!judgeConfig.customTransport && (!judgeConfig.baseUrl.trim() || !judgeConfig.model.trim()))) {
     return deterministic;
   }
 

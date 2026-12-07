@@ -1,18 +1,22 @@
 import { once } from "node:events";
 import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { scanCodeGraph } from "@thought-tour/code-graph";
 import {
   AgentSessionWatcher,
+  buildModelsListUrl,
   discoverAgentSessions,
   discoverProviders,
+  fetchRemoteProviderModels,
   getDefaultDshConfig,
   getProviderRedactions,
   parseClaudeSessionFile,
   parseCodexSessionFile,
   parseGeminiSessionFile,
   resolveAllowedAgentSessionPath,
+  resolveProviderConnection,
   resolveProviderEndpoint
 } from "./index.js";
 
@@ -27,7 +31,8 @@ async function fixture() {
 function stubEmptyProviderEnvs() {
   for (const key of [
     "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY",
-    "GOOGLE_API_KEY", "DASHSCOPE_API_KEY", "MOONSHOT_API_KEY", "SILICONFLOW_API_KEY", "OLLAMA_API_KEY"
+    "GOOGLE_API_KEY", "DASHSCOPE_API_KEY", "MOONSHOT_API_KEY", "SILICONFLOW_API_KEY", "OLLAMA_API_KEY",
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "GOOGLE_GEMINI_BASE_URL"
   ]) {
     vi.stubEnv(key, "");
   }
@@ -437,6 +442,195 @@ describe("Multi-agent sessions & provider discovery", () => {
     expect((await getDefaultDshConfig({ dshHome })).actor.source).toBe("manual");
   });
 
+  it("discovers Claude Code, Gemini CLI, Codex headers/auth keys, and DSH anthropic-messages with redaction", async () => {
+    stubEmptyProviderEnvs();
+    const root = await fixture();
+    const dshHome = join(root, "dsh");
+    const claudeHome = join(root, "claude");
+    const codexHome = join(root, "codex");
+    const geminiHome = join(root, "gemini");
+    await Promise.all([
+      mkdir(dshHome, { recursive: true }),
+      mkdir(claudeHome, { recursive: true }),
+      mkdir(codexHome, { recursive: true }),
+      mkdir(geminiHome, { recursive: true })
+    ]);
+
+    const CLAUDE_TOKEN = "sk-ant-oat-fixture-claude-token";
+    const CLAUDE_HEADER = "claude-header-secret";
+    const CLAUDE_IGNORED = "oauth-secret-must-not-be-read";
+    const GEMINI_KEY = "AIza-fixture-gemini-cli-key";
+    const CODEX_KEY = "sk-fixture-codex-custom-key";
+    const CODEX_INLINE_HEADER = "codex-inline-secret";
+    const CODEX_ENV_HEADER = "codex-env-header-secret";
+    const DSH_ANTHROPIC_KEY = "sk-ant-fixture-dsh-key";
+    vi.stubEnv("CODEX_HEADER_ENV", CODEX_ENV_HEADER);
+
+    await writeFile(join(claudeHome, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: CLAUDE_IGNORED } }));
+    await writeFile(join(claudeHome, "settings.json"), JSON.stringify({
+      model: "sonnet",
+      env: {
+        ANTHROPIC_AUTH_TOKEN: CLAUDE_TOKEN,
+        ANTHROPIC_BASE_URL: "https://claude-proxy.invalid/anthropic",
+        ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-4-6-custom",
+        ANTHROPIC_CUSTOM_HEADERS: `X-Claude-Org: ${CLAUDE_HEADER}\nInvalid Header: ignored`
+      }
+    }));
+    await writeFile(join(claudeHome, "settings.local.json"), JSON.stringify({
+      env: {
+        ANTHROPIC_DEFAULT_HAIKU_MODEL: "claude-haiku-local"
+      }
+    }));
+
+    await writeFile(join(geminiHome, ".env"), [
+      "# Gemini CLI config",
+      `GEMINI_API_KEY="${GEMINI_KEY}"`,
+      "export GOOGLE_GEMINI_BASE_URL=https://gemini-proxy.invalid # trailing comment"
+    ].join("\n"));
+    await writeFile(join(geminiHome, "settings.json"), JSON.stringify({
+      model: { name: "gemini-2.5-pro-exp" },
+      security: { auth: { selectedType: "gemini-api-key" } }
+    }));
+
+    await writeFile(join(codexHome, "auth.json"), JSON.stringify({ CUSTOM_RELAY_KEY: CODEX_KEY }));
+    await writeFile(join(codexHome, "config.toml"), [
+      'model = "gpt-5.4"',
+      "",
+      "[model_providers.openai]",
+      'base_url = "https://api.openai.com/v1"',
+      "",
+      "[model_providers.customrelay]",
+      'name = "Custom Relay"',
+      'base_url = "https://codex-relay.invalid/v1"',
+      'env_key = "CUSTOM_RELAY_KEY"',
+      'wire_api = "chat"',
+      `http_headers = { "X-Inline" = "${CODEX_INLINE_HEADER}" }`,
+      "",
+      "[model_providers.customrelay.env_http_headers]",
+      'X-Env-Header = "CODEX_HEADER_ENV"'
+    ].join("\n"));
+
+    await writeFile(join(dshHome, ".credentials.yaml"), `refs:\n  DSH_CLAUDE_KEY: ${DSH_ANTHROPIC_KEY}\n`);
+    await mkdir(join(dshHome, "profiles/default"), { recursive: true });
+    await writeFile(join(dshHome, "profiles/default/cordis.patch.yml"), [
+      "- id: llm-pi-ai",
+      "  config:",
+      "    providers:",
+      "      dsh-claude:",
+      "        apiStyle: anthropic-messages",
+      "        baseUrl: https://dsh-claude.invalid",
+      "        apiKey: DSH_CLAUDE_KEY",
+      "        models:",
+      "          - id: claude-sonnet-4-6"
+    ].join("\n"));
+
+    const homes = { dshHome, claudeHome, codexHome, geminiHome };
+    const providers = await discoverProviders(homes);
+    const serialized = JSON.stringify(providers);
+    for (const secret of [CLAUDE_TOKEN, CLAUDE_HEADER, GEMINI_KEY, CODEX_KEY, CODEX_INLINE_HEADER, CODEX_ENV_HEADER, DSH_ANTHROPIC_KEY]) {
+      expect(serialized).not.toContain(secret);
+    }
+    expect(serialized).not.toContain(CLAUDE_IGNORED);
+
+    expect(providers.find((p) => p.providerId === "claude-code")).toMatchObject({
+      sourceKind: "claude-code",
+      sourceLabel: "Claude Code",
+      apiStyle: "anthropic-messages",
+      hasCredential: true,
+      hasCustomHeaders: true,
+      models: expect.arrayContaining([
+        expect.objectContaining({ id: "claude-sonnet-4-6-custom" }),
+        expect.objectContaining({ id: "claude-haiku-local" })
+      ])
+    });
+    expect(providers.find((p) => p.providerId === "gemini-cli")).toMatchObject({
+      sourceKind: "gemini-cli",
+      sourceLabel: "Gemini CLI",
+      apiStyle: "openai-completions",
+      baseUrl: "https://gemini-proxy.invalid/v1beta/openai",
+      hasCredential: true
+    });
+    expect(providers.find((p) => p.providerId === "gemini-cli")?.models[0]?.id).toBe("gemini-2.5-pro-exp");
+    expect(providers.find((p) => p.providerId === "codex-openai")?.models.map((m) => m.id)).toEqual(
+      expect.arrayContaining(["gpt-5.4", "o4-mini"])
+    );
+    expect(providers.find((p) => p.providerId === "dsh-claude")).toMatchObject({
+      sourceKind: "dsh",
+      apiStyle: "anthropic-messages",
+      hasCredential: true
+    });
+
+    const claudeResolved = await resolveProviderEndpoint("claude-code", undefined, homes);
+    expect(claudeResolved).toMatchObject({
+      baseUrl: "https://claude-proxy.invalid/anthropic",
+      apiKey: CLAUDE_TOKEN,
+      model: "claude-sonnet-4-6-custom",
+      apiStyle: "anthropic-messages",
+      headers: {
+        "x-claude-org": CLAUDE_HEADER,
+        authorization: `Bearer ${CLAUDE_TOKEN}`
+      }
+    });
+
+    const codexResolved = await resolveProviderEndpoint("customrelay", "gpt-4.1", homes);
+    expect(codexResolved).toMatchObject({
+      apiKey: CODEX_KEY,
+      apiStyle: "openai-completions",
+      headers: {
+        "x-inline": CODEX_INLINE_HEADER,
+        "x-env-header": CODEX_ENV_HEADER
+      }
+    });
+
+    const geminiResolved = await resolveProviderEndpoint("gemini-cli", undefined, homes);
+    expect(geminiResolved).toMatchObject({
+      apiKey: GEMINI_KEY,
+      baseUrl: "https://gemini-proxy.invalid/v1beta/openai",
+      model: "gemini-2.5-pro-exp"
+    });
+
+    const redactions = await getProviderRedactions(homes);
+    expect(redactions).toEqual(
+      expect.arrayContaining([
+        CLAUDE_TOKEN,
+        `Bearer ${CLAUDE_TOKEN}`,
+        CLAUDE_HEADER,
+        GEMINI_KEY,
+        CODEX_KEY,
+        CODEX_INLINE_HEADER,
+        CODEX_ENV_HEADER,
+        DSH_ANTHROPIC_KEY
+      ])
+    );
+    expect(redactions).not.toContain(CLAUDE_IGNORED);
+
+    // Claude Code with ANTHROPIC_API_KEY + model alias "opus" does not synthesize Bearer header
+    const claudeApiHome = join(root, "claude-api");
+    await mkdir(claudeApiHome, { recursive: true });
+    await writeFile(join(claudeApiHome, "settings.json"), JSON.stringify({
+      model: "opus",
+      env: { ANTHROPIC_API_KEY: "sk-ant-api-fixture" }
+    }));
+    const claudeApiEndpoint = await resolveProviderEndpoint("claude-code", undefined, { claudeHome: claudeApiHome });
+    expect(claudeApiEndpoint).toMatchObject({
+      apiKey: "sk-ant-api-fixture",
+      model: "claude-opus-4-6",
+      headers: {}
+    });
+
+    // Default config selection without DSH prefers gemini-cli (completions), falling back to claude-code
+    const emptyDsh = join(root, "empty-dsh");
+    await mkdir(emptyDsh, { recursive: true });
+    expect((await getDefaultDshConfig({ dshHome: emptyDsh, geminiHome, claudeHome })).actor).toMatchObject({
+      source: "dsh",
+      dshProviderId: "gemini-cli"
+    });
+    expect((await getDefaultDshConfig({ dshHome: emptyDsh, claudeHome })).actor).toMatchObject({
+      source: "dsh",
+      dshProviderId: "claude-code"
+    });
+  });
+
   it("tails Claude Code and Codex JSONL logs incrementally by byte offset across partial lines and truncation", async () => {
     const root = await fixture();
     const repo = await createRepo(root);
@@ -496,6 +690,174 @@ describe("Multi-agent sessions & provider discovery", () => {
       await expect.poll(() => codexAdded.length, { timeout: 3500 }).toBe(2);
     } finally {
       codexWatcher.stop();
+    }
+  });
+
+  it("supports Codex profiles/requires_openai_auth, Claude local token override, and remote /models fetching", async () => {
+    stubEmptyProviderEnvs();
+    const root = await fixture();
+    const dshHome = join(root, "dsh");
+    const claudeHome = join(root, "claude");
+    const codexHome = join(root, "codex");
+    await Promise.all([
+      mkdir(dshHome, { recursive: true }),
+      mkdir(claudeHome, { recursive: true }),
+      mkdir(codexHome, { recursive: true })
+    ]);
+
+    const CODEX_OAI_KEY = "sk-fixture-codex-openai-auth";
+    const CLAUDE_BASE_KEY = "sk-ant-base-key";
+    const CLAUDE_LOCAL_TOK = "sk-ant-local-oauth-token";
+
+    await writeFile(join(codexHome, "auth.json"), JSON.stringify({ OPENAI_API_KEY: CODEX_OAI_KEY }));
+    await writeFile(join(codexHome, "config.toml"), [
+      'profile = "work"',
+      "",
+      "[profiles.work]",
+      'model_provider = "thirdparty"',
+      'model = "qwen3-coder-plus"',
+      "",
+      "[model_providers.thirdparty]",
+      'name = "ThirdParty Codex"',
+      'base_url = "https://thirdparty-codex.invalid/v1"',
+      'wire_api = "chat_completions"',
+      "requires_openai_auth = true",
+      'model = "deepseek-v3"'
+    ].join("\n"));
+
+    await writeFile(join(claudeHome, "settings.json"), JSON.stringify({
+      env: {
+        ANTHROPIC_API_KEY: CLAUDE_BASE_KEY,
+        ANTHROPIC_BASE_URL: "https://thirdparty-claude.invalid"
+      }
+    }));
+    await writeFile(join(claudeHome, "settings.local.json"), JSON.stringify({
+      env: {
+        ANTHROPIC_AUTH_TOKEN: CLAUDE_LOCAL_TOK,
+        ANTHROPIC_REASONING_MODEL: "claude-opus-thinking-custom"
+      }
+    }));
+
+    const homes = { dshHome, claudeHome, codexHome };
+    const providers = await discoverProviders(homes);
+
+    expect(providers.find((p) => p.providerId === "thirdparty")).toMatchObject({
+      sourceKind: "codex",
+      apiStyle: "openai-completions",
+      hasCredential: true
+    });
+    expect(providers.find((p) => p.providerId === "thirdparty")?.models.map((m) => m.id)).toEqual(
+      expect.arrayContaining(["qwen3-coder-plus", "deepseek-v3"])
+    );
+    expect(providers.find((p) => p.providerId === "claude-code")?.models.map((m) => m.id)).toContain(
+      "claude-opus-thinking-custom"
+    );
+
+    const claudeConn = await resolveProviderConnection("claude-code", homes);
+    expect(claudeConn).toMatchObject({
+      apiKey: CLAUDE_LOCAL_TOK,
+      apiStyle: "anthropic-messages",
+      headers: { authorization: `Bearer ${CLAUDE_LOCAL_TOK}` }
+    });
+
+    // Zero-model third-party Codex provider still resolves via resolveProviderConnection
+    const codexEmptyModelHome = join(root, "codex-empty-model");
+    await mkdir(codexEmptyModelHome, { recursive: true });
+    await writeFile(join(codexEmptyModelHome, "config.toml"), [
+      "[model_providers.zero]",
+      'base_url = "https://zero.invalid/v1"',
+      'wire_api = "chat"',
+      'bearer_token = "zero-secret-token"'
+    ].join("\n"));
+    const zeroConn = await resolveProviderConnection("zero", { codexHome: codexEmptyModelHome });
+    expect(zeroConn).toMatchObject({
+      baseUrl: "https://zero.invalid/v1",
+      apiKey: "zero-secret-token",
+      apiStyle: "openai-completions"
+    });
+
+    // URL builder checks
+    expect(buildModelsListUrl("https://proxy.invalid/v1/chat/completions", "openai-completions").pathname).toBe("/v1/models");
+    expect(buildModelsListUrl("https://proxy.invalid/anthropic", "anthropic-messages").pathname).toBe("/anthropic/v1/models");
+    expect(buildModelsListUrl("https://generativelanguage.googleapis.com/v1beta/openai", "openai-completions").pathname).toBe("/v1beta/openai/models");
+
+    // Remote /models server test (OpenAI, Anthropic, Gemini formats + 404 graceful error)
+    const seen: Array<{ url: string; headers: Record<string, string | string[] | undefined> }> = [];
+    const server = createServer((req, res) => {
+      seen.push({ url: req.url ?? "", headers: req.headers });
+      if (req.url === "/openai/v1/models") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "gpt-4.1", context_window: 1000000 }, { id: "custom-coder" }] }));
+        return;
+      }
+      if (req.url === "/anthropic/v1/models") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "claude-sonnet-4-6", display_name: "Claude Sonnet 4.6" }] }));
+        return;
+      }
+      if (req.url === "/gemini/v1beta/models") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ models: [{ name: "models/gemini-2.5-pro", displayName: "Gemini 2.5 Pro", inputTokenLimit: 1048576 }] }));
+        return;
+      }
+      res.writeHead(404);
+      res.end("Not found");
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const addr = server.address();
+      if (!addr || typeof addr === "string") throw new Error("Failed to bind mock models server");
+      const base = `http://127.0.0.1:${addr.port}`;
+
+      const openaiRes = await fetchRemoteProviderModels({
+        baseUrl: `${base}/openai/v1`,
+        apiKey: "sk-oai-test",
+        headers: {},
+        apiStyle: "openai-completions"
+      });
+      expect(openaiRes).toMatchObject({
+        ok: true,
+        models: [
+          { id: "gpt-4.1", contextWindow: 1000000 },
+          { id: "custom-coder" }
+        ]
+      });
+
+      const antRes = await fetchRemoteProviderModels({
+        baseUrl: `${base}/anthropic`,
+        apiKey: "sk-ant-test",
+        headers: {},
+        apiStyle: "anthropic-messages"
+      });
+      expect(antRes).toMatchObject({
+        ok: true,
+        models: [{ id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" }]
+      });
+      expect(seen[1].headers["x-api-key"]).toBe("sk-ant-test");
+      expect(seen[1].headers["anthropic-version"]).toBe("2023-06-01");
+
+      const gemRes = await fetchRemoteProviderModels({
+        baseUrl: `${base}/gemini/v1beta`,
+        apiKey: "AIza-test",
+        headers: {},
+        apiStyle: "openai-completions"
+      });
+      expect(gemRes).toMatchObject({
+        ok: true,
+        models: [{ id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", contextWindow: 1048576 }]
+      });
+
+      const errRes = await fetchRemoteProviderModels({
+        baseUrl: `${base}/missing/v1`,
+        apiKey: "sk-test",
+        headers: {},
+        apiStyle: "openai-completions"
+      });
+      expect(errRes).toMatchObject({ ok: false, models: [] });
+      expect(errRes.error).toContain("HTTP 404");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });
