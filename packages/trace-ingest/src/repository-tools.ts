@@ -6,7 +6,15 @@ import { promisify } from "node:util";
 import type {
   CodeGraph, DiscoveredFileSignal, FocusRange, SearchHit, StepActionKind, StepPhase, TourStep, WorkspaceFilesResponse
 } from "@thought-tour/shared";
-import { computeBlastRadius, detectLanguage, hasBinaryFileExtension, isIgnoredDirectory, scanCodeGraph } from "@thought-tour/code-graph";
+import {
+  computeBlastRadius,
+  detectLanguage,
+  findSymbolReferences,
+  hasBinaryFileExtension,
+  isIgnoredDirectory,
+  packGraphContext,
+  scanCodeGraph
+} from "@thought-tour/code-graph";
 
 const MAX_FILE_BYTES = 512 * 1024;
 const MAX_WORKSPACE_FILES = 2000;
@@ -163,6 +171,9 @@ export interface TaskBase {
   priorMessages?: Array<{ role: "user" | "assistant"; content: string }>;
   priorExploredSummary?: string;
   stepOffset?: number;
+  forkPrefixSteps?: readonly TourStep[];
+  forkGuidance?: string;
+  repoMemoryContext?: string;
 }
 
 export interface ToolObservation {
@@ -298,6 +309,97 @@ export async function observeTool(
         files: prefix ? matching.slice(0, MAX_DISCOVERED_CANDIDATES) : []
       };
     }
+    case "get_repo_overview": {
+      const requestedMod = field(args, "module").replace(/\/+$/, "");
+      if (requestedMod) {
+        if (
+          requestedMod.includes("\0") ||
+          requestedMod.includes("\\") ||
+          isAbsolute(requestedMod) ||
+          /^[a-z]:/i.test(requestedMod) ||
+          requestedMod.split("/").some((part) => !part || part === "." || part === ".." || SECRET_COMPONENT.test(part))
+        ) {
+          throw new RepositoryPathError("Invalid module path");
+        }
+        const modMeta = graph.blueprint?.modules.find((m) => m.id === requestedMod || m.name === requestedMod)
+          ?? graph.modules.find((m) => m.id === requestedMod || m.name === requestedMod);
+        if (!modMeta) {
+          throw new Error("Module is not present in the code graph");
+        }
+        const modId = modMeta.id;
+        const allowedSet = new Set(paths);
+        const modNodes = graph.nodes
+          .filter((n) => n.moduleId === modId && allowedSet.has(n.id))
+          .sort((a, b) => Number(b.isEntryPoint) - Number(a.isEntryPoint) || b.pageRank - a.pageRank || a.id.localeCompare(b.id));
+        const modSummary = graph.blueprint?.modules.find((m) => m.id === modId);
+        const lines: string[] = [
+          `Module: ${modId}${modSummary ? ` [${modSummary.layer}] — ${modSummary.role}` : ""}`
+        ];
+        if (modSummary?.dependsOn.length) lines.push(`Depends on: ${modSummary.dependsOn.join(", ")}`);
+        if (modSummary?.dependedBy.length) lines.push(`Used by: ${modSummary.dependedBy.join(", ")}`);
+        lines.push("", "Files & exported symbols:");
+        for (const node of modNodes.slice(0, 40)) {
+          const exported = node.symbols.filter((s) => s.exported);
+          const pool = (exported.length ? exported : node.symbols).slice(0, 6);
+          const symDesc = pool
+            .map((s) => `${s.name}${s.signature ? s.signature : ""}`)
+            .join(", ");
+          lines.push(
+            `- ${node.id} (${node.lineCount}L${node.isEntryPoint ? ", entry" : ""}, ←${node.inDegree} →${node.outDegree})${symDesc ? `: ${symDesc}` : ""}`
+          );
+        }
+        return {
+          phase: "search",
+          actionKind: "glob",
+          summary: `Inspect module ${modId}`,
+          output: lines.join("\n").slice(0, 8_000),
+          files: modNodes.map((n) => n.id).slice(0, MAX_DISCOVERED_CANDIDATES)
+        };
+      }
+
+      const bp = graph.blueprint;
+      const lines: string[] = [];
+      if (bp) {
+        lines.push(`Repository: ${graph.repoName} (${graph.nodes.length} indexed files, ${bp.modules.length} modules)`);
+        lines.push(`Overview: ${bp.overview}`, "", "Architecture Layers & Modules:");
+        const modById = new Map(bp.modules.map((m) => [m.id, m]));
+        for (const layer of bp.layers) {
+          lines.push(`[${layer.label}]`);
+          for (const modId of layer.moduleIds) {
+            const m = modById.get(modId);
+            if (!m) continue;
+            lines.push(
+              `  - ${m.id} (${m.fileCount} files): ${m.role}${m.entryFiles.length ? ` | entries: ${m.entryFiles.slice(0, 2).join(", ")}` : ""}${m.keyExports.length ? ` | exports: ${m.keyExports.slice(0, 4).join(", ")}` : ""}`
+            );
+          }
+        }
+        if (bp.coreHubs.length) {
+          lines.push("", "Core Hubs:");
+          for (const hub of bp.coreHubs.slice(0, 6)) {
+            lines.push(`  - ${hub.file} (←${hub.inDegree} →${hub.outDegree})${hub.topSymbols.length ? `: ${hub.topSymbols.join(", ")}` : ""}`);
+          }
+        }
+        if (bp.moduleFlows.length) {
+          lines.push("", "Cross-Module Flows:");
+          for (const flow of bp.moduleFlows.slice(0, 10)) {
+            lines.push(
+              `  - ${flow.fromModule} -> ${flow.toModule} (${flow.edgeCount} imports${flow.sampleSymbols.length ? `: ${flow.sampleSymbols.join(", ")}` : ""})`
+            );
+          }
+        }
+      } else {
+        lines.push(`Repository: ${graph.repoName} (${graph.nodes.length} indexed files)`);
+        lines.push("Modules: " + (graph.modules.map((m) => `${m.name} (${m.fileCount})`).join(", ") || "none"));
+        lines.push("Entry points: " + (graph.entryPoints.join(", ") || "none"));
+      }
+      return {
+        phase: "search",
+        actionKind: "glob",
+        summary: "Inspect repository architecture overview",
+        output: lines.join("\n").slice(0, 8_000),
+        files: []
+      };
+    }
     case "search_code": {
       const query = field(args, "query").slice(0, 200);
       if (!query) throw new Error("A search query is required");
@@ -308,6 +410,135 @@ export async function observeTool(
         phase: "search", actionKind: "grep", summary: "Search for " + query,
         output: searchHits.map((hit) => hit.file + ":" + hit.line + ": " + hit.preview).join("\n") || "No matches",
         files: [], searchHits
+      };
+    }
+    case "find_references": {
+      const query = field(args, "name").slice(0, 200);
+      if (!query) throw new Error("A symbol name is required");
+      const limit = integer(args.limit, 30, 1, 50);
+      const prefix = repositoryPrefix(root, path);
+      const allowedSet = new Set(paths);
+      const matchesPrefix = (candidate: string) =>
+        !prefix || candidate === prefix || candidate.startsWith(prefix + "/");
+      const refs = findSymbolReferences(graph, query);
+      const defs = refs.definitions.filter((d) => allowedSet.has(d.file) && matchesPrefix(d.file));
+      const incoming = refs.incoming.filter(
+        (e) => allowedSet.has(e.sourceFile) && (matchesPrefix(e.sourceFile) || matchesPrefix(e.targetFile))
+      );
+      const searchHits: SearchHit[] = [];
+      const seenHit = new Set<string>();
+      for (const d of defs) {
+        const key = `${d.file}:${d.symbol.startLine}`;
+        seenHit.add(key);
+        searchHits.push({
+          file: d.file,
+          line: d.symbol.startLine,
+          preview: `[def ${d.symbol.kind}] ${d.symbol.name}${d.symbol.signature ? " " + d.symbol.signature : ""}`
+        });
+      }
+      for (const edge of incoming) {
+        const key = `${edge.sourceFile}:${edge.line}`;
+        if (seenHit.has(key)) continue;
+        seenHit.add(key);
+        const modName = graph.nodes.find((n) => n.id === edge.sourceFile)?.moduleId ?? edge.sourceFile;
+        searchHits.push({
+          file: edge.sourceFile,
+          line: edge.line,
+          preview: `[${edge.kind}] in ${edge.sourceSymbol || modName} -> ${edge.targetSymbol}`
+        });
+      }
+      if (incoming.length === 0) {
+        const candidates = prefix ? paths.filter(matchesPrefix) : paths;
+        const textHits = await searchRepository(root, candidates, [query], limit, signal, true);
+        for (const hit of textHits) {
+          const key = `${hit.file}:${hit.line ?? 0}`;
+          if (seenHit.has(key)) continue;
+          seenHit.add(key);
+          searchHits.push(hit);
+        }
+      }
+      const bounded = searchHits.slice(0, limit);
+      return {
+        phase: "search",
+        actionKind: "grep",
+        summary: "Find references to " + query,
+        output: bounded.map((hit) => `${hit.file}:${hit.line ?? 1}: ${hit.preview ?? ""}`).join("\n") || "No references found",
+        files: [],
+        searchHits: bounded
+      };
+    }
+    case "read_symbol": {
+      const query = field(args, "name").slice(0, 200);
+      if (!query) throw new Error("A symbol name is required");
+      const needle = query.toLowerCase();
+      const prefix = repositoryPrefix(root, path);
+      const allowedSet = new Set(paths);
+      const candidates = graph.nodes.flatMap((node) => {
+        if (!allowedSet.has(node.id) || (prefix && node.id !== prefix && !node.id.startsWith(prefix + "/"))) return [];
+        return node.symbols.flatMap((symbol) => {
+          const symLower = symbol.name.toLowerCase();
+          let rank = -1;
+          if (symbol.name === query || symbol.name.endsWith("." + query)) rank = 0;
+          else if (symLower === needle || symLower.endsWith("." + needle)) rank = 1;
+          else if (symLower.startsWith(needle)) rank = 2;
+          else if (symLower.includes(needle)) rank = 3;
+          if (rank < 0) return [];
+          return [{
+            rank,
+            exportedRank: symbol.exported ? 0 : 1,
+            pageRank: node.pageRank,
+            file: node.id,
+            symbol
+          }];
+        });
+      });
+      candidates.sort(
+        (a, b) =>
+          a.rank - b.rank ||
+          a.exportedRank - b.exportedRank ||
+          b.pageRank - a.pageRank ||
+          a.file.localeCompare(b.file) ||
+          a.symbol.startLine - b.symbol.startLine
+      );
+      const best = candidates[0];
+      if (!best) throw new Error("Symbol not found in code graph");
+      const file = await readRepositoryText(root, best.file);
+      const lines = file.content ? file.content.split(/\r?\n/) : [];
+      const startLine = Math.max(1, best.symbol.startLine);
+      const endLine = Math.min(lines.length, Math.max(startLine, Math.min(best.symbol.endLine, startLine + 179)));
+      const selected = lines.slice(startLine - 1, endLine);
+      const refs = findSymbolReferences(graph, best.symbol.name, best.file);
+      const header: string[] = [
+        `// Symbol: ${best.symbol.name} [${best.symbol.kind}]${best.symbol.signature ? " " + best.symbol.signature : ""} (${best.file}:${startLine}-${endLine})`
+      ];
+      if (refs.incoming.length) {
+        header.push(
+          "// Used by: " +
+            refs.incoming
+              .slice(0, 6)
+              .map((e) => `${e.sourceFile}:${e.line}${e.sourceSymbol ? ` (${e.sourceSymbol})` : ""}`)
+              .join(", ")
+        );
+      }
+      if (refs.outgoing.length) {
+        header.push(
+          "// Calls/Uses: " +
+            refs.outgoing
+              .slice(0, 6)
+              .map((e) => `${e.targetFile}:${e.targetSymbol} [${e.kind}]`)
+              .join(", ")
+        );
+      }
+      const body = selected.map((line, i) => `${startLine + i}: ${line.slice(0, 500)}`).join("\n");
+      return {
+        phase: "read",
+        actionKind: "read",
+        summary: `Read symbol ${best.symbol.name} in ${best.file}`,
+        output: [...header, body].filter(Boolean).join("\n"),
+        files: [best.file],
+        focusRange: selected.length
+          ? { startLine, endLine, symbolName: best.symbol.name }
+          : undefined
       };
     }
     case "find_symbol": {
@@ -358,6 +589,42 @@ export async function observeTool(
           "Direct importers: " + (blast.directDownstream.join(", ") || "none in graph"),
           "Affected importers: " + (blast.downstream.join(", ") || "none in graph")
         ].join("\n"), files: [path]
+      };
+    }
+    case "pack_context": {
+      const query = field(args, "query").slice(0, 400);
+      if (!query) throw new Error("A context query is required");
+      const allowedSet = new Set(paths);
+      const focusFiles = Array.isArray(args.focusFiles)
+        ? args.focusFiles
+            .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+            .slice(0, 12)
+            .map((entry) => {
+              const normalized = relativeRepositoryPath(root, resolveRelative(root, entry.trim()));
+              return normalized;
+            })
+            .filter((entry) => allowedSet.has(entry))
+        : [];
+      const budgetTokens = integer(args.budgetTokens, 2200, 200, 12000);
+      const maxFiles = integer(args.maxFiles, 10, 1, 30);
+      const packed = packGraphContext(graph, {
+        query,
+        focusFiles,
+        budgetTokens,
+        maxFiles
+      });
+      const searchHits: SearchHit[] = packed.files.map((entry) => ({
+        file: entry.file,
+        line: entry.symbols[0]?.startLine ?? 1,
+        preview: `[ppr=${entry.score}] (${entry.reason}) ${entry.symbols.slice(0, 3).map((s) => s.name).join(", ") || entry.moduleId}`
+      }));
+      return {
+        phase: "search",
+        actionKind: "grep",
+        summary: `Pack graph context for "${query.slice(0, 48)}"`,
+        output: packed.rendered,
+        files: [],
+        searchHits
       };
     }
     case "propose_edit": {
@@ -435,10 +702,20 @@ export function describeExploration(
     case "glob":
       return {
         discoveredFiles: [...new Set(files)].slice(0, MAX_DISCOVERED_CANDIDATES).map((path) => ({ file: path, role: "candidate" })),
-        transitionLabel: "定位入口"
+        transitionLabel: toolName === "get_repo_overview" ? "全景概览" : "定位入口"
       };
     case "grep":
-      return { discoveredFiles: searchCandidates(searchHits ?? []), transitionLabel: toolName === "find_symbol" ? "定位符号" : "搜索线索" };
+      return {
+        discoveredFiles: searchCandidates(searchHits ?? []),
+        transitionLabel:
+          toolName === "pack_context"
+            ? "图谱召回"
+            : toolName === "find_references"
+              ? "追踪引用"
+              : toolName === "find_symbol"
+                ? "定位符号"
+                : "搜索线索"
+      };
     case "read": {
       const symbolName = focusRange?.symbolName;
       return {

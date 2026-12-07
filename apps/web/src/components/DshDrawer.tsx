@@ -1,23 +1,33 @@
 import { useEffect, useState } from "react";
 import {
   Download,
+  FolderGit2,
   History,
   PlayCircle,
   Radio,
   RefreshCw,
+  Search,
   Trash2,
   X
 } from "lucide-react";
 import type {
+  AgentSourceId,
   DshSessionSummary,
   SavedSessionSummary,
   TourSession
 } from "@thought-tour/shared";
 import { downloadTourMarkdown } from "../lib/exportTour.js";
+import {
+  formatBytes,
+  formatRelativeTime,
+  normalizePath,
+  splitCompactPath
+} from "../lib/drawerFormat.js";
 
 interface DshDrawerProps {
   open: boolean;
   currentSession: TourSession | null;
+  currentRepoRoot?: string;
   sessions: DshSessionSummary[];
   loading: boolean;
   savedSessions: SavedSessionSummary[];
@@ -34,18 +44,29 @@ const SOURCE_LABELS: Record<SavedSessionSummary["sourceKind"], string> = {
   "open-cot-api": "Open-CoT",
   "local-guided": "本地探索",
   "dsh-replay": "DSH 回放",
-  "dsh-live": "DSH Live"
+  "dsh-live": "DSH Live",
+  "agent-replay": "Agent 回放",
+  "agent-live": "Agent Live"
 };
 
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
+const AGENT_LABELS: Record<AgentSourceId, string> = {
+  dsh: "DSH",
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  "gemini-cli": "Gemini"
+};
+
+const AGENT_OPTIONS: Array<{ id: AgentSourceId; label: string }> = [
+  { id: "dsh", label: "DSH" },
+  { id: "claude-code", label: "Claude Code" },
+  { id: "codex", label: "Codex" },
+  { id: "gemini-cli", label: "Gemini" }
+];
 
 export function DshDrawer({
   open,
   currentSession,
+  currentRepoRoot,
   sessions,
   loading,
   savedSessions,
@@ -59,36 +80,84 @@ export function DshDrawer({
 }: DshDrawerProps) {
   const [tab, setTab] = useState<"saved" | "dsh">("saved");
   const [query, setQuery] = useState("");
+  const [repoFilter, setRepoFilter] = useState<"all" | "current">("all");
+  const [agentFilter, setAgentFilter] = useState<"all" | AgentSourceId>("all");
   const [importingPath, setImportingPath] = useState<string | null>(null);
   const [loadingSavedId, setLoadingSavedId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setConfirmDeleteId(null);
+      return;
+    }
     void onRefreshSaved();
     void onRefresh();
   }, [open, onRefresh, onRefreshSaved]);
 
+  useEffect(() => {
+    setConfirmDeleteId(null);
+  }, [tab]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
+  const normalizedRepo = currentRepoRoot ? normalizePath(currentRepoRoot) : "";
+  const effectiveRepoFilter = normalizedRepo ? repoFilter : "all";
   const lower = query.trim().toLowerCase();
-  const filteredDsh = lower
-    ? sessions.filter(
-        (s) =>
-          s.title.toLowerCase().includes(lower) ||
-          s.cwd.toLowerCase().includes(lower) ||
-          (s.model ?? "").toLowerCase().includes(lower)
-      )
-    : sessions;
 
-  const filteredSaved = lower
-    ? savedSessions.filter(
-        (s) =>
-          s.title.toLowerCase().includes(lower) ||
-          s.task.toLowerCase().includes(lower) ||
-          s.repoRoot.toLowerCase().includes(lower) ||
-          (s.actorModel ?? "").toLowerCase().includes(lower)
-      )
-    : savedSessions;
+  const agentCounts: Record<AgentSourceId, number> = {
+    dsh: 0,
+    "claude-code": 0,
+    codex: 0,
+    "gemini-cli": 0
+  };
+  for (const session of sessions) {
+    const agent = session.agent ?? "dsh";
+    agentCounts[agent] += 1;
+  }
+
+  const filteredSaved = savedSessions.filter((s) => {
+    if (effectiveRepoFilter === "current" && normalizedRepo) {
+      if (!s.repoRoot || normalizePath(s.repoRoot) !== normalizedRepo) return false;
+    }
+    if (!lower) return true;
+    const agentLabel = s.agentSource ? AGENT_LABELS[s.agentSource].toLowerCase() : "";
+    return (
+      s.title.toLowerCase().includes(lower) ||
+      s.task.toLowerCase().includes(lower) ||
+      s.repoRoot.toLowerCase().includes(lower) ||
+      (s.actorModel ?? "").toLowerCase().includes(lower) ||
+      agentLabel.includes(lower)
+    );
+  });
+
+  const filteredAgents = sessions.filter((s) => {
+    const agent = s.agent ?? "dsh";
+    if (agentFilter !== "all" && agent !== agentFilter) return false;
+    if (effectiveRepoFilter === "current" && normalizedRepo) {
+      if (!s.cwd || normalizePath(s.cwd) !== normalizedRepo) return false;
+    }
+    if (!lower) return true;
+    return (
+      s.title.toLowerCase().includes(lower) ||
+      s.cwd.toLowerCase().includes(lower) ||
+      (s.model ?? "").toLowerCase().includes(lower) ||
+      AGENT_LABELS[agent].toLowerCase().includes(lower)
+    );
+  });
 
   const handleImport = async (logPath: string, liveWatch: boolean) => {
     setImportingPath(logPath);
@@ -110,31 +179,65 @@ export function DshDrawer({
     }
   };
 
+  const handleConfirmDelete = async (sessionId: string) => {
+    setDeletingId(sessionId);
+    try {
+      await onDeleteSaved(sessionId);
+      setConfirmDeleteId(null);
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const resetFilters = () => {
+    setQuery("");
+    setRepoFilter("all");
+    setAgentFilter("all");
+  };
+
   const activeLoading = tab === "saved" ? loadingSaved : loading;
+  const totalForTab = tab === "saved" ? savedSessions.length : sessions.length;
+  const hasFilters =
+    Boolean(query.trim()) ||
+    effectiveRepoFilter === "current" ||
+    (tab === "dsh" && agentFilter !== "all");
 
   return (
     <div className="drawer-backdrop" onClick={onClose}>
-      <div className="drawer-panel" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="drawer-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="dsh-drawer-title"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="drawer-header">
-          <div>
-            <div className="drawer-title">历史导览与 DSH 会话</div>
-            <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+          <div className="drawer-header-text">
+            <h2 id="dsh-drawer-title" className="drawer-title">
+              历史导览与对话导入
+            </h2>
+            <p className="drawer-subtitle">
               {tab === "saved"
-                ? "本机已自动保存的探索导览记录（支持随时回放与导出）"
-                : "自动扫描 ~/.dsh/sessions（原生支持多帧 session.v4.jsonl.zstd）"}
-            </div>
+                ? "已自动保存在本机的导览记录，支持随时回放或导出"
+                : "自动扫描 DSH、Claude Code、Codex 与 Gemini CLI 本地日志，支持回放或实时跟随"}
+            </p>
           </div>
-          <div style={{ display: "flex", gap: 6 }}>
+          <div className="drawer-header-actions">
             <button
               type="button"
-              className="btn btn-sm"
+              className="btn btn-sm btn-ghost"
               disabled={activeLoading}
               onClick={() => void (tab === "saved" ? onRefreshSaved() : onRefresh())}
             >
               <RefreshCw size={13} className={activeLoading ? "spin" : ""} />
-              刷新
+              <span>刷新</span>
             </button>
-            <button type="button" className="btn btn-sm btn-ghost" onClick={onClose}>
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost drawer-close-btn"
+              onClick={onClose}
+              aria-label="关闭历史与导入抽屉"
+            >
               <X size={15} />
             </button>
           </div>
@@ -160,208 +263,356 @@ export function DshDrawer({
             onClick={() => setTab("dsh")}
           >
             <Radio size={13} />
-            <span>本机 DSH 日志</span>
+            <span>本地 Agent 日志</span>
             <small className="drawer-tab-count">{sessions.length}</small>
           </button>
         </div>
 
-        <div className="drawer-body">
-          <input
-            className="input"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder={
-              tab === "saved"
-                ? "按任务标题、仓库路径或模型筛选…"
-                : "按标题、项目目录或模型名筛选…"
-            }
-          />
+        <div className="drawer-toolbar">
+          <div className="drawer-search-box">
+            <Search size={14} className="drawer-search-icon" aria-hidden="true" />
+            <input
+              className="input drawer-search-input"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              aria-label={tab === "saved" ? "筛选已保存导览" : "筛选 Agent 会话日志"}
+              placeholder={
+                tab === "saved"
+                  ? "按任务标题、仓库路径、Agent 或模型筛选…"
+                  : "按标题、项目目录、Agent 或模型筛选…"
+              }
+            />
+            {query && (
+              <button
+                type="button"
+                className="drawer-search-clear"
+                onClick={() => setQuery("")}
+                aria-label="清空搜索"
+              >
+                <X size={13} />
+              </button>
+            )}
+          </div>
 
-          {tab === "saved" ? (
-            <>
-              {currentSession && currentSession.steps.length > 0 && (
-                <div className="info-card drawer-export-banner">
-                  <div style={{ minWidth: 0 }}>
-                    <strong style={{ fontSize: 12, color: "var(--text-strong)" }}>
-                      当前导览 · {currentSession.steps.length} 步
-                    </strong>
-                    <div className="drawer-subline">{currentSession.title || currentSession.task}</div>
-                  </div>
+          {normalizedRepo && (
+            <div className="seg-control drawer-repo-filter" role="radiogroup" aria-label="按仓库筛选">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={repoFilter === "all"}
+                className={`seg-option${repoFilter === "all" ? " active" : ""}`}
+                onClick={() => setRepoFilter("all")}
+              >
+                全部仓库
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={repoFilter === "current"}
+                className={`seg-option${repoFilter === "current" ? " active" : ""}`}
+                onClick={() => setRepoFilter("current")}
+              >
+                仅当前仓库
+              </button>
+            </div>
+          )}
+
+          {tab === "dsh" && (
+            <div
+              className="seg-control drawer-agent-filter"
+              role="radiogroup"
+              aria-label="按 Agent 来源筛选"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={agentFilter === "all"}
+                className={`seg-option${agentFilter === "all" ? " active" : ""}`}
+                onClick={() => setAgentFilter("all")}
+              >
+                全部 ({sessions.length})
+              </button>
+              {AGENT_OPTIONS.map((opt) => {
+                const count = agentCounts[opt.id];
+                const isSelected = agentFilter === opt.id;
+                return (
                   <button
+                    key={opt.id}
                     type="button"
-                    className="btn btn-sm btn-primary"
-                    onClick={() => downloadTourMarkdown(currentSession)}
+                    role="radio"
+                    aria-checked={isSelected}
+                    disabled={count === 0 && !isSelected}
+                    className={`seg-option${isSelected ? " active" : ""}`}
+                    onClick={() => setAgentFilter(opt.id)}
                   >
-                    <Download size={12} />
-                    <span>导出 .md</span>
+                    {opt.label} ({count})
                   </button>
-                </div>
-              )}
+                );
+              })}
+            </div>
+          )}
+        </div>
 
-              {loadingSaved ? (
-                <div className="empty-state">正在读取历史导览记录…</div>
-              ) : filteredSaved.length === 0 ? (
-                <div className="empty-state">
-                  暂无已保存的探索导览。发起探索或导入 DSH 会话后会自动保存在本机。
+        <div className="drawer-body drawer-body-list">
+          {tab === "saved" && currentSession && currentSession.steps.length > 0 && (
+            <div className="drawer-current-strip">
+              <div className="drawer-current-copy">
+                <div className="drawer-current-label">
+                  当前导览 · {currentSession.steps.length} 步
                 </div>
-              ) : (
-                filteredSaved.map((item) => {
-                  const busy = loadingSavedId === item.id;
+                <div className="drawer-subline">
+                  {currentSession.title || currentSession.task}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm drawer-export-btn"
+                onClick={() => downloadTourMarkdown(currentSession)}
+              >
+                <Download size={13} />
+                <span>导出 Markdown</span>
+              </button>
+            </div>
+          )}
+
+          {activeLoading ? (
+            <div className="empty-state">
+              {tab === "saved"
+                ? "正在读取历史导览记录…"
+                : "正在扫描本机 DSH / Claude Code / Codex / Gemini 会话日志…"}
+            </div>
+          ) : totalForTab === 0 ? (
+            <div className="empty-state">
+              {tab === "saved"
+                ? "暂无已保存的探索导览。发起探索或导入 Agent 会话后会自动保存在本机。"
+                : "未在 ~/.dsh、~/.claude、~/.codex 或 ~/.gemini 发现有效的本地 Agent 会话日志。"}
+            </div>
+          ) : tab === "saved" ? (
+            filteredSaved.length === 0 ? (
+              <div className="empty-state">
+                <span>未找到匹配的会话记录</span>
+                {hasFilters && (
+                  <button type="button" className="btn btn-sm" onClick={resetFilters}>
+                    重置筛选
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="session-list">
+                {filteredSaved.map((item) => {
+                  const busy = loadingSavedId === item.id || deletingId === item.id;
                   const isCurrent = currentSession?.id === item.id;
+                  const confirming = confirmDeleteId === item.id;
+                  const pathParts = item.repoRoot ? splitCompactPath(item.repoRoot) : null;
+                  const agentLabel =
+                    item.agentSource && item.agentSource !== "dsh"
+                      ? AGENT_LABELS[item.agentSource]
+                      : null;
+                  const metaParts = [
+                    `${item.stepCount} 步`,
+                    SOURCE_LABELS[item.sourceKind],
+                    agentLabel,
+                    item.actorModel || null,
+                    formatRelativeTime(item.updatedAt)
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
+
                   return (
                     <div
                       key={item.id}
-                      className="info-card"
-                      style={{ display: "flex", flexDirection: "column", gap: 7 }}
+                      className={`session-row${isCurrent ? " is-current" : ""}`}
                     >
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8
-                        }}
-                      >
-                        <strong style={{ fontSize: 12.5, color: "var(--text-strong)" }}>
+                      <div className="session-row-head">
+                        <div className="session-row-title">
                           {item.title || item.task || item.id}
-                        </strong>
-                        <span className={`badge${isCurrent ? " badge-ok" : ""}`}>
-                          {isCurrent ? "当前 · " : ""}
-                          {item.stepCount} 步
-                        </span>
+                        </div>
+                        {isCurrent && (
+                          <span className="status-indicator is-ok">
+                            <span className="status-dot is-ok" aria-hidden="true" />
+                            当前
+                          </span>
+                        )}
                       </div>
 
                       <div
-                        className="input-mono"
-                        style={{
-                          fontSize: 11,
-                          color: "var(--text-muted)",
-                          wordBreak: "break-all"
-                        }}
+                        className="session-row-meta"
+                        title={new Date(item.updatedAt).toLocaleString()}
                       >
-                        {item.repoRoot || "未知仓库路径"}
+                        {metaParts}
                       </div>
 
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                          flexWrap: "wrap"
-                        }}
-                      >
-                        <span style={{ fontSize: 11, color: "var(--text-dim)" }}>
-                          {SOURCE_LABELS[item.sourceKind]}
-                          {item.actorModel ? ` · ${item.actorModel}` : ""} ·{" "}
-                          {new Date(item.updatedAt).toLocaleString()}
-                        </span>
+                      <div className="session-row-foot">
+                        <div
+                          className="session-row-path"
+                          title={item.repoRoot || "未知仓库路径"}
+                        >
+                          <FolderGit2 size={13} aria-hidden="true" />
+                          {pathParts ? (
+                            <span className="session-path-text input-mono">
+                              {pathParts.parent && (
+                                <span className="session-path-parent">
+                                  {pathParts.parent === "/" ? "/" : `${pathParts.parent}/`}
+                                </span>
+                              )}
+                              <span className="session-path-name">{pathParts.name}</span>
+                            </span>
+                          ) : (
+                            <span className="session-path-parent">未知仓库路径</span>
+                          )}
+                        </div>
 
-                        <div style={{ display: "flex", gap: 6 }}>
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-ghost"
-                            disabled={busy}
-                            onClick={() => void onDeleteSaved(item.id)}
-                            title="删除此保存记录"
-                            aria-label={`删除 ${item.title || item.id}`}
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-primary"
-                            disabled={busy}
-                            onClick={() => void handleLoadSaved(item.id)}
-                          >
-                            <PlayCircle size={13} />
-                            {busy ? "加载中…" : "打开回放"}
-                          </button>
+                        <div className="session-row-actions">
+                          {confirming ? (
+                            <div className="session-confirm-group" aria-live="polite">
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                disabled={busy}
+                                onClick={() => setConfirmDeleteId(null)}
+                              >
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-danger"
+                                disabled={busy}
+                                onClick={() => void handleConfirmDelete(item.id)}
+                              >
+                                {deletingId === item.id ? "删除中…" : "确认删除"}
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                disabled={busy}
+                                onClick={() => setConfirmDeleteId(item.id)}
+                                title="删除此保存记录"
+                                aria-label={`删除 ${item.title || item.id}`}
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                              <button
+                                type="button"
+                                className={`btn btn-sm ${
+                                  isCurrent ? "btn-ghost session-current-btn" : "btn-primary"
+                                }`}
+                                disabled={busy || isCurrent}
+                                onClick={() => void handleLoadSaved(item.id)}
+                              >
+                                <PlayCircle size={13} />
+                                <span>
+                                  {isCurrent
+                                    ? "当前已打开"
+                                    : loadingSavedId === item.id
+                                      ? "加载中…"
+                                      : "打开回放"}
+                                </span>
+                              </button>
+                            </>
+                          )}
                         </div>
                       </div>
                     </div>
                   );
-                })
-              )}
-            </>
-          ) : loading ? (
-            <div className="empty-state">正在扫描 ~/.dsh/sessions…</div>
-          ) : filteredDsh.length === 0 ? (
+                })}
+              </div>
+            )
+          ) : filteredAgents.length === 0 ? (
             <div className="empty-state">
-              未发现符合条件的有效 DSH 会话日志（已自动过滤空探针日志）。
+              <span>未找到匹配的会话记录</span>
+              {hasFilters && (
+                <button type="button" className="btn btn-sm" onClick={resetFilters}>
+                  重置筛选
+                </button>
+              )}
             </div>
           ) : (
-            filteredDsh.map((item) => {
-              const busy = importingPath === item.logPath;
-              return (
-                <div
-                  key={item.logPath}
-                  className="info-card"
-                  style={{ display: "flex", flexDirection: "column", gap: 7 }}
-                >
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8
-                    }}
-                  >
-                    <strong style={{ fontSize: 12.5, color: "var(--text-strong)" }}>
-                      {item.title || item.sessionId}
-                    </strong>
-                    <span className="badge">{formatSize(item.fileSize)}</span>
-                  </div>
+            <div className="session-list">
+              {filteredAgents.map((item) => {
+                const busy = importingPath === item.logPath;
+                const agent = item.agent ?? "dsh";
+                const sameRepo = Boolean(
+                  normalizedRepo && item.cwd && normalizePath(item.cwd) === normalizedRepo
+                );
+                const pathParts = item.cwd ? splitCompactPath(item.cwd) : null;
+                const metaParts = [
+                  AGENT_LABELS[agent],
+                  item.model || null,
+                  formatBytes(item.fileSize),
+                  item.stepCountHint ? `${item.stepCountHint} 步` : null,
+                  formatRelativeTime(item.updatedAt)
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
 
+                return (
                   <div
-                    className="input-mono"
-                    style={{
-                      fontSize: 11,
-                      color: "var(--text-muted)",
-                      wordBreak: "break-all"
-                    }}
+                    key={item.logPath}
+                    className={`session-row${sameRepo ? " is-matched-repo" : ""}`}
                   >
-                    {item.cwd || "未知工作目录"}
-                  </div>
+                    <div className="session-row-head">
+                      <div className="session-row-title">{item.title || item.sessionId}</div>
+                      {sameRepo && (
+                        <span className="status-indicator is-ok">
+                          <span className="status-dot is-ok" aria-hidden="true" />
+                          当前仓库
+                        </span>
+                      )}
+                    </div>
 
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      flexWrap: "wrap"
-                    }}
-                  >
-                    <span style={{ fontSize: 11, color: "var(--text-dim)" }}>
-                      {item.model ? `${item.model} · ` : ""}
-                      {new Date(item.updatedAt).toLocaleString()}
-                    </span>
+                    <div
+                      className="session-row-meta"
+                      title={new Date(item.updatedAt).toLocaleString()}
+                    >
+                      {metaParts}
+                    </div>
 
-                    <div style={{ display: "flex", gap: 6 }}>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        disabled={busy}
-                        onClick={() => void handleImport(item.logPath, false)}
-                      >
-                        <PlayCircle size={13} />
-                        {busy ? "导入中…" : "导入回放"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-primary"
-                        disabled={busy}
-                        onClick={() => void handleImport(item.logPath, true)}
-                      >
-                        <Radio size={13} />
-                        Live 实时跟随
-                      </button>
+                    <div className="session-row-foot">
+                      <div className="session-row-path" title={item.cwd || "未知工作目录"}>
+                        <FolderGit2 size={13} aria-hidden="true" />
+                        {pathParts ? (
+                          <span className="session-path-text input-mono">
+                            {pathParts.parent && (
+                              <span className="session-path-parent">
+                                {pathParts.parent === "/" ? "/" : `${pathParts.parent}/`}
+                              </span>
+                            )}
+                            <span className="session-path-name">{pathParts.name}</span>
+                          </span>
+                        ) : (
+                          <span className="session-path-parent">未知工作目录</span>
+                        )}
+                      </div>
+
+                      <div className="session-row-actions">
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busy}
+                          title="持续监听日志追加并实时更新图谱"
+                          onClick={() => void handleImport(item.logPath, true)}
+                        >
+                          <Radio size={13} />
+                          <span>实时跟随</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          disabled={busy}
+                          onClick={() => void handleImport(item.logPath, false)}
+                        >
+                          <PlayCircle size={13} />
+                          <span>{busy ? "导入中…" : "导入回放"}</span>
+                        </button>
+                      </div>
                     </div>
                   </div>
-                </div>
-              );
-            })
+                );
+              })}
+            </div>
           )}
         </div>
       </div>

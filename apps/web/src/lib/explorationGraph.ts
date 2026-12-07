@@ -3,22 +3,26 @@ import type {
   CodeGraph,
   DiscoveredFileRole,
   DiscoveredFileSignal,
+  StepActionKind,
   TourSession,
   TourStep
 } from "@thought-tour/shared";
 
-export const explorationNodeWidth = 204;
-export const explorationNodeHeight = 48;
-export const activeFocusWidth = 224;
-export const activeFocusHeight = 68;
+export const explorationNodeWidth = 308;
+export const explorationNodeHeight = 78;
+export const activeFocusWidth = 308;
+export const activeFocusHeight = 78;
+export const satelliteNodeWidth = 204;
+export const satelliteNodeHeight = 46;
 
-const DOMAIN_PAD_X = 18;
-const DOMAIN_PAD_TOP = 38;
-const DOMAIN_PAD_BOTTOM = 16;
-const DOMAIN_GAP_X = 48;
-const DOMAIN_COL_W = activeFocusWidth + DOMAIN_PAD_X * 2;
-const COLUMN_PITCH = DOMAIN_COL_W + DOMAIN_GAP_X;
-const ROW_PITCH = 88;
+const DOMAIN_PAD_X = 14;
+const DOMAIN_PAD_TOP = 30;
+const DOMAIN_PAD_BOTTOM = 12;
+const DOMAIN_GAP_Y = 24;
+const SPINE_ROW_GAP = 26;
+const SATELLITE_GAP_X = 30;
+const SATELLITE_ROW_GAP = 10;
+const SATELLITE_COL_GAP = 12;
 
 const FALLBACK_COLORS = [
   "#8adac3",
@@ -36,6 +40,8 @@ export type ExplorationNodeKind =
   | "edited"
   | "blast";
 
+export type ExplorationRevealScope = "built" | "phase" | "active";
+
 export interface ExplorationDomain {
   id: string;
   name: string;
@@ -45,7 +51,11 @@ export interface ExplorationDomain {
   width: number;
   height: number;
   fileCount: number;
+  stepCount: number;
+  row: number;
   col: number;
+  active: boolean;
+  upcoming: boolean;
 }
 
 export interface ExplorationCandidateSummary {
@@ -61,20 +71,33 @@ export interface ExplorationNode {
   y: number;
   width: number;
   height: number;
+  lane: "spine" | "satellite";
   moduleId: string;
   moduleColor: string;
   kind: ExplorationNodeKind;
   steps: number[];
+  primarySteps: number[];
   firstStep: number;
   latestStep: number;
   visitedAt?: number;
   newlyDiscovered: boolean;
+  isFrontier: boolean;
   active: boolean;
+  activeRelated: boolean;
+  upcoming: boolean;
   affected: boolean;
+  actionKind?: StepActionKind;
+  summary?: string;
   reason?: string;
   focusedSymbols: string[];
   focusRangeLabel?: string;
   displaySublabel?: string;
+  hasPivot?: boolean;
+  phaseTitle?: string;
+  inDegree: number;
+  outDegree: number;
+  lineCount?: number;
+  isEntryPoint?: boolean;
 }
 
 export interface ExplorationEdge {
@@ -83,11 +106,17 @@ export interface ExplorationEdge {
   to: string;
   kind: "trail" | "dependency" | "clue" | "blast";
   active?: boolean;
+  activeRelated?: boolean;
+  reached?: boolean;
+  upcoming?: boolean;
   fromStepIndex?: number;
   stepIndex?: number;
   label?: string;
   summary?: string;
   relationship?: CodeEdge["kind"];
+  symbols?: string[];
+  isPivot?: boolean;
+  phaseTitle?: string;
 }
 
 export interface ExplorationEdgeDescription {
@@ -107,6 +136,7 @@ export interface ExplorationGraphResult {
 export interface BuildExplorationOptions {
   showBlast?: boolean;
   showCandidates?: boolean;
+  revealScope?: ExplorationRevealScope;
 }
 
 const KIND_PRIORITY: Record<ExplorationNodeKind, number> = {
@@ -202,6 +232,14 @@ function extractSymbolsForStep(
   return { symbols: [...set].slice(0, 2), rangeLabel };
 }
 
+function fallbackGraphSymbols(file: string, graph: CodeGraph | null): string[] {
+  const graphNode = graph?.nodes.find((n) => n.id === file);
+  if (!graphNode?.symbols.length) return [];
+  const exported = graphNode.symbols.filter((s) => s.exported).map((s) => s.name);
+  const pool = exported.length ? exported : graphNode.symbols.map((s) => s.name);
+  return [...new Set(pool)].slice(0, 2);
+}
+
 function extractStepSignals(step: TourStep): {
   primary?: { file: string; kind: ExplorationNodeKind; reason?: string };
   related: Array<{ file: string; kind: ExplorationNodeKind; reason?: string }>;
@@ -277,6 +315,13 @@ function clipSummary(raw: string | undefined, maxLen = 110): string | undefined 
   return text.length > maxLen ? `${text.slice(0, maxLen - 1)}…` : text;
 }
 
+function cleanStepTitle(step: TourStep): string | undefined {
+  const raw =
+    step.narrator?.title?.replace(/^步骤\s*\d+\s*[:：]\s*/, "").trim() ||
+    step.toolSummary?.trim();
+  return clipSummary(raw, 56);
+}
+
 export function describeExplorationEdge(
   edge: ExplorationEdge,
   graph: CodeGraph | null
@@ -299,14 +344,27 @@ export function describeExplorationEdge(
         : rel === "require"
           ? `${fromName} 通过 require 加载了 ${edge.to}`
           : `${fromName} 通过 import 引入了 ${edge.to}`;
-    const targetSymbols = graph?.nodes
-      .find((n) => n.id === edge.to)
-      ?.symbols.slice(0, 3)
-      .map((s) => s.name)
-      .filter(Boolean);
-    const symbolsHint = targetSymbols?.length
-      ? `目标符号：${targetSymbols.join(" · ")}`
-      : undefined;
+    const astEdges = (graph?.symbolEdges ?? []).filter(
+      (se) => se.sourceFile === edge.from && se.targetFile === edge.to
+    );
+    let symbolsHint: string | undefined;
+    if (astEdges.length > 0) {
+      const calls = astEdges
+        .slice(0, 3)
+        .map((se) => `${se.sourceSymbol ? `${se.sourceSymbol}→` : ""}${se.targetSymbol}`);
+      symbolsHint = `调用/引用：${[...new Set(calls)].join(" · ")}`;
+    } else if (edge.symbols?.length) {
+      symbolsHint = `导入符号：${edge.symbols.slice(0, 4).join(" · ")}`;
+    } else {
+      const targetSymbols = graph?.nodes
+        .find((n) => n.id === edge.to)
+        ?.symbols.slice(0, 3)
+        .map((s) => s.name)
+        .filter(Boolean);
+      symbolsHint = targetSymbols?.length
+        ? `目标符号：${targetSymbols.join(" · ")}`
+        : undefined;
+    }
     return { badge, direction, detail, symbolsHint };
   }
 
@@ -317,7 +375,7 @@ export function describeExplorationEdge(
         : typeof edge.stepIndex === "number"
           ? `第 ${edge.stepIndex + 1} 步`
           : "探索跳转";
-    const badge = `探索轨迹 · ${stepSpan}`;
+    const badge = edge.isPivot ? `探索转折 · ${stepSpan}` : `探索轨迹 · ${stepSpan}`;
     const label = edge.label?.trim();
     const summary = edge.summary?.trim();
     const detail =
@@ -341,17 +399,57 @@ export function describeExplorationEdge(
   };
 }
 
+interface StepNodeDetail {
+  summary?: string;
+  actionKind: StepActionKind;
+  symbols: string[];
+  rangeLabel?: string;
+  reason?: string;
+}
+
 interface RawDiscovery {
   file: string;
   moduleId: string;
   kind: ExplorationNodeKind;
   steps: number[];
+  primarySteps: number[];
   firstStep: number;
   latestStep: number;
   visitedAt?: number;
   reason?: string;
   focusedSymbols: string[];
   focusRangeLabel?: string;
+  perStep: Map<number, StepNodeDetail>;
+}
+
+interface TrailAccum {
+  edge: ExplorationEdge;
+  earliestStep: number;
+}
+
+function selectStepDetail(
+  item: RawDiscovery,
+  isActive: boolean,
+  activeIndex: number
+): StepNodeDetail | undefined {
+  if (isActive && item.perStep.has(activeIndex)) {
+    return item.perStep.get(activeIndex);
+  }
+  const primarySet = new Set(item.primarySteps);
+  const entries = [...item.perStep.entries()].sort((a, b) => a[0] - b[0]);
+
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const [idx, detail] = entries[i];
+    if (idx <= activeIndex && primarySet.has(idx)) return detail;
+  }
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const [idx, detail] = entries[i];
+    if (idx <= activeIndex) return detail;
+  }
+  for (const [idx, detail] of entries) {
+    if (primarySet.has(idx)) return detail;
+  }
+  return entries[0]?.[1];
 }
 
 export function buildExplorationGraph(
@@ -362,6 +460,8 @@ export function buildExplorationGraph(
   const showBlast = typeof options === "boolean" ? options : Boolean(options.showBlast);
   const showCandidates =
     typeof options === "boolean" ? false : Boolean(options.showCandidates);
+  const revealScope: ExplorationRevealScope =
+    typeof options === "boolean" ? "built" : (options.revealScope ?? "built");
 
   if (
     !session ||
@@ -373,10 +473,44 @@ export function buildExplorationGraph(
   }
 
   const activeIndex = Math.min(session.activeStepIndex, session.steps.length - 1);
+  const activePhase = session.dossier?.phases.find(
+    (p) => activeIndex >= p.startStep && activeIndex <= p.endStep
+  );
+  const minBuildIndex =
+    revealScope === "phase" && activePhase ? Math.max(0, activePhase.startStep) : 0;
+  const maxBuildIndex =
+    revealScope === "active"
+      ? activeIndex
+      : revealScope === "phase" && activePhase
+        ? Math.min(session.steps.length - 1, activePhase.endStep)
+        : session.steps.length - 1;
   const activeStep = session.steps[activeIndex];
+  const activeSignals = extractStepSignals(activeStep);
+  const activePrimary = activeSignals.primary?.file ?? activeStep.primaryFile;
+
+  const activeStepFiles = new Set<string>();
+  if (activeSignals.primary?.file) activeStepFiles.add(activeSignals.primary.file);
+  for (const rel of activeSignals.related) activeStepFiles.add(rel.file);
+  for (const f of activeStep.targetFiles) {
+    if (f) activeStepFiles.add(f);
+  }
+  for (const hit of activeStep.searchHits ?? []) {
+    if (hit.file) activeStepFiles.add(hit.file);
+  }
+
+  const pivotSteps = new Set<number>(
+    (session.dossier?.structuredPivots ?? []).map((p) => p.stepIndex)
+  );
+  session.steps.forEach((st, idx) => {
+    if (st.narrator.discardedHypothesis?.trim()) pivotSteps.add(idx);
+  });
+  const phaseTitleForStep = (stepIdx: number): string | undefined =>
+    session.dossier?.phases.find((p) => stepIdx >= p.startStep && stepIdx <= p.endStep)?.title;
+
+  const graphNodeByFile = new Map((graph?.nodes ?? []).map((n) => [n.id, n]));
   const discoveries = new Map<string, RawDiscovery>();
   const primaryFiles = new Set<string>();
-  const trails = new Map<string, ExplorationEdge>();
+  const trails = new Map<string, TrailAccum>();
   const clues = new Map<
     string,
     { from: string; to: string; stepIndex: number; reason?: string }
@@ -389,13 +523,21 @@ export function buildExplorationGraph(
     index: number,
     kind: ExplorationNodeKind,
     step: TourStep,
+    isPrimary: boolean,
     reason?: string
   ) {
     const sym = extractSymbolsForStep(file, step, graph);
+    const stepSummary = isPrimary
+      ? cleanStepTitle(step)
+      : clipSummary(reason, 56) ?? cleanStepTitle(step);
     const existing = discoveries.get(file);
+
     if (existing) {
       if (!existing.steps.includes(index)) {
         existing.steps.push(index);
+      }
+      if (isPrimary && !existing.primarySteps.includes(index)) {
+        existing.primarySteps.push(index);
       }
       existing.latestStep = index;
       if (KIND_PRIORITY[kind] > KIND_PRIORITY[existing.kind]) {
@@ -408,40 +550,61 @@ export function buildExplorationGraph(
         existing.reason = reason;
       }
       if (sym.symbols.length || sym.rangeLabel) {
-        existing.focusedSymbols = sym.symbols;
-        existing.focusRangeLabel = sym.rangeLabel;
+        existing.focusedSymbols = sym.symbols.length ? sym.symbols : existing.focusedSymbols;
+        existing.focusRangeLabel = sym.rangeLabel ?? existing.focusRangeLabel;
+      }
+      const prevDetail = existing.perStep.get(index);
+      if (!prevDetail || isPrimary) {
+        existing.perStep.set(index, {
+          summary: stepSummary,
+          actionKind: step.actionKind,
+          symbols: sym.symbols,
+          rangeLabel: sym.rangeLabel,
+          reason
+        });
       }
       return;
     }
 
     const isDeep = kind === "visited" || kind === "edited";
+    const perStep = new Map<number, StepNodeDetail>();
+    perStep.set(index, {
+      summary: stepSummary,
+      actionKind: step.actionKind,
+      symbols: sym.symbols,
+      rangeLabel: sym.rangeLabel,
+      reason
+    });
+
     discoveries.set(file, {
       file,
       moduleId: inferModuleId(file, graph),
       kind,
       steps: [index],
+      primarySteps: isPrimary ? [index] : [],
       firstStep: index,
       latestStep: index,
       visitedAt: isDeep ? index : undefined,
       reason,
       focusedSymbols: sym.symbols,
-      focusRangeLabel: sym.rangeLabel
+      focusRangeLabel: sym.rangeLabel,
+      perStep
     });
   }
 
-  for (let index = 0; index <= activeIndex; index++) {
+  for (let index = minBuildIndex; index <= maxBuildIndex; index++) {
     const step = session.steps[index];
     const signals = extractStepSignals(step);
     const primary = signals.primary?.file;
     if (primary) {
       primaryFiles.add(primary);
-      recordDiscovery(primary, index, signals.primary!.kind, step, signals.primary!.reason);
+      recordDiscovery(primary, index, signals.primary!.kind, step, true, signals.primary!.reason);
     }
 
     const anchorForClues = primary ?? previousFile;
     for (const rel of signals.related) {
       const existedBefore = discoveries.has(rel.file);
-      recordDiscovery(rel.file, index, rel.kind, step, rel.reason);
+      recordDiscovery(rel.file, index, rel.kind, step, false, rel.reason);
       if (
         !existedBefore &&
         anchorForClues &&
@@ -467,17 +630,49 @@ export function buildExplorationGraph(
         step.narrator?.why || step.narrator?.title || step.toolSummary,
         110
       );
-      trails.set(id, {
-        id,
-        from: previousFile,
-        to: primary,
-        kind: "trail",
-        fromStepIndex: previousStepIndex,
-        stepIndex: index,
-        active: index === activeIndex,
-        label,
-        summary
-      });
+      const existing = trails.get(id);
+      const earliestStep = existing?.earliestStep ?? index;
+      const isActiveHop = index === activeIndex;
+      const isPivot = pivotSteps.has(index);
+      const phaseTitle = phaseTitleForStep(index);
+
+      if (isActiveHop) {
+        trails.set(id, {
+          earliestStep,
+          edge: {
+            id,
+            from: previousFile,
+            to: primary,
+            kind: "trail",
+            fromStepIndex: previousStepIndex,
+            stepIndex: index,
+            active: true,
+            label,
+            summary,
+            ...(isPivot ? { isPivot: true } : {}),
+            ...(phaseTitle ? { phaseTitle } : {})
+          }
+        });
+      } else if (existing?.edge.active) {
+        // Keep the active step's hop intact instead of letting later traversals overwrite it.
+      } else if (!existing || index <= activeIndex) {
+        trails.set(id, {
+          earliestStep,
+          edge: {
+            id,
+            from: previousFile,
+            to: primary,
+            kind: "trail",
+            fromStepIndex: previousStepIndex,
+            stepIndex: index,
+            active: false,
+            label,
+            summary,
+            ...(isPivot || existing?.edge.isPivot ? { isPivot: true } : {}),
+            ...(phaseTitle ? { phaseTitle } : {})
+          }
+        });
+      }
     }
     if (primary) {
       previousFile = primary;
@@ -487,7 +682,6 @@ export function buildExplorationGraph(
 
   // Spine nodes = non-candidate discoveries or any file anchored as a step's primary focus.
   // Secondary unread candidates fold into hiddenCandidates once spine nodes exist, keeping the graph clean.
-  const activePrimary = activeStep.primaryFile;
   const spineFiles = new Set<string>();
   for (const d of discoveries.values()) {
     if (d.kind !== "candidate" || primaryFiles.has(d.file)) {
@@ -532,9 +726,9 @@ export function buildExplorationGraph(
     }
   }
 
-  // Group visible nodes into emergent module domains ordered by first spine discovery
-  // Within each module: spine nodes first (stable across candidate toggles!), then candidates, then blast satellites.
-  const orderedForModules = [
+  // Group visible nodes into emergent module bands stacked vertically in first-discovery order.
+  // Within each module: spine chain first (down the primary column), then candidates & blast satellites in a neat right lane.
+  const orderedForModules: RawDiscovery[] = [
     ...visibleDiscoveries.filter((d) => spineFiles.has(d.file)),
     ...visibleDiscoveries.filter((d) => !spineFiles.has(d.file)),
     ...blastExtra.map(
@@ -543,9 +737,11 @@ export function buildExplorationGraph(
         moduleId: b.moduleId,
         kind: "blast",
         steps: [],
+        primarySteps: [],
         firstStep: activeIndex,
         latestStep: activeIndex,
-        focusedSymbols: []
+        focusedSymbols: [],
+        perStep: new Map()
       })
     )
   ];
@@ -565,58 +761,142 @@ export function buildExplorationGraph(
   const nodes: ExplorationNode[] = [];
   const domains: ExplorationDomain[] = [];
   const nodeByFile = new Map<string, ExplorationNode>();
+  let cursorY = 0;
 
-  moduleOrder.forEach((moduleId, colIdx) => {
+  moduleOrder.forEach((moduleId, rowIdx) => {
     const meta = inferModuleMeta(moduleId, graph);
     const items = moduleNodesMap.get(moduleId)!;
-    const domainX = colIdx * COLUMN_PITCH;
-    let maxNodeW = explorationNodeWidth;
+    const domainX = 0;
+    const domainY = cursorY;
 
-    items.forEach((item, rowIdx) => {
+    const spineItems = items.filter((d) => spineFiles.has(d.file) && d.kind !== "blast");
+    const satelliteItems = items.filter((d) => !spineFiles.has(d.file) || d.kind === "blast");
+
+    let maxRight = domainX + explorationNodeWidth + DOMAIN_PAD_X;
+    let maxBottom = domainY + DOMAIN_PAD_TOP;
+    const domainNodes: ExplorationNode[] = [];
+    const uniqueSteps = new Set<number>();
+
+    const buildNode = (
+      item: RawDiscovery,
+      x: number,
+      y: number,
+      width: number,
+      height: number,
+      lane: "spine" | "satellite"
+    ): ExplorationNode => {
+      for (const s of item.steps) uniqueSteps.add(s);
       const isActive = item.file === activePrimary && item.kind !== "blast";
-      const hasExpandedDetail =
-        isActive && (item.focusedSymbols.length > 0 || Boolean(item.focusRangeLabel));
-      const width = hasExpandedDetail ? activeFocusWidth : explorationNodeWidth;
-      const height = hasExpandedDetail ? activeFocusHeight : explorationNodeHeight;
-      maxNodeW = Math.max(maxNodeW, width);
+      const activeRelated =
+        !isActive && activeStepFiles.has(item.file) && item.kind !== "blast";
+      const upcoming = item.kind !== "blast" && item.firstStep > activeIndex;
+      const isFrontier =
+        item.kind !== "blast" && item.latestStep === session.steps.length - 1;
+      const chosen = selectStepDetail(item, isActive, activeIndex);
+      const graphNode = graphNodeByFile.get(item.file);
+      const focusedSymbols = chosen?.symbols.length
+        ? chosen.symbols
+        : item.focusedSymbols.length
+          ? item.focusedSymbols
+          : fallbackGraphSymbols(item.file, graph);
+      const focusRangeLabel = chosen?.rangeLabel ?? item.focusRangeLabel;
+      const summary =
+        chosen?.summary ?? item.reason ?? clipSummary(chosen?.reason, 56);
 
       const node: ExplorationNode = {
         file: item.file,
-        x: domainX + DOMAIN_PAD_X,
-        y: DOMAIN_PAD_TOP + rowIdx * ROW_PITCH,
+        x,
+        y,
         width,
         height,
+        lane,
         moduleId,
         moduleColor: meta.color,
         kind: item.kind,
         steps: [...item.steps],
+        primarySteps: [...item.primarySteps],
         firstStep: item.firstStep,
         latestStep: item.latestStep,
         visitedAt: item.visitedAt,
-        newlyDiscovered: item.kind === "blast" || item.firstStep === activeIndex,
+        newlyDiscovered: item.kind === "blast" || item.firstStep === maxBuildIndex,
+        isFrontier,
         active: isActive,
+        activeRelated,
+        upcoming,
         affected: affectedSet.has(item.file),
+        actionKind: chosen?.actionKind,
+        summary,
         reason: item.reason,
-        focusedSymbols: isActive ? item.focusedSymbols : [],
-        focusRangeLabel: isActive ? item.focusRangeLabel : undefined
+        focusedSymbols,
+        focusRangeLabel,
+        hasPivot: item.steps.some((s) => pivotSteps.has(s)),
+        phaseTitle: phaseTitleForStep(isActive ? activeIndex : item.latestStep),
+        inDegree: graphNode?.inDegree ?? 0,
+        outDegree: graphNode?.outDegree ?? 0,
+        lineCount: graphNode?.lineCount,
+        isEntryPoint: graphNode?.isEntryPoint
       };
+      maxRight = Math.max(maxRight, x + width);
+      maxBottom = Math.max(maxBottom, y + height);
       nodes.push(node);
+      domainNodes.push(node);
       nodeByFile.set(item.file, node);
+      return node;
+    };
+
+    spineItems.forEach((item, i) => {
+      buildNode(
+        item,
+        domainX + DOMAIN_PAD_X,
+        domainY + DOMAIN_PAD_TOP + i * (explorationNodeHeight + SPINE_ROW_GAP),
+        explorationNodeWidth,
+        explorationNodeHeight,
+        "spine"
+      );
     });
 
-    const lastNode = nodes[nodes.length - 1];
-    const lastBottom = lastNode.y + lastNode.height;
+    const satBaseX =
+      spineItems.length > 0
+        ? domainX + DOMAIN_PAD_X + explorationNodeWidth + SATELLITE_GAP_X
+        : domainX + DOMAIN_PAD_X;
+    const satRowsPerCol = Math.max(6, Math.min(10, Math.max(spineItems.length, 6)));
+
+    satelliteItems.forEach((item, idx) => {
+      const satCol = Math.floor(idx / satRowsPerCol);
+      const satRow = idx % satRowsPerCol;
+      buildNode(
+        item,
+        satBaseX + satCol * (satelliteNodeWidth + SATELLITE_COL_GAP),
+        domainY + DOMAIN_PAD_TOP + satRow * (satelliteNodeHeight + SATELLITE_ROW_GAP),
+        satelliteNodeWidth,
+        satelliteNodeHeight,
+        "satellite"
+      );
+    });
+
+    const domainWidth = Math.max(
+      explorationNodeWidth + DOMAIN_PAD_X * 2,
+      maxRight - domainX + DOMAIN_PAD_X
+    );
+    const domainHeight = maxBottom - domainY + DOMAIN_PAD_BOTTOM;
+
     domains.push({
       id: moduleId,
       name: meta.name,
       color: meta.color,
       x: domainX,
-      y: 0,
-      width: maxNodeW + DOMAIN_PAD_X * 2,
-      height: lastBottom + DOMAIN_PAD_BOTTOM,
+      y: domainY,
+      width: domainWidth,
+      height: domainHeight,
       fileCount: items.length,
-      col: colIdx
+      stepCount: uniqueSteps.size,
+      row: rowIdx,
+      col: 0,
+      active: domainNodes.some((n) => n.active || n.activeRelated),
+      upcoming: domainNodes.length > 0 && domainNodes.every((n) => n.upcoming)
     });
+
+    cursorY = domainY + domainHeight + DOMAIN_GAP_Y;
   });
 
   // Edges only between currently visible nodes
@@ -628,27 +908,43 @@ export function buildExplorationGraph(
   };
 
   for (const edge of graph?.edges ?? []) {
-    if (nodeByFile.has(edge.source) && nodeByFile.has(edge.target)) {
+    const fromNode = nodeByFile.get(edge.source);
+    const toNode = nodeByFile.get(edge.target);
+    if (fromNode && toNode) {
+      const upcoming = fromNode.upcoming || toNode.upcoming;
       edges.push({
         id: `dependency:${edge.id}`,
         from: edge.source,
         to: edge.target,
         kind: "dependency",
-        relationship: edge.kind
+        relationship: edge.kind,
+        ...(edge.symbols?.length ? { symbols: edge.symbols } : {}),
+        activeRelated: Boolean(
+          activePrimary && (edge.source === activePrimary || edge.target === activePrimary)
+        ),
+        upcoming,
+        reached: !upcoming
       });
       markConnected(edge.source, edge.target);
     }
   }
 
   for (const trail of trails.values()) {
-    if (!nodeByFile.has(trail.from) || !nodeByFile.has(trail.to)) continue;
-    edges.push(trail);
-    markConnected(trail.from, trail.to);
+    const { edge, earliestStep } = trail;
+    if (!nodeByFile.has(edge.from) || !nodeByFile.has(edge.to)) continue;
+    const upcoming = earliestStep > activeIndex;
+    edges.push({
+      ...edge,
+      reached: earliestStep <= activeIndex,
+      upcoming
+    });
+    markConnected(edge.from, edge.to);
   }
 
   for (const clue of clues.values()) {
     if (!nodeByFile.has(clue.from) || !nodeByFile.has(clue.to)) continue;
     if (connectedPairs.has(`${clue.from}=>${clue.to}`)) continue;
+    const upcoming = clue.stepIndex > activeIndex;
     edges.push({
       id: `clue:${JSON.stringify([clue.from, clue.to])}`,
       from: clue.from,
@@ -656,7 +952,9 @@ export function buildExplorationGraph(
       kind: "clue",
       stepIndex: clue.stepIndex,
       summary: clue.reason,
-      active: clue.stepIndex === activeIndex
+      active: clue.stepIndex === activeIndex,
+      upcoming,
+      reached: !upcoming
     });
   }
 
@@ -667,12 +965,15 @@ export function buildExplorationGraph(
         id: `blast:${JSON.stringify([activeRaw.file, file])}`,
         from: activeRaw.file,
         to: file,
-        kind: "blast"
+        kind: "blast",
+        active: true,
+        reached: true,
+        upcoming: false
       });
     }
   }
 
-  // Disambiguate colliding basenames only when duplicates appear in visible graph
+  // Disambiguate colliding basenames when duplicates appear in visible graph
   const basenameCounts = new Map<string, number>();
   for (const node of nodes) {
     const base = basename(node.file);

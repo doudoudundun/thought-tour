@@ -115,6 +115,50 @@ importers:
         specifier: ^3.0.5
         version: 3.2.7(@types/node@22.20.7)(tsx@4.23.15)(yaml@2.9.1)
 
+  packages/eval:
+    dependencies:
+      '@thought-tour/code-graph':
+        specifier: workspace:*
+        version: link:../code-graph
+      '@thought-tour/narrator':
+        specifier: workspace:*
+        version: link:../narrator
+      '@thought-tour/shared':
+        specifier: workspace:*
+        version: link:../shared
+      '@thought-tour/trace-ingest':
+        specifier: workspace:*
+        version: link:../trace-ingest
+    devDependencies:
+      '@types/node':
+        specifier: ^22.10.2
+        version: 22.20.7
+      vitest:
+        specifier: ^3.0.5
+        version: 3.2.7(@types/node@22.20.7)(tsx@4.23.15)(yaml@2.9.1)
+
+  packages/mcp-server:
+    dependencies:
+      '@thought-tour/code-graph':
+        specifier: workspace:*
+        version: link:../code-graph
+      '@thought-tour/narrator':
+        specifier: workspace:*
+        version: link:../narrator
+      '@thought-tour/shared':
+        specifier: workspace:*
+        version: link:../shared
+      '@thought-tour/trace-ingest':
+        specifier: workspace:*
+        version: link:../trace-ingest
+    devDependencies:
+      '@types/node':
+        specifier: ^22.10.2
+        version: 22.20.7
+      vitest:
+        specifier: ^3.0.5
+        version: 3.2.7(@types/node@22.20.7)(tsx@4.23.15)(yaml@2.9.1)
+
   packages/narrator:
     dependencies:
       '@thought-tour/code-graph':

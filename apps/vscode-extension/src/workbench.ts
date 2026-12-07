@@ -3,7 +3,16 @@ import * as vscode from "vscode";
 import type { LocalEndpoint } from "./local-server";
 
 type Theme = "light" | "dark";
-type OpenFile = { relPath: string; line?: number; endLine?: number };
+export type OpenFile = { relPath: string; line?: number; endLine?: number; term?: string };
+export type HoverTarget = {
+  clear?: boolean;
+  relPath?: string;
+  line?: number;
+  endLine?: number;
+  term?: string;
+  fallback?: OpenFile;
+};
+export type OpenDrawer = { type: "thought-tour:open-drawer"; drawer: "import" | "config" };
 export type AskSelection = {
   type: "thought-tour:ask-selection";
   relPath: string;
@@ -12,6 +21,7 @@ export type AskSelection = {
   selectedText: string;
   prompt?: string;
 };
+export type WorkbenchInboundMessage = AskSelection | OpenDrawer;
 
 function themeKind(theme = vscode.window.activeColorTheme): Theme {
   return theme.kind === vscode.ColorThemeKind.Light || theme.kind === vscode.ColorThemeKind.HighContrastLight
@@ -36,20 +46,85 @@ function shell(httpBase: string, theme: Theme): string {
 <script nonce="${nonce}">
   const vscode = acquireVsCodeApi();
   const origin = ${JSON.stringify(httpBase)};
+  const getFrame = () => document.getElementById('tt-frame');
+  let lastTheme = ${JSON.stringify(theme)};
+
+  function readHostTokens() {
+    const cs = getComputedStyle(document.documentElement);
+    const pick = (name) => (cs.getPropertyValue(name) || '').trim();
+    return {
+      editorBg: pick('--vscode-editor-background'),
+      sideBarBg: pick('--vscode-sideBar-background'),
+      widgetBg: pick('--vscode-editorWidget-background'),
+      inputBg: pick('--vscode-input-background'),
+      panelBorder: pick('--vscode-panel-border'),
+      foreground: pick('--vscode-foreground'),
+      descriptionForeground: pick('--vscode-descriptionForeground')
+    };
+  }
+
+  function inferDomTheme() {
+    const el = document.body || document.documentElement;
+    if (el.classList.contains('vscode-light') || el.classList.contains('vscode-high-contrast-light')) {
+      return 'light';
+    }
+    if (el.classList.contains('vscode-dark') || el.classList.contains('vscode-high-contrast')) {
+      return 'dark';
+    }
+    return lastTheme;
+  }
+
+  function pushTheme(nextTheme) {
+    if (nextTheme === 'light' || nextTheme === 'dark') lastTheme = nextTheme;
+    const frame = getFrame();
+    if (!frame || !frame.contentWindow) return;
+    frame.contentWindow.postMessage(
+      { type: 'thought-tour:theme', theme: lastTheme, tokens: readHostTokens() },
+      origin
+    );
+  }
+
   window.addEventListener('message', ({ source, origin: from, data }) => {
-    const frame = document.getElementById('tt-frame');
+    const frame = getFrame();
     if (!frame || !data || typeof data !== 'object') return;
     if (source === frame.contentWindow) {
-      if (from === origin && (data.type === 'thought-tour:ready' || data.type === 'thought-tour:open-file')) {
+      if (from === origin && (
+        data.type === 'thought-tour:ready'
+        || data.type === 'thought-tour:open-file'
+        || data.type === 'thought-tour:hover-target'
+      )) {
+        if (data.type === 'thought-tour:ready') {
+          pushTheme(inferDomTheme());
+        }
         vscode.postMessage(data);
       }
       return;
     }
     if ((source === null || source === window || source === window.parent || from === window.origin)
-        && (data.type === 'thought-tour:theme' || data.type === 'thought-tour:ask-selection')) {
+        && (data.type === 'thought-tour:theme'
+          || data.type === 'thought-tour:ask-selection'
+          || data.type === 'thought-tour:open-drawer')) {
+      if (data.type === 'thought-tour:theme') {
+        const nextTheme = data.theme === 'light' || data.theme === 'dark' ? data.theme : inferDomTheme();
+        pushTheme(nextTheme);
+        requestAnimationFrame(() => pushTheme(nextTheme));
+        setTimeout(() => pushTheme(nextTheme), 120);
+        return;
+      }
       frame.contentWindow.postMessage(data, origin);
     }
   });
+
+  let themeTimer = 0;
+  const scheduleThemeSync = () => {
+    clearTimeout(themeTimer);
+    themeTimer = setTimeout(() => {
+      pushTheme(inferDomTheme());
+    }, 32);
+  };
+  const observer = new MutationObserver(scheduleThemeSync);
+  observer.observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'class'] });
+  observer.observe(document.body, { attributes: true, attributeFilter: ['class'] });
 </script>
 <iframe id="tt-frame" title="ThoughtTour 工作台" src="${httpBase}/?embed=vscode&amp;theme=${theme}"></iframe>
 </body>
@@ -60,11 +135,15 @@ export class WorkbenchPanel implements vscode.Disposable {
   private panel?: vscode.WebviewPanel;
   private endpoint?: string;
   private ready = false;
-  private pending: AskSelection[] = [];
+  private pending: WorkbenchInboundMessage[] = [];
   private readonly themeListener: vscode.Disposable;
   workspaceRoot?: string;
 
-  constructor(private readonly openFile: (message: OpenFile) => void) {
+  constructor(
+    private readonly openFile: (message: OpenFile) => void,
+    private readonly onHoverTarget?: (message: HoverTarget) => void,
+    private readonly onOpenChange?: (isOpen: boolean) => void
+  ) {
     this.themeListener = vscode.window.onDidChangeActiveColorTheme((theme) => this.postTheme(themeKind(theme)));
   }
 
@@ -72,7 +151,7 @@ export class WorkbenchPanel implements vscode.Disposable {
     return this.panel !== undefined;
   }
 
-  show(endpoint: LocalEndpoint, root: string | undefined, selection?: AskSelection): void {
+  show(endpoint: LocalEndpoint, root: string | undefined, message?: WorkbenchInboundMessage): void {
     if (this.panel && this.endpoint !== endpoint.httpBase) this.panel.dispose();
     const reload = !this.panel || this.workspaceRoot !== root;
     if (reload) {
@@ -81,7 +160,7 @@ export class WorkbenchPanel implements vscode.Disposable {
     }
     this.workspaceRoot = root;
     this.endpoint = endpoint.httpBase;
-    if (selection) this.pending.push(selection);
+    if (message) this.pending.push(message);
 
     if (!this.panel) {
       const panel = vscode.window.createWebviewPanel("thoughtTour.workbench", "ThoughtTour 工作台", vscode.ViewColumn.Beside, {
@@ -91,21 +170,25 @@ export class WorkbenchPanel implements vscode.Disposable {
         portMapping: [{ webviewPort: endpoint.port, extensionHostPort: endpoint.port }]
       });
       this.panel = panel;
+      this.onOpenChange?.(true);
       panel.onDidDispose(() => {
         if (this.panel !== panel) return;
         this.panel = undefined;
         this.workspaceRoot = undefined;
         this.ready = false;
         this.pending = [];
+        this.onOpenChange?.(false);
       });
-      panel.webview.onDidReceiveMessage((message) => {
+      panel.webview.onDidReceiveMessage((received) => {
         if (this.panel !== panel) return;
-        if (message?.type === "thought-tour:ready") {
+        if (received?.type === "thought-tour:ready") {
           this.ready = true;
           this.postTheme();
           this.flush();
-        } else if (message?.type === "thought-tour:open-file") {
-          this.openFile(message);
+        } else if (received?.type === "thought-tour:open-file") {
+          this.openFile(received);
+        } else if (received?.type === "thought-tour:hover-target") {
+          this.onHoverTarget?.(received);
         }
       });
     } else {

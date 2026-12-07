@@ -1,0 +1,209 @@
+import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { mkdir, open, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import type {
+  DshProviderPreset,
+  DualModelConfig,
+  ModelEndpointConfig,
+  ModelEndpointConfigSummary,
+  ReasoningEffort
+} from "@thought-tour/shared";
+
+export type Data = Record<string, unknown>;
+
+const EFFORTS = new Set<ReasoningEffort>(["off", "low", "medium", "high", "xhigh", "max"]);
+
+export class InputError extends Error {
+  constructor(message: string, readonly status = 400) {
+    super(message);
+  }
+}
+
+export function dataObject(value: unknown): Data {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new InputError("An object is required");
+  }
+  return value as Data;
+}
+
+export function validEndpointUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password && !url.hash;
+  } catch {
+    return false;
+  }
+}
+
+export function textField(value: unknown, max: number): string {
+  if (typeof value !== "string" || value.length > max) {
+    throw new InputError("Invalid configuration text field");
+  }
+  return value.trim();
+}
+
+export function validHeaders(value: unknown): Record<string, string> | undefined {
+  if (value === null) return undefined;
+  const items = Object.entries(dataObject(value));
+  if (items.length > 32) throw new InputError("Too many custom headers");
+  const headers = new Headers();
+  try {
+    for (const [name, headerVal] of items) {
+      headers.set(name, textField(headerVal, 4096));
+    }
+  } catch {
+    throw new InputError("Invalid custom headers");
+  }
+  return Object.fromEntries(headers);
+}
+
+export function updateEndpoint(
+  previous: ModelEndpointConfig,
+  raw: unknown,
+  providers: readonly DshProviderPreset[]
+): ModelEndpointConfig {
+  if (raw === undefined) return previous;
+  const patch = dataObject(raw);
+  const source = patch.source ?? previous.source;
+  if (source !== "manual" && source !== "dsh") throw new InputError("Invalid endpoint source");
+  const same = source === previous.source;
+  const effort = patch.reasoningEffort ?? previous.reasoningEffort;
+  if (effort !== undefined && !EFFORTS.has(effort as ReasoningEffort)) {
+    throw new InputError("Invalid reasoning effort");
+  }
+  const reasoningEffort = effort as ReasoningEffort | undefined;
+
+  if (source === "dsh") {
+    const id = patch.dshProviderId !== undefined
+      ? textField(patch.dshProviderId, 256)
+      : same
+        ? previous.dshProviderId
+        : undefined;
+    const provider = providers.find((candidate) => candidate.providerId === id);
+    if (!id || (!provider && (!same || previous.dshProviderId !== id))) {
+      throw new InputError("Unknown DSH provider");
+    }
+    const model =
+      (patch.model !== undefined ? textField(patch.model, 256) : "") ||
+      (same && id === previous.dshProviderId ? previous.model : "") ||
+      provider?.models[0]?.id ||
+      (id === "openrouter" ? "openrouter/auto" : "");
+    return { source, dshProviderId: id, apiKey: "", baseUrl: provider?.baseUrl ?? "", model, reasoningEffort };
+  }
+
+  const baseUrl = patch.baseUrl !== undefined ? textField(patch.baseUrl, 2048) : same ? previous.baseUrl : "";
+  if (baseUrl && !validEndpointUrl(baseUrl)) throw new InputError("Invalid endpoint URL");
+  const providedKey = patch.apiKey !== undefined ? textField(patch.apiKey, 4096) : "";
+  const apiKey =
+    providedKey && !/^(?:[•*]+|\[redacted\])$/i.test(providedKey)
+      ? providedKey
+      : same
+        ? previous.apiKey
+        : "";
+  return {
+    source,
+    baseUrl,
+    apiKey,
+    model: patch.model !== undefined ? textField(patch.model, 256) : same ? previous.model : "",
+    headers: patch.headers !== undefined ? validHeaders(patch.headers) : same ? previous.headers : undefined,
+    reasoningEffort
+  };
+}
+
+export function updateConfig(
+  previous: DualModelConfig,
+  raw: unknown,
+  providers: readonly DshProviderPreset[]
+): DualModelConfig {
+  const patch = dataObject(raw);
+  const narratorPatch = patch.narrator === undefined ? {} : dataObject(patch.narrator);
+  const enabled = narratorPatch.enabled ?? previous.narrator.enabled;
+  const language = narratorPatch.language ?? previous.narrator.language;
+  if (typeof enabled !== "boolean" || (language !== "zh" && language !== "en")) {
+    throw new InputError("Invalid narrator settings");
+  }
+  return {
+    actor: updateEndpoint(previous.actor, patch.actor, providers),
+    narrator: { ...updateEndpoint(previous.narrator, narratorPatch, providers), enabled, language }
+  };
+}
+
+export function summarizeEndpoint(
+  config: ModelEndpointConfig,
+  providers: readonly DshProviderPreset[]
+): ModelEndpointConfigSummary {
+  const provider = providers.find((record) => record.providerId === config.dshProviderId);
+  const hasApiKey = config.source === "dsh" ? Boolean(provider?.hasCredential) : Boolean(config.apiKey);
+  return {
+    source: config.source,
+    dshProviderId: config.dshProviderId,
+    dshProviderName: provider?.displayName,
+    baseUrl: config.source === "dsh" ? provider?.baseUrl || config.baseUrl : config.baseUrl,
+    model: config.model,
+    hasApiKey,
+    maskedApiKey: hasApiKey ? "••••••••" : "",
+    reasoningEffort: config.reasoningEffort
+  };
+}
+
+export async function writeConfig(path: string, config: DualModelConfig): Promise<void> {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  const temp = join(dirname(path), ".config-" + randomUUID() + ".tmp");
+  try {
+    await writeFile(temp, JSON.stringify(config, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+    await rename(temp, path);
+  } finally {
+    await rm(temp, { force: true });
+  }
+}
+
+export async function loadPersistedConfig(
+  path: string,
+  initial: DualModelConfig,
+  providers: readonly DshProviderPreset[]
+): Promise<DualModelConfig> {
+  let saved: string | undefined;
+  try {
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = await file.stat();
+      if (!info.isFile() || info.size > 128 * 1024) throw new Error("Invalid configuration file");
+      saved = await file.readFile("utf8");
+      await file.chmod(0o600);
+    } finally {
+      await file.close();
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+
+  if (saved === undefined) {
+    await writeConfig(path, initial);
+    return initial;
+  }
+
+  try {
+    const stored = dataObject(JSON.parse(saved));
+    const restore = (key: "actor" | "narrator") => {
+      const value = dataObject(stored[key]);
+      const existing =
+        value.source === "dsh"
+          ? { ...initial[key], source: "dsh" as const, dshProviderId: textField(value.dshProviderId, 256), model: "" }
+          : initial[key];
+      return updateEndpoint(existing, value, providers);
+    };
+    const narrator = dataObject(stored.narrator);
+    return {
+      actor: restore("actor"),
+      narrator: {
+        ...restore("narrator"),
+        enabled: typeof narrator.enabled === "boolean" ? narrator.enabled : initial.narrator.enabled,
+        language: narrator.language === "zh" || narrator.language === "en" ? narrator.language : initial.narrator.language
+      }
+    };
+  } catch {
+    // Keep malformed persisted configuration available for recovery.
+    return initial;
+  }
+}

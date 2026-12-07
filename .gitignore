@@ -6,3 +6,5 @@ out
 .thought-tour
 coverage
 *.tsbuildinfo
+.env
+.env.*

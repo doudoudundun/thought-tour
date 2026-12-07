@@ -15,10 +15,12 @@ import type {
   SessionDossier,
   TourSession,
   TourStep,
+  TrajectoryDiffReport,
   WorkbenchStateResponse,
   WorkspaceFileEntry,
   WorkspaceFilesResponse
 } from "@thought-tour/shared";
+import { parseGlobFiles, pickPreferredStepFile } from "../lib/stepPresentation.js";
 
 export interface ConfigUpdatePayload {
   actor?: {
@@ -85,11 +87,31 @@ function mergeMessageLists(
         reasoning:
           (old.reasoning?.length ?? 0) > (inc.reasoning?.length ?? 0)
             ? old.reasoning
-            : inc.reasoning
+            : inc.reasoning,
+        toolTraces:
+          (old.toolTraces?.length ?? 0) >= (inc.toolTraces?.length ?? 0)
+            ? old.toolTraces
+            : inc.toolTraces
       };
     }
     return old.status !== "pending" && inc.status === "pending" ? old : inc;
   });
+}
+
+function mergeIncomingSteps(prevSteps: TourStep[], incoming: readonly TourStep[]): TourStep[] {
+  if (!incoming.length) return prevSteps;
+  const nextSteps = [...prevSteps];
+  const indexById = new Map(nextSteps.map((s, idx) => [s.id, idx]));
+  for (const step of incoming) {
+    const existingIdx = indexById.get(step.id);
+    if (existingIdx !== undefined) {
+      nextSteps[existingIdx] = step;
+    } else {
+      indexById.set(step.id, nextSteps.length);
+      nextSteps.push(step);
+    }
+  }
+  return nextSteps;
 }
 
 function mergeSessionFromHttp(
@@ -102,7 +124,9 @@ function mergeSessionFromHttp(
     steps: incoming.steps.length >= prev.steps.length ? incoming.steps : prev.steps,
     actorMessages: mergeMessageLists(prev.actorMessages, incoming.actorMessages),
     narratorMessages: mergeMessageLists(prev.narratorMessages, incoming.narratorMessages),
-    dossier: incoming.dossier ?? prev.dossier
+    dossier: incoming.dossier ?? prev.dossier,
+    telemetry: incoming.telemetry ?? prev.telemetry,
+    forkOrigin: incoming.forkOrigin ?? prev.forkOrigin
   };
 }
 
@@ -163,6 +187,9 @@ export function useWorkbench() {
   const [loadingDshSessions, setLoadingDshSessions] = useState(false);
   const [savedSessions, setSavedSessions] = useState<SavedSessionSummary[]>([]);
   const [loadingSavedSessions, setLoadingSavedSessions] = useState(false);
+  const [forking, setForking] = useState(false);
+  const [trajectoryDiff, setTrajectoryDiff] = useState<TrajectoryDiffReport | null>(null);
+  const [loadingDiff, setLoadingDiff] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -230,16 +257,23 @@ export function useWorkbench() {
           case "step.added":
             setSession((prev) => {
               if (!prev) return prev;
-              const existingIdx = prev.steps.findIndex((s) => s.id === parsed.step.id);
-              const nextSteps =
-                existingIdx >= 0
-                  ? prev.steps.map((s, idx) => (idx === existingIdx ? parsed.step : s))
-                  : [...prev.steps, parsed.step];
               return {
                 ...prev,
-                steps: nextSteps,
+                steps: mergeIncomingSteps(prev.steps, [parsed.step]),
                 activeStepIndex: parsed.activeStepIndex,
                 updatedAt: parsed.step.timestamp
+              };
+            });
+            break;
+          case "steps.batch":
+            setSession((prev) => {
+              if (!prev || !parsed.steps.length) return prev;
+              const last = parsed.steps[parsed.steps.length - 1];
+              return {
+                ...prev,
+                steps: mergeIncomingSteps(prev.steps, parsed.steps),
+                activeStepIndex: parsed.activeStepIndex,
+                updatedAt: last?.timestamp ?? prev.updatedAt
               };
             });
             break;
@@ -320,6 +354,31 @@ export function useWorkbench() {
               prev ? { ...prev, dossier: parsed.dossier } : prev
             );
             break;
+          case "session.telemetry":
+            setSession((prev) =>
+              prev ? { ...prev, telemetry: parsed.telemetry } : prev
+            );
+            break;
+          case "chat.tool":
+            setSession((prev) => {
+              if (!prev) return prev;
+              const field =
+                parsed.channel === "actor" ? "actorMessages" : "narratorMessages";
+              const list = prev[field];
+              if (!list?.length) return prev;
+              let touched = false;
+              const next = list.map((msg) => {
+                if (msg.id !== parsed.messageId) return msg;
+                touched = true;
+                const traces = [...(msg.toolTraces ?? [])];
+                const idx = traces.findIndex((t) => t.id === parsed.trace.id);
+                if (idx >= 0) traces[idx] = parsed.trace;
+                else traces.push(parsed.trace);
+                return { ...msg, toolTraces: traces };
+              });
+              return touched ? { ...prev, [field]: next } : prev;
+            });
+            break;
           case "editor.focus":
             setInspection({
               scope: inspectionScopeRef.current,
@@ -366,9 +425,21 @@ export function useWorkbench() {
     }
     return null;
   }, [session, activeStep]);
+  const preferredStepFile = useMemo(() => {
+    if (!activeStep || activeStep.primaryFile || lastStepFile) return null;
+    const candidateFiles = [
+      ...workspaceFiles.map((f) => f.relPath),
+      ...(graph?.nodes ?? []).map((n) => n.id),
+      ...(activeStep.actionKind === "glob" ? parseGlobFiles(activeStep.toolOutputPreview) : []),
+      ...activeStep.targetFiles
+    ];
+    return pickPreferredStepFile(session, activeStep, graph, candidateFiles);
+  }, [activeStep, graph, lastStepFile, session, workspaceFiles]);
+
   const activeFileToDisplay =
     currentInspection?.path ??
     lastStepFile ??
+    preferredStepFile ??
     graph?.entryPoints[0] ??
     graph?.nodes[0]?.id ??
     workspaceFiles[0]?.relPath ??
@@ -506,13 +577,13 @@ export function useWorkbench() {
   }, []);
 
   const runTask = useCallback(
-    async (task: string, mode: "auto" | "open-cot-api" | "local-guided") => {
+    async (task: string, mode: "auto" | "open-cot-api" | "local-guided", maxSteps?: number) => {
       setRunningTask(true);
       setError(null);
       try {
         const res = await apiFetch<{ session: TourSession }>("/api/tasks/run", {
           method: "POST",
-          body: JSON.stringify({ task, mode })
+          body: JSON.stringify({ task, mode, ...(maxSteps !== undefined ? { maxSteps } : {}) })
         });
         setSession((current) => current?.id === res.session.id ? current : res.session);
       } catch (err) {
@@ -549,13 +620,14 @@ export function useWorkbench() {
     }
     setSession(null);
     setInspection(null);
+    setTrajectoryDiff(null);
   }, []);
 
   const sendActorMessage = useCallback(
     async (
       message: string,
       mode: "auto" | "open-cot-api" | "local-guided",
-      options?: { reset?: boolean }
+      options?: { reset?: boolean; maxSteps?: number }
     ) => {
       const trimmed = message.trim();
       if (!trimmed) return;
@@ -569,7 +641,12 @@ export function useWorkbench() {
           assistantMessage: ChatMessage;
         }>("/api/chat/actor", {
           method: "POST",
-          body: JSON.stringify({ message: trimmed, mode, reset: options?.reset })
+          body: JSON.stringify({
+            message: trimmed,
+            mode,
+            reset: options?.reset,
+            ...(options?.maxSteps !== undefined ? { maxSteps: options.maxSteps } : {})
+          })
         });
         setSession((prev) => mergeSessionFromHttp(prev, res.session));
       } catch (err) {
@@ -695,10 +772,10 @@ export function useWorkbench() {
   const fetchDshSessions = useCallback(async () => {
     setLoadingDshSessions(true);
     try {
-      const res = await apiFetch<{ sessions: DshSessionSummary[] }>("/api/dsh/sessions");
+      const res = await apiFetch<{ sessions: DshSessionSummary[] }>("/api/agent/sessions");
       setDshSessions(res.sessions);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "扫描 DSH 会话失败");
+      setError(err instanceof Error ? err.message : "扫描本机 Agent 会话失败");
     } finally {
       setLoadingDshSessions(false);
     }
@@ -744,11 +821,88 @@ export function useWorkbench() {
     }
   }, []);
 
+  const fetchTrajectoryDiff = useCallback(
+    async (sessionId: string, compareTo?: string, silent = false) => {
+      setLoadingDiff(true);
+      try {
+        const query = compareTo ? `?compareTo=${encodeURIComponent(compareTo)}` : "";
+        const res = await apiFetch<{ diff: TrajectoryDiffReport }>(
+          `/api/sessions/${encodeURIComponent(sessionId)}/diff${query}`
+        );
+        setTrajectoryDiff(res.diff);
+      } catch (err) {
+        if (!silent) {
+          setError(err instanceof Error ? err.message : "加载轨迹对比失败");
+        }
+      } finally {
+        setLoadingDiff(false);
+      }
+    },
+    []
+  );
+
+  const forkSession = useCallback(
+    async (options: {
+      forkStepIndex: number;
+      guidance?: string;
+      mode?: "auto" | "open-cot-api" | "local-guided";
+      maxSteps?: number;
+      actorModel?: string;
+      reasoningEffort?: ReasoningEffort;
+    }) => {
+      setForking(true);
+      setRunningTask(true);
+      setError(null);
+      setTrajectoryDiff(null);
+      try {
+        const res = await apiFetch<{
+          session: TourSession;
+          parentSessionId: string;
+        }>("/api/session/fork", {
+          method: "POST",
+          body: JSON.stringify({
+            forkStepIndex: options.forkStepIndex,
+            ...(options.guidance ? { guidance: options.guidance } : {}),
+            ...(options.mode ? { mode: options.mode } : {}),
+            ...(options.maxSteps !== undefined ? { maxSteps: options.maxSteps } : {}),
+            ...(options.actorModel ? { actorModel: options.actorModel } : {}),
+            ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {})
+          })
+        });
+        setSession(res.session);
+        setInspection(null);
+        void fetchSavedSessions().catch(() => undefined);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "创建分叉探索失败");
+        setRunningTask(false);
+        throw err;
+      } finally {
+        setForking(false);
+      }
+    },
+    [fetchSavedSessions]
+  );
+
+  useEffect(() => {
+    setTrajectoryDiff(null);
+  }, [session?.id]);
+
+  const forkParentId = session?.forkOrigin?.parentSessionId;
+  const sessionStatus = session?.status;
+  const sessionIdForDiff = session?.id;
+  const sessionStepCount = session?.steps.length ?? 0;
+
+  useEffect(() => {
+    if (!sessionIdForDiff || !forkParentId || sessionStepCount === 0) return;
+    if (sessionStatus !== "completed" && sessionStatus !== "stopped") return;
+    void fetchTrajectoryDiff(sessionIdForDiff, forkParentId, true);
+  }, [fetchTrajectoryDiff, forkParentId, sessionIdForDiff, sessionStatus, sessionStepCount]);
+
   const importDsh = useCallback(
     async (logPath: string, liveWatch: boolean, repoRootOverride?: string) => {
       setError(null);
       const res = await apiFetch<{ session: TourSession; graph: CodeGraph | null }>(
-        "/api/dsh/import",
+        "/api/agent/import",
         {
           method: "POST",
           body: JSON.stringify({ logPath, liveWatch, repoRootOverride })
@@ -814,6 +968,7 @@ export function useWorkbench() {
     wsConnected,
     lastStepFile,
     activeFileToDisplay,
+    isManualInspection: Boolean(currentInspection),
     inspectedLine: currentInspection?.line ?? null,
     fileContent,
     loadingFile,
@@ -827,6 +982,9 @@ export function useWorkbench() {
     loadingDshSessions,
     savedSessions,
     loadingSavedSessions,
+    forking,
+    trajectoryDiff,
+    loadingDiff,
     error,
     setError,
     scanRepo,
@@ -840,6 +998,8 @@ export function useWorkbench() {
     fetchSavedSessions,
     loadSavedSession,
     deleteSavedSession,
+    forkSession,
+    fetchTrajectoryDiff,
     importDsh,
     updateConfig,
     renarrateStep,

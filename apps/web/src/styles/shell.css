@@ -1,0 +1,550 @@
+.app-stage {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-canvas);
+}
+
+.topbar {
+  position: relative;
+  z-index: var(--z-topbar);
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) minmax(300px, 640px) minmax(140px, 1fr);
+  align-items: center;
+  gap: 16px;
+  flex: none;
+  min-height: 54px;
+  padding: 8px 16px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.header-pill {
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+}
+
+.topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.topbar-brand {
+  flex: none;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  color: var(--text-strong);
+  white-space: nowrap;
+}
+
+.topbar-brand-sep {
+  flex: none;
+  color: var(--text-dim);
+  font-size: 13px;
+  user-select: none;
+}
+
+.repo-pill-wrap {
+  position: relative;
+  min-width: 0;
+}
+
+.repo-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  max-width: 100%;
+  padding: 0 9px;
+  border-radius: 8px;
+  border-color: transparent;
+  background: transparent;
+  cursor: pointer;
+  font-size: var(--text-ui);
+  font-weight: 600;
+  color: var(--text-strong);
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.repo-pill:hover {
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+
+.repo-pill svg {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.repo-name-text {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.repo-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  width: 380px;
+  max-width: calc(100vw - 32px);
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--bg-surface-solid);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: var(--z-topbar);
+  animation: fadeSlideDown 0.14s ease-out;
+}
+
+.repo-popover-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.repo-popover-meta {
+  font-size: var(--text-meta);
+  color: var(--text-muted);
+}
+
+.task-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 5px;
+  border-radius: 10px;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.prompt-target-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.prompt-target-switch button {
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: var(--text-meta);
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  line-height: 1.2;
+  transition: background 0.15s, color 0.15s;
+}
+
+.prompt-target-switch button:hover {
+  color: var(--text-strong);
+}
+
+.prompt-target-switch button.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.chat-toggle-btn {
+  position: relative;
+}
+
+.chat-unread-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.task-pill:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.task-input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--text-strong);
+  font-size: var(--text-ui);
+}
+
+.task-input::placeholder {
+  color: var(--text-dim);
+}
+
+.task-submit-btn {
+  width: 28px;
+  height: 26px;
+  border-radius: 7px;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.topbar-actions {
+  display: inline-flex;
+  justify-self: end;
+  align-items: center;
+  gap: 4px;
+  height: 34px;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.vscode-dot-badge {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 28px;
+}
+
+.emerald-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--emerald);
+  box-shadow: 0 0 6px var(--emerald);
+}
+
+.topbar.is-embed {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 6px 10px;
+}
+
+.topbar.is-embed .topbar-left {
+  flex: none;
+  gap: 0;
+}
+
+.topbar.is-embed .repo-pill {
+  height: 30px;
+  max-width: 148px;
+  padding: 0 7px;
+}
+
+.topbar.is-embed .task-pill {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 32px;
+  gap: 6px;
+  padding: 0 4px;
+}
+
+.topbar.is-embed .task-submit-btn {
+  width: 26px;
+  height: 24px;
+}
+
+.topbar.is-embed .topbar-actions {
+  flex: none;
+  gap: 2px;
+  height: 30px;
+}
+
+.topbar.is-embed .topbar-actions .btn-icon {
+  width: 26px;
+  height: 26px;
+}
+
+@media (max-width: 620px) {
+  .topbar.is-embed {
+    gap: 6px;
+    padding: 5px 8px;
+  }
+
+  .topbar.is-embed .task-pill {
+    gap: 4px;
+  }
+
+  .topbar.is-embed .prompt-target-switch button {
+    padding: 3px 6px;
+  }
+
+  .topbar.is-embed .repo-pill {
+    width: 30px;
+    padding: 0;
+    justify-content: center;
+    border-radius: 7px;
+  }
+
+  .topbar.is-embed .repo-pill .repo-name-text,
+  .topbar.is-embed .repo-pill svg:last-child {
+    display: none;
+  }
+}
+
+
+/* TopBar Layout Popover */
+.layout-popover-wrap {
+  position: relative;
+}
+
+.layout-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: min(336px, calc(100vw - 24px));
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface-solid);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  z-index: calc(var(--z-topbar) + 1);
+  animation: fadeSlideDown 140ms ease-out;
+}
+
+.layout-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-ui);
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.layout-popover-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.layout-custom-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.layout-custom-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 26px;
+  padding: 2px 8px;
+  font-size: var(--text-meta);
+}
+
+.layout-custom-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.layout-custom-chip {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  overflow: hidden;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.layout-custom-chip:hover {
+  border-color: var(--accent-border);
+  background: var(--bg-hover);
+}
+
+.layout-custom-apply {
+  border: 0;
+  background: transparent;
+  padding: 3px 6px 3px 9px;
+  color: var(--text-strong);
+  font-size: var(--text-meta);
+  cursor: pointer;
+}
+
+.layout-custom-del {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  padding: 3px 6px 3px 2px;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: color 140ms ease;
+}
+
+.layout-custom-del:hover {
+  color: var(--rose);
+}
+
+.layout-popover-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.layout-popover-label {
+  font-size: var(--text-meta);
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.layout-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.layout-preset-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.layout-preset-btn:hover {
+  border-color: var(--accent-border);
+  background: var(--bg-hover);
+}
+
+.layout-preset-btn strong {
+  font-size: var(--text-meta);
+  color: var(--text-strong);
+}
+
+.layout-preset-btn small {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.layout-pane-toggle-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.layout-pane-chip {
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--text-muted);
+  font-size: var(--text-meta);
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+
+.layout-pane-chip:hover:not(:disabled) {
+  color: var(--text-strong);
+  border-color: var(--border-strong);
+}
+
+.layout-pane-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.layout-pane-chip:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.layout-popover-hint {
+  margin: 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--text-dim);
+  line-height: 1.45;
+}
+
+
+
+/* Compact Intent & Stages Trigger in TopBar */
+.topbar-intent-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--text-muted);
+  font-size: var(--text-meta);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.topbar-intent-btn:hover {
+  color: var(--text-strong);
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.topbar-intent-btn.active {
+  color: var(--accent);
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+
+.topbar-intent-btn svg {
+  color: var(--accent);
+  flex: none;
+}
+
+.topbar-alert-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--amber);
+  flex: none;
+}
+
+.topbar.is-embed .topbar-intent-btn {
+  height: 26px;
+  padding: 0 7px;
+  gap: 4px;
+}
+
+@media (max-width: 620px) {
+  .topbar-intent-label {
+    display: none;
+  }
+  .topbar-intent-btn {
+    padding: 0 6px;
+  }
+}

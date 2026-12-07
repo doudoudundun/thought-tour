@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { computeBlastRadius, scanCodeGraph } from "./analyzer.js";
+import { computeBlastRadius, findSymbolReferences, scanCodeGraph } from "./analyzer.js";
 import { detectLanguage, scanRepositoryFiles } from "./scanner.js";
 
 const tempDirs: string[] = [];
@@ -197,5 +197,112 @@ describe("code-graph analyzer", () => {
     expect(computeBlastRadius(graph, "a.cts", 0)).toMatchObject({
       directDownstream: [], downstream: [], upstream: []
     });
+  });
+
+  it("extracts TS symbol signatures, AST symbol references, and repo architecture blueprint", async () => {
+    const root = await fixture();
+    await Promise.all([
+      mkdir(join(root, "packages/shared/src"), { recursive: true }),
+      mkdir(join(root, "apps/server/src"), { recursive: true }),
+      mkdir(join(root, "apps/web/src"), { recursive: true })
+    ]);
+    await Promise.all(Object.entries({
+      "README.md": "# Fixture Monorepo\n\nEnd-to-end architecture fixture for testing blueprint synthesis.\n",
+      "package.json": JSON.stringify({ name: "fixture-root", description: "Root fixture" }),
+      "packages/shared/package.json": JSON.stringify({ name: "@fx/shared", description: "Shared data contracts" }),
+      "packages/shared/src/types.ts": "export interface Widget {\n  id: string;\n  label: string;\n}\nexport function formatWidget(widget: Widget): string {\n  return widget.id;\n}\n",
+      "packages/shared/src/index.ts": 'export * from "./types.js";\n',
+      "apps/server/package.json": JSON.stringify({ name: "@fx/server", description: "Server orchestration runtime" }),
+      "apps/server/src/state.ts": [
+        'import { formatWidget, type Widget } from "@fx/shared";',
+        "export class StateStore {",
+        "  render(item: Widget): string {",
+        "    return formatWidget(item);",
+        "  }",
+        "}",
+        "export function createState(widget: Widget): string {",
+        "  const shadowed = (formatWidget: number) => formatWidget + 1;",
+        "  void shadowed(1);",
+        "  return formatWidget(widget);",
+        "}"
+      ].join("\n"),
+      "apps/server/src/server.ts": [
+        'import * as stateMod from "./state.js";',
+        "export function startServer(): string {",
+        '  return stateMod.createState({ id: "1", label: "one" });',
+        "}"
+      ].join("\n"),
+      "apps/web/src/App.tsx": [
+        'import type { Widget } from "@fx/shared";',
+        'import { startServer } from "../../server/src/server.js";',
+        "export const AppView = (_props: { item: Widget }) => startServer();"
+      ].join("\n")
+    }).map(([rel, content]) => writeFile(join(root, rel), content)));
+
+    const scan = await scanRepositoryFiles(root, 1);
+    expect(scan.readme).toContain("End-to-end architecture fixture");
+    expect(scan.manifests.some((m) => m.relPath.toLowerCase().includes("readme"))).toBe(false);
+
+    const graph = await scanCodeGraph(root);
+    const typesNode = graph.nodes.find((n) => n.id === "packages/shared/src/types.ts");
+    expect(typesNode?.symbols).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "Widget", kind: "interface", signature: "{ id, label }" }),
+      expect.objectContaining({ name: "formatWidget", kind: "function", signature: "(widget: Widget): string" })
+    ]));
+
+    const stateToShared = graph.edges.find(
+      (e) => e.source === "apps/server/src/state.ts" && e.target === "packages/shared/src/index.ts"
+    );
+    expect(stateToShared?.symbols).toEqual(expect.arrayContaining(["formatWidget", "Widget"]));
+
+    expect(graph.symbolEdges).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        sourceFile: "apps/server/src/state.ts",
+        sourceSymbol: "StateStore.render",
+        targetFile: "packages/shared/src/types.ts",
+        targetSymbol: "formatWidget",
+        kind: "call"
+      }),
+      expect.objectContaining({
+        sourceFile: "apps/server/src/state.ts",
+        sourceSymbol: "StateStore.render",
+        targetFile: "packages/shared/src/types.ts",
+        targetSymbol: "Widget",
+        kind: "type"
+      }),
+      expect.objectContaining({
+        sourceFile: "apps/server/src/server.ts",
+        sourceSymbol: "startServer",
+        targetFile: "apps/server/src/state.ts",
+        targetSymbol: "createState",
+        kind: "call"
+      })
+    ]));
+
+    const refs = findSymbolReferences(graph, "createState");
+    expect(refs.definitions).toHaveLength(1);
+    expect(refs.incoming).toEqual([
+      expect.objectContaining({ sourceFile: "apps/server/src/server.ts", sourceSymbol: "startServer", kind: "call" })
+    ]);
+    expect(refs.outgoing.length).toBeGreaterThanOrEqual(1);
+
+    expect(graph.blueprint).toBeDefined();
+    expect(graph.blueprint?.overview).toContain("End-to-end architecture fixture");
+    expect(graph.blueprint?.modules.find((m) => m.id === "packages/shared")).toMatchObject({
+      layer: "shared",
+      role: "Shared data contracts"
+    });
+    expect(graph.blueprint?.modules.find((m) => m.id === "apps/server")).toMatchObject({
+      layer: "orchestration",
+      role: "Server orchestration runtime"
+    });
+    expect(graph.blueprint?.modules.find((m) => m.id === "apps/web")).toMatchObject({
+      layer: "ui"
+    });
+    expect(graph.blueprint?.layers.map((l) => l.id)).toEqual(
+      expect.arrayContaining(["ui", "orchestration", "shared"])
+    );
+    expect(graph.blueprint?.moduleFlows.length).toBeGreaterThanOrEqual(2);
+    expect(graph.blueprint?.coreHubs.length).toBeGreaterThanOrEqual(1);
   });
 });

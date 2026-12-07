@@ -1,6 +1,15 @@
 export * from "./zstd.js";
 export * from "./dsh-credentials.js";
 export * from "./dsh.js";
+export * from "./agent-sessions.js";
+export * from "./context-manager.js";
+export * from "./loop-guard.js";
 export * from "./open-cot-runner.js";
 export * from "./local-guided-runner.js";
-export { listWorkspaceFiles, readRepositoryText, RepositoryPathError } from "./repository-tools.js";
+export {
+  listWorkspaceFiles,
+  observeTool,
+  readRepositoryText,
+  RepositoryPathError,
+  type ToolObservation
+} from "./repository-tools.js";

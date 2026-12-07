@@ -6,6 +6,66 @@ import type { SavedSessionSummary, TourSession } from "@thought-tour/shared";
 
 export const SESSION_ID = /^[a-zA-Z0-9_-]{8,80}$/;
 const MAX_SESSIONS = 30;
+const INDEX_FILE = ".index.json";
+
+interface SessionIndexEntry {
+  mtimeMs: number;
+  size: number;
+  ino?: number;
+  summary: SavedSessionSummary;
+}
+
+interface SessionIndexPayload {
+  version: 1;
+  entries: Record<string, SessionIndexEntry>;
+}
+
+function isSessionFilename(name: string): boolean {
+  return name.endsWith(".json") && SESSION_ID.test(name.slice(0, -5));
+}
+
+function summarizeSession(session: TourSession): SavedSessionSummary {
+  const { id, title, task, repoRoot, sourceKind, agentSource, status, actorModel, steps, createdAt, updatedAt, forkOrigin } = session;
+  return {
+    id,
+    title,
+    task,
+    repoRoot,
+    sourceKind,
+    ...(agentSource ? { agentSource } : {}),
+    status,
+    actorModel,
+    stepCount: steps.length,
+    createdAt,
+    updatedAt,
+    ...(forkOrigin ? { forkOrigin } : {})
+  };
+}
+
+function isValidIndexSummary(value: unknown): value is SavedSessionSummary {
+  if (!value || typeof value !== "object") return false;
+  const s = value as Partial<SavedSessionSummary>;
+  if (
+    s.forkOrigin !== undefined &&
+    (!s.forkOrigin ||
+      typeof s.forkOrigin !== "object" ||
+      typeof s.forkOrigin.parentSessionId !== "string" ||
+      typeof s.forkOrigin.forkedFromStepIndex !== "number")
+  ) {
+    return false;
+  }
+  return typeof s.id === "string"
+    && SESSION_ID.test(s.id)
+    && typeof s.title === "string"
+    && typeof s.task === "string"
+    && typeof s.repoRoot === "string"
+    && typeof s.stepCount === "number"
+    && Number.isFinite(s.stepCount)
+    && typeof s.createdAt === "string"
+    && Number.isFinite(Date.parse(s.createdAt))
+    && typeof s.updatedAt === "string"
+    && Number.isFinite(Date.parse(s.updatedAt));
+}
 
 export function hasSessionContent(session: TourSession): boolean {
   return Boolean(session.steps.length || session.actorMessages?.length || session.narratorMessages?.length);
@@ -29,6 +89,62 @@ export class SessionHistory {
       return await realpath(this.directory);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+
+  private async readIndex(root: string): Promise<{ entries: Record<string, SessionIndexEntry>; exists: boolean }> {
+    const path = join(root, INDEX_FILE);
+    try {
+      if (await realpath(path) !== path) return { entries: {}, exists: false };
+      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const info = await file.stat();
+        const current = await lstat(path);
+        if (!info.isFile() || info.nlink !== 1 || !current.isFile() || current.dev !== info.dev || current.ino !== info.ino) {
+          return { entries: {}, exists: false };
+        }
+        const raw = await file.readFile("utf8");
+        const parsed = JSON.parse(raw) as Partial<SessionIndexPayload> | null;
+        if (!parsed || parsed.version !== 1 || !parsed.entries || typeof parsed.entries !== "object") {
+          return { entries: {}, exists: true };
+        }
+        const entries: Record<string, SessionIndexEntry> = {};
+        for (const [id, entry] of Object.entries(parsed.entries)) {
+          if (!SESSION_ID.test(id) || !entry || typeof entry !== "object") continue;
+          if (typeof entry.mtimeMs !== "number" || typeof entry.size !== "number" || !isValidIndexSummary(entry.summary)) {
+            continue;
+          }
+          entries[id] = {
+            mtimeMs: entry.mtimeMs,
+            size: entry.size,
+            ...(typeof entry.ino === "number" ? { ino: entry.ino } : {}),
+            summary: { ...entry.summary, id }
+          };
+        }
+        return { entries, exists: true };
+      } finally {
+        await file.close();
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ELOOP" || code === "ENOTDIR") {
+        return { entries: {}, exists: false };
+      }
+      return { entries: {}, exists: false };
+    }
+  }
+
+  private async writeIndex(root: string, entries: Record<string, SessionIndexEntry>): Promise<void> {
+    if (await realpath(root) !== root) throw new Error("Session directory changed");
+    const target = join(root, INDEX_FILE);
+    const temp = join(root, ".index-" + randomUUID() + ".tmp");
+    const payload: SessionIndexPayload = { version: 1, entries };
+    try {
+      await writeFile(temp, JSON.stringify(payload) + "\n", { mode: 0o600, flag: "wx" });
+      if (await realpath(root) !== root) throw new Error("Session directory changed");
+      await rename(temp, target);
+    } finally {
+      await rm(temp, { force: true });
     }
   }
 
@@ -72,13 +188,56 @@ export class SessionHistory {
   }
 
   private async summaries(root: string, entries: Dirent[]): Promise<SavedSessionSummary[]> {
+    const { entries: cachedIndex, exists: hasIndexFile } = await this.readIndex(root);
+    const nextIndex: Record<string, SessionIndexEntry> = {};
     const sessions: SavedSessionSummary[] = [];
+    let indexDirty = false;
+
     for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
-      const session = await this.read(root, entry.name.slice(0, -5)).catch(() => undefined);
-      if (!session || !hasSessionContent(session)) continue;
-      const { id, title, task, repoRoot, sourceKind, status, actorModel, steps, createdAt, updatedAt } = session;
-      sessions.push({ id, title, task, repoRoot, sourceKind, status, actorModel, stepCount: steps.length, createdAt, updatedAt });
+      if (!entry.isFile() || !isSessionFilename(entry.name)) continue;
+      const id = entry.name.slice(0, -5);
+      const filePath = join(root, entry.name);
+      let info;
+      try {
+        info = await lstat(filePath);
+        if (!info.isFile() || info.nlink !== 1 || (await realpath(filePath)) !== filePath) {
+          indexDirty = indexDirty || id in cachedIndex;
+          continue;
+        }
+      } catch {
+        indexDirty = indexDirty || id in cachedIndex;
+        continue;
+      }
+      const cached = cachedIndex[id];
+      if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size && cached.ino === info.ino) {
+        nextIndex[id] = cached;
+        sessions.push(cached.summary);
+        continue;
+      }
+      const session = await this.read(root, id).catch(() => undefined);
+      if (!session || !hasSessionContent(session)) {
+        indexDirty = indexDirty || id in cachedIndex;
+        continue;
+      }
+      const summary = summarizeSession(session);
+      nextIndex[id] = {
+        mtimeMs: info.mtimeMs,
+        size: info.size,
+        ino: info.ino,
+        summary
+      };
+      sessions.push(summary);
+      indexDirty = true;
+    }
+
+    for (const existingId of Object.keys(cachedIndex)) {
+      if (!(existingId in nextIndex)) {
+        indexDirty = true;
+        break;
+      }
+    }
+    if (indexDirty || (!hasIndexFile && Object.keys(nextIndex).length > 0)) {
+      await this.writeIndex(root, nextIndex).catch(() => undefined);
     }
     return sessions.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
       || Date.parse(b.createdAt) - Date.parse(a.createdAt) || a.id.localeCompare(b.id));
@@ -97,17 +256,43 @@ export class SessionHistory {
       const root = await this.root(true);
       if (!root) throw new Error("Session directory is unavailable");
       const temp = join(root, ".session-" + randomUUID() + ".tmp");
+      const target = join(root, id + ".json");
       try {
         await writeFile(temp, JSON.stringify(session) + "\n", { mode: 0o600, flag: "wx" });
         if (await realpath(root) !== root) throw new Error("Session directory changed");
-        await rename(temp, join(root, id + ".json"));
+        await rename(temp, target);
       } finally {
         await rm(temp, { force: true });
       }
+      const { entries: currentIndex } = await this.readIndex(root);
+      const info = await lstat(target).catch(() => undefined);
+      if (info?.isFile() && hasSessionContent(session)) {
+        currentIndex[id] = {
+          mtimeMs: info.mtimeMs,
+          size: info.size,
+          ino: info.ino,
+          summary: summarizeSession({ ...session, id })
+        };
+      } else {
+        delete currentIndex[id];
+      }
+      await this.writeIndex(root, currentIndex).catch(() => undefined);
+
       const entries = await readdir(root, { withFileTypes: true });
-      if (entries.length > MAX_SESSIONS) {
-        const old = (await this.summaries(root, entries)).slice(MAX_SESSIONS);
-        for (const session of old) await this.remove(root, session.id);
+      const sessionEntries = entries.filter((entry) => entry.isFile() && isSessionFilename(entry.name));
+      if (sessionEntries.length > MAX_SESSIONS) {
+        const old = (await this.summaries(root, sessionEntries)).slice(MAX_SESSIONS);
+        const { entries: refreshedIndex } = await this.readIndex(root);
+        let removedAny = false;
+        for (const oldSession of old) {
+          if (await this.remove(root, oldSession.id)) {
+            delete refreshedIndex[oldSession.id];
+            removedAny = true;
+          }
+        }
+        if (removedAny) {
+          await this.writeIndex(root, refreshedIndex).catch(() => undefined);
+        }
       }
     });
   }
@@ -129,7 +314,16 @@ export class SessionHistory {
   delete(id: string): Promise<boolean> {
     return this.serialize(async () => {
       const root = await this.root();
-      return root ? this.remove(root, id) : false;
+      if (!root) return false;
+      const removed = await this.remove(root, id);
+      if (removed) {
+        const { entries, exists } = await this.readIndex(root);
+        if (exists && id in entries) {
+          delete entries[id];
+          await this.writeIndex(root, entries).catch(() => undefined);
+        }
+      }
+      return removed;
     });
   }
 }

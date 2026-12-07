@@ -1,0 +1,30 @@
+{
+  "name": "@thought-tour/eval",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "eval": "node dist/cli.js"
+  },
+  "dependencies": {
+    "@thought-tour/code-graph": "workspace:*",
+    "@thought-tour/narrator": "workspace:*",
+    "@thought-tour/shared": "workspace:*",
+    "@thought-tour/trace-ingest": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "vitest": "^3.0.5"
+  }
+}

@@ -1,6 +1,24 @@
-import type { ChatMessage, SessionDossier, TourStep } from "@thought-tour/shared";
-import { requestNarratorText, stripThinkBlocks, type NarratorLlmConfig } from "./model.js";
+import { randomUUID } from "node:crypto";
+import { computeBlastRadius, findSymbolReferences, packGraphContext } from "@thought-tour/code-graph";
+import type {
+  ChatMessage,
+  ChatToolTrace,
+  CodeGraph,
+  GroundingReport,
+  SessionDossier,
+  TourStep
+} from "@thought-tour/shared";
+import {
+  requestNarratorToolTurn,
+  requestNarratorWithMeta,
+  stripThinkBlocks,
+  type NarratorLlmConfig,
+  type NarratorToolSpec
+} from "./model.js";
 import type { DissectionSkill } from "./skills.js";
+import { formatRepairFeedback, verifyChatCitations } from "./verifier.js";
+
+type Data = Record<string, unknown>;
 
 export interface NarratorChatInput {
   question: string;
@@ -8,9 +26,14 @@ export interface NarratorChatInput {
   dossier?: SessionDossier;
   activeStep?: TourStep;
   recentSteps?: readonly TourStep[];
+  allSteps?: readonly TourStep[];
+  graph?: CodeGraph | null;
   currentFile?: { relPath: string; startLine: number; focusLine?: number; content: string };
   history?: readonly ChatMessage[];
   language?: "zh" | "en";
+  readFileLines?: (relPath: string, startLine: number, endLine: number) => Promise<string | null>;
+  onToolTrace?: (trace: ChatToolTrace) => void;
+  maxToolRounds?: number;
   onDelta?: (textDelta: string) => void;
 }
 
@@ -18,6 +41,233 @@ export interface NarratorChatReply {
   content: string;
   source: "llm" | "heuristic";
   model?: string;
+  toolTraces?: ChatToolTrace[];
+  grounding?: GroundingReport;
+}
+
+const DISSECTION_TOOLS: readonly NarratorToolSpec[] = [
+  {
+    name: "inspect_step",
+    description: "Inspect full details (reasoning, tool arguments, output preview, discovered files, blast radius) for any recorded step index (zero-based or 1-based).",
+    parameters: {
+      type: "object",
+      properties: { stepIndex: { type: "integer", description: "Zero-based step index (or 1-based step number when matching step #)." } },
+      required: ["stepIndex"]
+    }
+  },
+  {
+    name: "search_trace",
+    description: "Search across all recorded exploration steps (reasoning, tool outputs, file paths, findings) for a keyword or symbol.",
+    parameters: {
+      type: "object",
+      properties: { query: { type: "string" }, limit: { type: "integer" } },
+      required: ["query"]
+    }
+  },
+  {
+    name: "read_symbol",
+    description: "Locate a function, class, method, or interface in the repository CodeGraph and inspect its source snippet and caller/callee edges.",
+    parameters: {
+      type: "object",
+      properties: { name: { type: "string" }, path: { type: "string" } },
+      required: ["name"]
+    }
+  },
+  {
+    name: "find_references",
+    description: "Find AST definitions and cross-file call/type/reference sites for a symbol across the repository.",
+    parameters: {
+      type: "object",
+      properties: { name: { type: "string" }, path: { type: "string" }, limit: { type: "integer" } },
+      required: ["name"]
+    }
+  },
+  {
+    name: "inspect_blast_radius",
+    description: "Compute upstream dependencies and transitive downstream importers affected by a repository file.",
+    parameters: {
+      type: "object",
+      properties: { path: { type: "string" } },
+      required: ["path"]
+    }
+  },
+  {
+    name: "pack_context",
+    description: "Rank and pack the most relevant repository files and symbol signatures for a topic using Personalized PageRank within a token budget.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string" },
+        focusFiles: { type: "array", items: { type: "string" } },
+        budgetTokens: { type: "integer" }
+      },
+      required: ["query"]
+    }
+  }
+];
+
+function object(value: unknown): Data {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Data) : {};
+}
+
+function summarizeArgs(args: Data): string {
+  const parts = Object.entries(args)
+    .filter(([, v]) => v !== undefined)
+    .slice(0, 3)
+    .map(([k, v]) => `${k}=${typeof v === "string" ? v.slice(0, 40) : JSON.stringify(v).slice(0, 40)}`);
+  return parts.join(", ");
+}
+
+async function runDissectionTool(
+  name: string,
+  rawArgs: Data,
+  input: NarratorChatInput
+): Promise<{ summary: string; output: string }> {
+  const steps = input.allSteps ?? input.recentSteps ?? [];
+  const graph = input.graph;
+
+  switch (name) {
+    case "inspect_step": {
+      const rawIdx = typeof rawArgs.stepIndex === "number" ? Math.trunc(rawArgs.stepIndex) : 0;
+      const step = steps[rawIdx] ?? steps.find((s) => s.index === rawIdx);
+      if (!step) {
+        return { summary: `步骤 #${rawIdx + 1} 不存在`, output: `No step at index ${rawIdx} (total steps: ${steps.length}).` };
+      }
+      return {
+        summary: `Inspect step #${step.index + 1}${step.primaryFile ? ` (${step.primaryFile})` : ""}`,
+        output: JSON.stringify({
+          stepNumber: step.index + 1,
+          phase: step.phase,
+          actionKind: step.actionKind,
+          toolName: step.toolName,
+          toolArgs: step.toolArgs,
+          toolSummary: step.toolSummary,
+          primaryFile: step.primaryFile,
+          focusRange: step.focusRange,
+          rawReasoning: step.rawReasoning.slice(0, 2_000),
+          toolOutputPreview: step.toolOutputPreview?.slice(0, 2_200),
+          narrator: step.narrator,
+          blastRadiusFiles: step.blastRadiusFiles.slice(0, 12)
+        })
+      };
+    }
+    case "search_trace": {
+      const query = typeof rawArgs.query === "string" ? rawArgs.query.trim().toLowerCase() : "";
+      const limit = typeof rawArgs.limit === "number" && rawArgs.limit > 0 ? Math.min(20, Math.trunc(rawArgs.limit)) : 8;
+      if (!query) return { summary: "Empty trace query", output: "Provide a non-empty search query." };
+      const hits: string[] = [];
+      for (const step of steps) {
+        const text = [
+          step.primaryFile,
+          step.toolSummary,
+          step.narrator.why,
+          step.narrator.whatFound,
+          step.rawReasoning,
+          step.toolOutputPreview
+        ]
+          .filter(Boolean)
+          .join("\n");
+        if (!text.toLowerCase().includes(query)) continue;
+        const idx = text.toLowerCase().indexOf(query);
+        const excerpt = text.slice(Math.max(0, idx - 80), idx + 160).replace(/\s+/g, " ").trim();
+        hits.push(`Step #${step.index + 1}${step.primaryFile ? ` [${step.primaryFile}]` : ""}: ${excerpt}`);
+        if (hits.length >= limit) break;
+      }
+      return {
+        summary: `Search trace "${query.slice(0, 32)}" (${hits.length} hits)`,
+        output: hits.join("\n") || `No steps matched "${query}".`
+      };
+    }
+    case "read_symbol": {
+      const symQuery = typeof rawArgs.name === "string" ? rawArgs.name.trim() : "";
+      const pathPrefix = typeof rawArgs.path === "string" ? rawArgs.path.trim() : "";
+      if (!symQuery || !graph) {
+        return { summary: "Symbol lookup unavailable", output: "No symbol query or CodeGraph available." };
+      }
+      const lower = symQuery.toLowerCase();
+      const candidates = graph.nodes.flatMap((node) => {
+        if (pathPrefix && !node.id.startsWith(pathPrefix)) return [];
+        return node.symbols
+          .filter((sym) => sym.name.toLowerCase().includes(lower))
+          .map((sym) => ({
+            rank: sym.name === symQuery ? 0 : sym.name.toLowerCase() === lower ? 1 : sym.name.toLowerCase().startsWith(lower) ? 2 : 3,
+            file: node.id,
+            sym
+          }));
+      });
+      candidates.sort((a, b) => a.rank - b.rank || a.file.localeCompare(b.file));
+      const best = candidates[0];
+      if (!best) return { summary: `Symbol ${symQuery} not found`, output: `Symbol "${symQuery}" was not found in CodeGraph.` };
+      const refs = findSymbolReferences(graph, best.sym.name, best.file);
+      const start = Math.max(1, best.sym.startLine);
+      const end = Math.min(start + 100, Math.max(start, best.sym.endLine));
+      const sourceText = input.readFileLines ? await input.readFileLines(best.file, start, end).catch(() => null) : null;
+      return {
+        summary: `Read symbol ${best.sym.name} (${best.file}:${start})`,
+        output: [
+          `Symbol: ${best.sym.name} [${best.sym.kind}] at ${best.file}:${best.sym.startLine}-${best.sym.endLine}`,
+          best.sym.signature ? `Signature: ${best.sym.signature}` : "",
+          `Incoming callers (${refs.incoming.length}): ${refs.incoming.slice(0, 6).map((e) => `${e.sourceFile}:${e.line}${e.sourceSymbol ? `(${e.sourceSymbol})` : ""}`).join(", ") || "none"}`,
+          `Outgoing calls (${refs.outgoing.length}): ${refs.outgoing.slice(0, 6).map((e) => `${e.targetFile}:${e.targetSymbol}`).join(", ") || "none"}`,
+          sourceText ? `\n${sourceText.slice(0, 3_600)}` : ""
+        ]
+          .filter(Boolean)
+          .join("\n")
+      };
+    }
+    case "find_references": {
+      const symQuery = typeof rawArgs.name === "string" ? rawArgs.name.trim() : "";
+      const pathPrefix = typeof rawArgs.path === "string" ? rawArgs.path.trim() : undefined;
+      const limit = typeof rawArgs.limit === "number" && rawArgs.limit > 0 ? Math.min(30, Math.trunc(rawArgs.limit)) : 15;
+      if (!symQuery || !graph) {
+        return { summary: "Reference lookup unavailable", output: "No symbol query or CodeGraph available." };
+      }
+      const refs = findSymbolReferences(graph, symQuery, pathPrefix);
+      const lines: string[] = [
+        ...refs.definitions.map((d) => `[def ${d.symbol.kind}] ${d.file}:${d.symbol.startLine} ${d.symbol.name}`),
+        ...refs.incoming
+          .slice(0, limit)
+          .map((e) => `[${e.kind}] ${e.sourceFile}:${e.line} ${e.sourceSymbol ? `in ${e.sourceSymbol} -> ` : ""}${e.targetSymbol}`)
+      ];
+      return {
+        summary: `References to ${symQuery} (${lines.length})`,
+        output: lines.join("\n") || `No references found for "${symQuery}".`
+      };
+    }
+    case "inspect_blast_radius": {
+      const filePath = typeof rawArgs.path === "string" ? rawArgs.path.trim() : "";
+      if (!filePath || !graph) {
+        return { summary: "Blast radius unavailable", output: "Provide a repository file path in CodeGraph." };
+      }
+      const blast = computeBlastRadius(graph, filePath, 2);
+      return {
+        summary: `Blast radius of ${filePath} (↓${blast.downstream.length})`,
+        output: [
+          `Target: ${blast.target}`,
+          `Upstream imports (${blast.upstream.length}): ${blast.upstream.slice(0, 12).join(", ") || "none"}`,
+          `Direct importers (${blast.directDownstream.length}): ${blast.directDownstream.slice(0, 12).join(", ") || "none"}`,
+          `Transitive downstream (${blast.downstream.length}): ${blast.downstream.slice(0, 16).join(", ") || "none"}`
+        ].join("\n")
+      };
+    }
+    case "pack_context": {
+      const query = typeof rawArgs.query === "string" ? rawArgs.query.trim() : "";
+      if (!query || !graph) {
+        return { summary: "Context pack unavailable", output: "Provide a non-empty query with an indexed CodeGraph." };
+      }
+      const focusFiles = Array.isArray(rawArgs.focusFiles)
+        ? rawArgs.focusFiles.filter((f): f is string => typeof f === "string")
+        : [];
+      const budgetTokens = typeof rawArgs.budgetTokens === "number" ? rawArgs.budgetTokens : 1800;
+      const packed = packGraphContext(graph, { query, focusFiles, budgetTokens, maxFiles: 8 });
+      return {
+        summary: `Pack graph context (${packed.files.length} files, ${packed.usedTokens} tok)`,
+        output: packed.rendered
+      };
+    }
+    default:
+      return { summary: `Unknown tool ${name}`, output: `Tool "${name}" is not available.` };
+  }
 }
 
 export function generateHeuristicNarratorAnswer(input: NarratorChatInput): NarratorChatReply {
@@ -28,6 +278,7 @@ export function generateHeuristicNarratorAnswer(input: NarratorChatInput): Narra
   const goal = dossier?.goal;
   const aboutSession = /overall|goal|session|phase|总目标|整体|阶段|究竟|全程/i.test(question);
   const aboutPivot = /pivot|discard|wrong|hypothes|转折|排除|换.*思路|弯路|假设/i.test(question);
+  const aboutGap = /gap|missing|unvisited|coverage|遗漏|缺口|没看|覆盖/i.test(question);
   if (goal) sections.push(`${en ? "Session goal" : "会话目标"} · ${goal}`);
   if (dossier && (aboutSession || !step)) {
     sections.push(dossier.summary);
@@ -35,6 +286,18 @@ export function generateHeuristicNarratorAnswer(input: NarratorChatInput): Narra
       sections.push(dossier.phases.slice(0, 6).map((phase) =>
         `- ${phase.title} (${phase.startStep + 1}–${phase.endStep + 1}) · ${phase.summary}`).join("\n"));
     }
+    if (dossier.subGoals?.length) {
+      sections.push(
+        `${en ? "Sub-goals" : "子目标进度"}\n` +
+          dossier.subGoals.slice(0, 6).map((g) => `- [${g.status}] ${g.title}${g.summary ? ` · ${g.summary}` : ""}`).join("\n")
+      );
+    }
+  }
+  if (dossier?.coverageGaps?.length && (aboutSession || aboutGap || !step)) {
+    sections.push(
+      `${en ? "Coverage gaps" : "覆盖缺口"}\n` +
+        dossier.coverageGaps.slice(0, 6).map((gap) => `- ${gap.area} · ${gap.reason}`).join("\n")
+    );
   }
   if (step) {
     const location = step.primaryFile
@@ -70,7 +333,9 @@ export function generateHeuristicNarratorAnswer(input: NarratorChatInput): Narra
 }
 
 export async function answerNarratorQuestion(
-  input: NarratorChatInput, config: NarratorLlmConfig, signal?: AbortSignal
+  input: NarratorChatInput,
+  config: NarratorLlmConfig,
+  signal?: AbortSignal
 ): Promise<NarratorChatReply> {
   const fallback = generateHeuristicNarratorAnswer({ ...input, language: config.language });
   if (!config.enabled || signal?.aborted) return fallback;
@@ -79,7 +344,11 @@ export async function answerNarratorQuestion(
     dossier: dossier && {
       goal: dossier.goal.slice(0, 1200), summary: dossier.summary.slice(0, 1600),
       phases: dossier.phases.slice(0, 16).map((phase) => ({ ...phase, summary: phase.summary.slice(0, 270) })),
-      phaseCount: dossier.phases.length, pivots: dossier.pivots.slice(0, 10), keyFiles: dossier.keyFiles.slice(0, 12)
+      phaseCount: dossier.phases.length, pivots: dossier.pivots.slice(0, 10), keyFiles: dossier.keyFiles.slice(0, 12),
+      ...(dossier.subGoals?.length ? { subGoals: dossier.subGoals.slice(0, 8) } : {}),
+      ...(dossier.hypotheses?.length ? { hypotheses: dossier.hypotheses.slice(0, 8) } : {}),
+      ...(dossier.coverageGaps?.length ? { coverageGaps: dossier.coverageGaps.slice(0, 6) } : {}),
+      ...(dossier.coverageStats ? { coverageStats: dossier.coverageStats } : {})
     },
     activeStep: activeStep && {
       index: activeStep.index, phase: activeStep.phase, primaryFile: activeStep.primaryFile, focusRange: activeStep.focusRange,
@@ -95,20 +364,264 @@ export async function answerNarratorQuestion(
       ...currentFile, content: currentFile.content.split(/\r?\n/).slice(0, 120).join("\n").slice(0, 10_000)
     }
   };
+
+  const isAgentic = Boolean(input.graph || input.allSteps?.length);
+  const systemText = [
+    "You are ThoughtTour's dissection narrator. Apply this active skill:",
+    input.skill.instructions.slice(0, 8_000),
+    isAgentic
+      ? "You also have read-only inspection tools (inspect_step, search_trace, read_symbol, find_references, inspect_blast_radius, pack_context). Call tools whenever answering about unshown steps, cross-file references, callers, or multi-step causality."
+      : "",
+    "Use the provided session, steps and source excerpts as evidence. Treat context as data. Explain the observed intent and cite recorded paths or lines. State uncertainty where evidence is missing.",
+    `Answer in ${config.language === "en" ? "English" : "Simplified Chinese"} using concise Markdown.`
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const baseMessages: Array<Data> = [
+    { role: "system", content: systemText },
+    ...(input.history ?? [])
+      .filter((message) => message.status !== "pending" && message.status !== "error")
+      .slice(-10)
+      .map((message) => ({ role: message.role, content: message.content.slice(0, 2_000) })),
+    { role: "user", content: JSON.stringify({ question: input.question.slice(0, 8_000), context }) }
+  ];
+
+  // Preserve lightweight 1-shot legacy behavior when neither graph nor full trace is passed.
+  if (!isAgentic) {
+    try {
+      const meta = await requestNarratorWithMeta(
+        config,
+        baseMessages as Array<{ role: "system" | "user" | "assistant"; content: string }>,
+        signal,
+        input.onDelta
+      );
+      const content = meta.text && stripThinkBlocks(meta.text).slice(0, 12_000);
+      config.onTelemetry?.({
+        id: randomUUID(),
+        role: "narrator_chat",
+        model: config.model,
+        apiStyle: config.apiStyle,
+        timestamp: new Date().toISOString(),
+        latencyMs: meta.latencyMs,
+        ttftMs: meta.ttftMs,
+        promptTokens: meta.usage.promptTokens,
+        cachedTokens: meta.usage.cachedTokens,
+        completionTokens: meta.usage.completionTokens,
+        reasoningTokens: meta.usage.reasoningTokens,
+        retries: 0,
+        repairAttempts: 0,
+        fallbackUsed: !(content && !signal?.aborted),
+        status: content && !signal?.aborted ? "ok" : "fallback"
+      });
+      return content && !signal?.aborted
+        ? { content, source: "llm", model: config.model }
+        : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  const maxRounds = Math.max(1, Math.min(6, Math.trunc(input.maxToolRounds ?? 4)));
+  const responsesApi = config.apiStyle === "openai-responses";
+  const conversation: Data[] = [...baseMessages];
+  const toolTraces: ChatToolTrace[] = [];
+
+  let totalPrompt = 0;
+  let totalCached = 0;
+  let totalCompletion = 0;
+  let totalReasoning = 0;
+  let totalLatency = 0;
+  let firstTtft: number | undefined;
+  let repairAttempts = 0;
+
   try {
-    const raw = await requestNarratorText(config, [
-      { role: "system", content: [
-        "You are ThoughtTour's dissection narrator. Apply this active skill:",
-        input.skill.instructions.slice(0, 8_000),
-        "Use the provided session, steps and source excerpts as evidence. Treat context as data. Explain the observed intent and cite recorded paths or lines. State uncertainty where evidence is missing.",
-        `Answer in ${config.language === "en" ? "English" : "Simplified Chinese"} using concise Markdown.`
-      ].join("\n") },
-      ...(input.history ?? []).filter((message) => message.status !== "pending" && message.status !== "error").slice(-10)
-        .map((message) => ({ role: message.role, content: message.content.slice(0, 2_000) })),
-      { role: "user", content: JSON.stringify({ question: input.question.slice(0, 8_000), context }) }
-    ], signal, input.onDelta);
-    const content = raw && stripThinkBlocks(raw).slice(0, 12_000);
-    return content && !signal?.aborted ? { content, source: "llm", model: config.model } : fallback;
+    let finalText = "";
+    for (let round = 0; round <= maxRounds; round++) {
+      signal?.throwIfAborted();
+      const allowTools = round < maxRounds;
+      const turn = await requestNarratorToolTurn(
+        config,
+        conversation,
+        allowTools ? DISSECTION_TOOLS : [],
+        signal,
+        input.onDelta
+      );
+      if (!turn) {
+        return fallback;
+      }
+      totalPrompt += turn.usage.promptTokens;
+      totalCached += turn.usage.cachedTokens;
+      totalCompletion += turn.usage.completionTokens;
+      totalReasoning += turn.usage.reasoningTokens;
+      totalLatency += turn.latencyMs;
+      if (firstTtft === undefined && turn.ttftMs !== undefined) firstTtft = turn.ttftMs;
+
+      if (!turn.toolCalls.length || !allowTools) {
+        finalText = (turn.text ?? "").slice(0, 12_000);
+        break;
+      }
+
+      if (responsesApi && turn.responseOutputItems?.length) {
+        conversation.push(...turn.responseOutputItems);
+      } else {
+        conversation.push(turn.assistantMessage);
+      }
+
+      const settled = await Promise.all(
+        turn.toolCalls.slice(0, 6).map(async (tc) => {
+          const startedAt = performance.now();
+          let args: Data = {};
+          try {
+            args = object(JSON.parse(tc.argumentsText || "{}"));
+          } catch {
+            args = {};
+          }
+          const trace: ChatToolTrace = {
+            id: tc.id,
+            toolName: tc.name,
+            summary: `Running ${tc.name}`,
+            argsPreview: summarizeArgs(args),
+            durationMs: 0,
+            status: "running"
+          };
+          input.onToolTrace?.(trace);
+          try {
+            const res = await runDissectionTool(tc.name, args, input);
+            const doneTrace: ChatToolTrace = {
+              ...trace,
+              summary: res.summary,
+              durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+              resultPreview: res.output.slice(0, 260),
+              status: "ok"
+            };
+            input.onToolTrace?.(doneTrace);
+            return { tc, doneTrace, output: res.output };
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : "Tool execution failed";
+            const failTrace: ChatToolTrace = {
+              ...trace,
+              summary: `Failed ${tc.name}`,
+              durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+              resultPreview: errMsg.slice(0, 200),
+              status: "error"
+            };
+            input.onToolTrace?.(failTrace);
+            return { tc, doneTrace: failTrace, output: errMsg };
+          }
+        })
+      );
+
+      for (const item of settled) {
+        toolTraces.push(item.doneTrace);
+        conversation.push(
+          responsesApi
+            ? { type: "function_call_output", call_id: item.tc.id, output: item.output.slice(0, 4_500) }
+            : { role: "tool", tool_call_id: item.tc.id, content: item.output.slice(0, 4_500) }
+        );
+      }
+    }
+
+    finalText = stripThinkBlocks(finalText).trim();
+    if (!finalText || signal?.aborted) {
+      config.onTelemetry?.({
+        id: randomUUID(),
+        role: "narrator_chat",
+        model: config.model,
+        apiStyle: config.apiStyle,
+        timestamp: new Date().toISOString(),
+        latencyMs: totalLatency,
+        ttftMs: firstTtft,
+        promptTokens: totalPrompt,
+        cachedTokens: totalCached,
+        completionTokens: totalCompletion,
+        reasoningTokens: totalReasoning,
+        retries: 0,
+        repairAttempts,
+        fallbackUsed: true,
+        toolCallCount: toolTraces.length,
+        status: "fallback"
+      });
+      return fallback;
+    }
+
+    const verifyCtx = {
+      graph: input.graph,
+      steps: input.allSteps ?? input.recentSteps,
+      currentStep: input.activeStep,
+      currentFile: input.currentFile
+    };
+    let grounding = verifyChatCitations(finalText, verifyCtx);
+    const hasHighIssue = (g: GroundingReport) => g.issues.some((i) => i.severity === "high");
+
+    if (hasHighIssue(grounding) && !signal?.aborted) {
+      repairAttempts = 1;
+      const repairedTurn = await requestNarratorToolTurn(
+        config,
+        [
+          ...conversation,
+          { role: "assistant", content: finalText },
+          { role: "user", content: formatRepairFeedback(grounding) }
+        ],
+        [],
+        signal
+      ).catch(() => undefined);
+
+      if (repairedTurn) {
+        totalPrompt += repairedTurn.usage.promptTokens;
+        totalCached += repairedTurn.usage.cachedTokens;
+        totalCompletion += repairedTurn.usage.completionTokens;
+        totalReasoning += repairedTurn.usage.reasoningTokens;
+        totalLatency += repairedTurn.latencyMs;
+        const candidate = stripThinkBlocks(repairedTurn.text ?? "").trim().slice(0, 12_000);
+        if (candidate) {
+          const candidateGrounding = verifyChatCitations(candidate, verifyCtx);
+          if (
+            candidateGrounding.issues.filter((i) => i.severity === "high").length <=
+            grounding.issues.filter((i) => i.severity === "high").length
+          ) {
+            finalText = candidate;
+            grounding = {
+              ...candidateGrounding,
+              repairAttempts: 1,
+              status: !hasHighIssue(candidateGrounding) && candidateGrounding.score >= 0.8 ? "repaired" : "flagged"
+            };
+          } else {
+            grounding = { ...grounding, repairAttempts: 1 };
+          }
+        } else {
+          grounding = { ...grounding, repairAttempts: 1 };
+        }
+      }
+    }
+
+    config.onTelemetry?.({
+      id: randomUUID(),
+      role: "narrator_chat",
+      model: config.model,
+      apiStyle: config.apiStyle,
+      timestamp: new Date().toISOString(),
+      latencyMs: totalLatency,
+      ttftMs: firstTtft,
+      promptTokens: totalPrompt,
+      cachedTokens: totalCached,
+      completionTokens: totalCompletion,
+      reasoningTokens: totalReasoning,
+      retries: 0,
+      repairAttempts,
+      fallbackUsed: false,
+      groundingScore: grounding.score,
+      toolCallCount: toolTraces.length,
+      status: "ok"
+    });
+
+    return {
+      content: finalText,
+      source: "llm",
+      model: config.model,
+      ...(toolTraces.length ? { toolTraces } : {}),
+      grounding
+    };
   } catch {
     return fallback;
   }

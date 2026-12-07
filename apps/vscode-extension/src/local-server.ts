@@ -1,12 +1,20 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { realpath, stat } from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { WorkbenchStateResponse } from "@thought-tour/shared";
 import * as vscode from "vscode";
 
 const DEFAULT_SERVER_URL = "ws://127.0.0.1:4318/ws";
-const START_TIMEOUT_MS = 5_000;
+const START_TIMEOUT_MS = 15_000;
+const MAX_STDERR_TAIL = 600;
+
+interface ResolvedRuntime {
+  cli: string;
+  webDist?: string;
+  skillsDir?: string;
+}
 
 export function localEndpoint(): { wsUrl: string; httpBase: string; port: number } {
   const value = vscode.workspace.getConfiguration("thoughtTour").get("serverUrl", DEFAULT_SERVER_URL).trim();
@@ -27,6 +35,14 @@ export function localEndpoint(): { wsUrl: string; httpBase: string; port: number
 }
 
 export type LocalEndpoint = ReturnType<typeof localEndpoint>;
+
+async function isExistingFile(filePath: string): Promise<boolean> {
+  return Boolean((await stat(filePath).catch(() => undefined))?.isFile());
+}
+
+async function isExistingDir(dirPath: string): Promise<boolean> {
+  return Boolean((await stat(dirPath).catch(() => undefined))?.isDirectory());
+}
 
 async function request(endpoint: LocalEndpoint, route: string, timeout: number, body?: object) {
   return fetch(endpoint.httpBase + route, {
@@ -51,9 +67,13 @@ export class LocalServer implements vscode.Disposable {
   private readonly children = new Map<number, ChildProcess>();
   private disposed = false;
 
+  constructor(private readonly output?: vscode.OutputChannel) {}
+
   async attach(endpoint: LocalEndpoint, workspaceRoot: string | undefined): Promise<string | undefined> {
-    const root = workspaceRoot && await realpath(workspaceRoot);
-    if (!(await healthy(endpoint, 500))) await this.start(endpoint, root);
+    const root = workspaceRoot ? await realpath(workspaceRoot).catch(() => workspaceRoot) : undefined;
+    if (!(await healthy(endpoint, 500))) {
+      await this.start(endpoint, root);
+    }
 
     const response = await request(endpoint, "/api/state", 15_000);
     if (!response.ok) throw new Error(`无法读取 ThoughtTour 工作区（HTTP ${response.status}）。`);
@@ -68,52 +88,172 @@ export class LocalServer implements vscode.Disposable {
     return root;
   }
 
-  private async findCli(root: string): Promise<string | undefined> {
-    const setting = vscode.workspace.getConfiguration("thoughtTour").get<string>("serverCliPath", "").trim();
-    const candidates = setting ? [path.resolve(root, setting)] : [
-      path.resolve(__dirname, "../../server/dist/cli.js"),
-      path.join(root, "apps/server/dist/cli.js")
-    ];
-    for (const candidate of candidates) {
-      if ((await stat(candidate).catch(() => undefined))?.isFile()) return candidate;
+  async restart(endpoint: LocalEndpoint, workspaceRoot: string | undefined): Promise<{
+    root: string | undefined;
+    restartedProcess: boolean;
+  }> {
+    const child = this.children.get(endpoint.port);
+    let restartedProcess = false;
+    if (child) {
+      this.children.delete(endpoint.port);
+      restartedProcess = true;
+      await new Promise<void>((resolveStop) => {
+        const timer = setTimeout(resolveStop, 1500);
+        child.once("exit", () => {
+          clearTimeout(timer);
+          resolveStop();
+        });
+        child.kill();
+      });
+      await delay(150);
+    } else if (await healthy(endpoint, 500)) {
+      this.output?.appendLine("[ThoughtTour] 当前端口上的服务并非由 VS Code 扩展启动，将直接重新连接当前工作区。");
     }
+    const root = await this.attach(endpoint, workspaceRoot);
+    return { root, restartedProcess };
+  }
+
+  private async resolveRuntime(root: string | undefined): Promise<ResolvedRuntime | undefined> {
+    const config = vscode.workspace.getConfiguration("thoughtTour");
+    const explicitCli = config.get<string>("serverCliPath", "").trim();
+    if (explicitCli) {
+      const resolved = root ? path.resolve(root, explicitCli) : path.resolve(explicitCli);
+      if (!(await isExistingFile(resolved))) {
+        throw new Error(`指定的 thoughtTour.serverCliPath 不存在：${resolved}`);
+      }
+      return this.attachSiblingAssets(resolved);
+    }
+
+    const candidates: Array<string | undefined> = [
+      path.resolve(__dirname, "server/cli.cjs"),
+      path.resolve(__dirname, "../../server/dist/cli.js"),
+      root ? path.join(root, "apps/server/dist/cli.js") : undefined
+    ];
+
+    for (const candidate of candidates) {
+      if (candidate && await isExistingFile(candidate)) {
+        return this.attachSiblingAssets(candidate);
+      }
+    }
+    return undefined;
+  }
+
+  private async attachSiblingAssets(cliPath: string): Promise<ResolvedRuntime> {
+    const serverDir = path.dirname(cliPath);
+    const bundledWeb = path.resolve(serverDir, "../web");
+    const bundledSkills = path.resolve(serverDir, "../skills");
+    const [hasWeb, hasSkills] = await Promise.all([
+      isExistingFile(path.join(bundledWeb, "index.html")),
+      isExistingDir(bundledSkills)
+    ]);
+    return {
+      cli: cliPath,
+      webDist: hasWeb ? bundledWeb : undefined,
+      skillsDir: hasSkills ? bundledSkills : undefined
+    };
+  }
+
+  private resolveNodeCommand(): { command: string; env: NodeJS.ProcessEnv } {
+    const configured = vscode.workspace.getConfiguration("thoughtTour").get<string>("nodePath", "").trim();
+    if (configured) {
+      return { command: configured, env: { ...process.env } };
+    }
+    if (process.versions.electron) {
+      return {
+        command: process.execPath,
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }
+      };
+    }
+    return { command: process.execPath, env: { ...process.env } };
   }
 
   private async start(endpoint: LocalEndpoint, root: string | undefined): Promise<void> {
     if (!vscode.workspace.getConfiguration("thoughtTour").get("autoStartServer", true)) {
       throw new Error("无法连接 ThoughtTour 本地服务。请启动服务或开启 thoughtTour.autoStartServer。");
     }
-    if (!root) throw new Error("请先在 VS Code 打开一个本地工作区文件夹。");
-    if (!vscode.workspace.isTrusted) throw new Error("请先信任当前工作区，再从 VS Code 启动 ThoughtTour 服务。");
-    if (endpoint.httpBase.startsWith("https:")) throw new Error("请手动启动使用 TLS 的 ThoughtTour 服务。");
-    const cli = await this.findCli(root);
-    if (this.disposed) throw new Error("ThoughtTour 扩展已关闭。");
-    if (!cli) throw new Error("找不到 ThoughtTour 服务入口。请构建服务或设置 thoughtTour.serverCliPath。");
+    if (root && !vscode.workspace.isTrusted) {
+      throw new Error("请先信任当前工作区，再从 VS Code 启动 ThoughtTour 服务。");
+    }
+    if (endpoint.httpBase.startsWith("https:")) {
+      throw new Error("请手动启动使用 TLS 的 ThoughtTour 服务。");
+    }
 
-    let startFailed = false;
-    if (!this.children.has(endpoint.port)) {
-      const child = spawn("node", [cli, "open", root, "--port", String(endpoint.port), "--no-browser"], {
-        cwd: root, stdio: "ignore", windowsHide: true
+    const runtime = await this.resolveRuntime(root);
+    if (this.disposed) throw new Error("ThoughtTour 扩展已关闭。");
+    if (!runtime) {
+      throw new Error("找不到 ThoughtTour 服务入口。请构建扩展/服务端，或设置 thoughtTour.serverCliPath。");
+    }
+
+    const exec = this.resolveNodeCommand();
+    const args = [runtime.cli, "--no-scan", "--port", String(endpoint.port), "--no-browser"];
+    if (runtime.webDist) args.push("--web-dist", runtime.webDist);
+    if (runtime.skillsDir) args.push("--skills-dir", runtime.skillsDir);
+
+    let spawnError: Error | undefined;
+    let exited = false;
+    let exitSummary = "";
+    let stderrTail = "";
+
+    const existing = this.children.get(endpoint.port);
+    if (!existing || existing.exitCode !== null || existing.killed) {
+      const cwd = root ?? os.homedir();
+      this.output?.appendLine(`[ThoughtTour] 启动本地服务: ${exec.command} ${args.join(" ")} (cwd=${cwd})`);
+      const child = spawn(exec.command, args, {
+        cwd,
+        env: exec.env,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true
       });
       this.children.set(endpoint.port, child);
+
       const forget = () => {
-        if (this.children.get(endpoint.port) === child) this.children.delete(endpoint.port);
+        if (this.children.get(endpoint.port) === child) {
+          this.children.delete(endpoint.port);
+        }
       };
-      child.once("error", () => {
-        startFailed = true;
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        const line = chunk.toString("utf8").trim();
+        if (line) this.output?.appendLine(`[server] ${line}`);
+      });
+
+      child.stderr?.on("data", (chunk: Buffer) => {
+        const text = chunk.toString("utf8");
+        stderrTail = (stderrTail + text).slice(-MAX_STDERR_TAIL);
+        const line = text.trim();
+        if (line) this.output?.appendLine(`[server:err] ${line}`);
+      });
+
+      child.once("error", (err) => {
+        spawnError = err;
+        exited = true;
+        this.output?.appendLine(`[ThoughtTour] 启动进程失败: ${err.message}`);
         forget();
       });
-      child.once("exit", forget);
+
+      child.once("exit", (code, signal) => {
+        exited = true;
+        exitSummary = signal ? `signal ${signal}` : `code ${code ?? "null"}`;
+        this.output?.appendLine(`[ThoughtTour] 服务进程已退出 (${exitSummary})`);
+        forget();
+      });
     }
 
     const deadline = Date.now() + START_TIMEOUT_MS;
     while (!this.disposed && Date.now() < deadline) {
-      if (startFailed) throw new Error("无法启动 Node.js。请检查 VS Code 扩展宿主的 PATH。");
+      if (spawnError) {
+        throw new Error(`无法启动 Node.js 运行时（${spawnError.message}）。可检查 thoughtTour.nodePath 配置。`);
+      }
+      if (exited) {
+        await delay(30);
+        const detail = stderrTail.trim().split(/\r?\n/).pop();
+        throw new Error(`ThoughtTour 本地服务启动失败（${exitSummary}${detail ? `：${detail}` : ""}）。`);
+      }
       if (await healthy(endpoint, Math.max(1, Math.min(500, deadline - Date.now())))) return;
       const remaining = deadline - Date.now();
       if (remaining > 0) await delay(Math.min(150, remaining));
     }
-    throw new Error(`ThoughtTour 在 5 秒内未就绪（端口 ${endpoint.port}）。`);
+    throw new Error(`ThoughtTour 在 15 秒内未就绪（端口 ${endpoint.port}）。`);
   }
 
   dispose(): void {

@@ -2,11 +2,11 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ChatMessage, TourStep } from "@thought-tour/shared";
+import type { ChatMessage, CodeGraph, SessionDossier, TourStep } from "@thought-tour/shared";
 import {
-  answerNarratorQuestion, generateHeuristicNarratorAnswer, generateHeuristicNarratorNote, generateHeuristicSessionDossier,
-  generateLlmNarratorNote, loadDissectionSkills, parseNarratorJson, resolveDissectionSkill, synthesizeSessionDossier,
-  type NarratorInput, type NarratorLlmConfig
+  answerNarratorQuestion, enrichDossierWithHeuristics, generateHeuristicNarratorAnswer, generateHeuristicNarratorNote,
+  generateHeuristicSessionDossier, generateLlmNarratorNote, loadDissectionSkills, parseNarratorJson, resolveDissectionSkill,
+  synthesizeSessionDossier, type NarratorInput, type NarratorLlmConfig, type NarratorNextStepContext
 } from "./index.js";
 import { requestNarratorText } from "./model.js";
 
@@ -20,6 +20,13 @@ const input: NarratorInput = {
 const config: NarratorLlmConfig = {
   enabled: true, source: "manual", baseUrl: "http://localhost/v1", apiKey: "fixture", model: "test-narrator",
   language: "en", headers: { "X-Provider": "fixture" }, reasoningEffort: "high"
+};
+
+const storeSymbol = { name: "store", kind: "function", startLine: 3, endLine: 5, exported: true } as const;
+const nextStepContext: NarratorNextStepContext = {
+  stepIndex: 1, actionKind: "read", toolSummary: "Read client.ts", primaryFile: "client.ts",
+  usedSymbolsFromCurrentRange: [storeSymbol],
+  referencedSymbolsOutsideRange: [{ name: "StoreOptions", kind: "interface", startLine: 9, endLine: 12, exported: true }]
 };
 
 function traceStep(index: number, patch: Partial<TourStep> = {}): TourStep {
@@ -40,6 +47,40 @@ afterEach(() => {
 });
 
 describe("narrator", () => {
+  it("names the next file's contracts and warns about unread definitions and high fan-out", () => {
+    const note = generateHeuristicNarratorNote({
+      ...input, definedSymbols: [storeSymbol], nextStepContext,
+      graph: {
+        repoRoot: "/fixture", repoName: "fixture", scannedAt: "", totalFiles: 11, truncated: true,
+        modules: [], entryPoints: [],
+        nodes: [{
+          id: "store.ts", label: "store.ts", moduleId: "store", language: "typescript", lineCount: 12,
+          inDegree: 10, outDegree: 0, pageRank: 1, isEntryPoint: false, symbols: [storeSymbol], x: 0, y: 0
+        }],
+        edges: Array.from({ length: 10 }, (_, index) => ({
+          id: String(index), source: "client" + index + ".ts", target: "store.ts", kind: "import"
+        }))
+      }
+    });
+    expect(note.nextStepUsage).toMatch(/#2.*client\.ts.*store \(L3\).*之外.*StoreOptions \(L9\)/u);
+    expect(note.pitfalls).toEqual([
+      expect.stringMatching(/L2–5.*#2.*StoreOptions \(L9\)/u),
+      expect.stringContaining("10 个下游文件"),
+      expect.stringContaining("已截断")
+    ]);
+  });
+
+  it("validates new narration fields and normalizes both array and bullet warnings", () => {
+    const fallback = generateHeuristicNarratorNote({ ...input, nextStepContext });
+    expect(parseNarratorJson(JSON.stringify({
+      nextStepUsage: "  #2 calls store  ", pitfalls: [" A ", "", null, "A", "B", "C", "D", "E"]
+    }), fallback)).toMatchObject({ source: "llm", nextStepUsage: "#2 calls store", pitfalls: ["A", "B", "C", "D"] });
+    expect(parseNarratorJson(JSON.stringify({ pitfalls: "• A\n- B\n1. C 2) D" }), fallback))
+      .toMatchObject({ source: "llm", nextStepUsage: fallback.nextStepUsage, pitfalls: ["A", "B", "C", "D"] });
+    expect(parseNarratorJson('{"nextStepUsage":"#2 calls store","pitfalls":[]}', fallback))
+      .toMatchObject({ source: "llm", nextStepUsage: "#2 calls store", pitfalls: fallback.pitfalls });
+  });
+
   it.each(["openai-completions", "openai-responses"] as const)(
     "streams %s without leaking fragmented think blocks",
     async (apiStyle) => {
@@ -74,7 +115,7 @@ describe("narrator", () => {
     }
   );
 
-  it("grounds search, read, and edit hints in the step", () => {
+  it("grounds search, read, glob, continuation, and edit hints in the step", () => {
     const grep = generateHeuristicNarratorNote({
       ...input, phase: "search", actionKind: "grep",
       toolArgs: { pattern: "store" }, searchHits: [{ file: "store.ts", line: 3 }]
@@ -84,6 +125,29 @@ describe("narrator", () => {
     expect(grep).toMatchObject({ transitionLabel: "搜索线索", focusHint: expect.stringContaining("右侧探索图") });
     expect(generateHeuristicNarratorNote(input).focusHint).toContain("2–5");
     expect(generateHeuristicNarratorNote({ ...input, phase: "edit", actionKind: "edit" }).title).toContain("store.ts");
+
+    const globPaths = [
+      ...Array.from({ length: 5 }, (_, i) => `apps/web/src/w${i}.ts`),
+      "apps/server/src/server.ts",
+      "apps/server/src/state.ts",
+      "packages/shared/src/types.ts"
+    ].join("\n");
+    const glob = generateHeuristicNarratorNote({
+      ...input,
+      phase: "search",
+      actionKind: "glob",
+      toolOutputPreview: globPaths
+    });
+    expect(glob.whatFound).toContain("共扫描到 8 个文件");
+    expect(glob.whatFound).toContain("apps/web (5)");
+    expect(glob.whatFound).not.toContain("\n");
+
+    const nextRead = generateHeuristicNarratorNote({
+      ...input,
+      stepIndex: 1,
+      rawReasoning: ""
+    });
+    expect(nextRead.why).toContain("承接上一步线索");
   });
 
   it("uses the v3 panels and concise transition labels in heuristic notes", () => {
@@ -117,6 +181,7 @@ describe("narrator", () => {
       expect(request.reasoning_effort).toBe("medium");
       expect(request.messages[0].content).toMatch(/左侧代码视图.*右侧探索图/u);
       expect(request.messages[0].content).toContain("transitionLabel");
+      expect(request.messages[0].content).toContain("调用后视角");
       init.signal?.throwIfAborted();
       return new Response(JSON.stringify({ choices: [{ message: { content: '{"title":"Verified"}' } }] }));
     });
@@ -126,11 +191,27 @@ describe("narrator", () => {
       apiKey: "fixture", headers: { "X-Provider": "fixture" }, reasoningEffort: "medium"
     } as const;
     expect(await generateLlmNarratorNote({
-      ...input, skillInstructions: "Custom step rubric", dossier: { goal: "Trace cache startup", summary: "Read the entry point" }
+      ...input,
+      definedSymbols: Array.from({ length: 26 }, () => storeSymbol),
+      nextStepContext,
+      toolOutputPreview: "x".repeat(3596) + "TAIL" + "discarded",
+      toolArgs: { path: "store.ts", startLine: 2 },
+      priorStepSummaries: ["#1 Search for store (store.ts) => 得到：命中 store.ts:3"],
+      skillInstructions: "Custom step rubric",
+      dossier: { goal: "Trace cache startup", summary: "Read the entry point" }
     }, config)).toMatchObject({ source: "llm" });
     const first = JSON.parse(String(fetchMock.mock.calls[0][1].body));
     expect(first.messages[0].content).toContain("Custom step rubric");
-    expect(JSON.parse(first.messages[1].content).dossier).toMatchObject({ goal: "Trace cache startup" });
+    expect(first.messages[0].content).toContain("- nextStepUsage:");
+    expect(first.messages[0].content).toContain("- pitfalls:");
+    expect(JSON.parse(first.messages[1].content)).toMatchObject({
+      toolArgs: { path: "store.ts", startLine: 2 },
+      definedSymbols: Array.from({ length: 25 }, () => storeSymbol),
+      nextStepContext,
+      toolOutputPreview: "x".repeat(3596) + "TAIL",
+      priorSteps: ["#1 Search for store (store.ts) => 得到：命中 store.ts:3"],
+      dossier: { goal: "Trace cache startup" }
+    });
     expect(await generateLlmNarratorNote(input, config, AbortSignal.abort())).toMatchObject({ source: "heuristic" });
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
@@ -303,5 +384,219 @@ describe("dissection skills and session intent", () => {
     });
     fetchMock.mockResolvedValueOnce(new Response("unavailable", { status: 503 }));
     expect(await answerNarratorQuestion(chat, config)).toEqual(generateHeuristicNarratorAnswer(chat));
+  });
+
+  it("derives structured subGoals, hypotheses, coverageGaps, pivots and hydrates legacy dossiers", async () => {
+    const graph: CodeGraph = {
+      repoRoot: "/repo",
+      repoName: "repo",
+      scannedAt: "",
+      totalFiles: 3,
+      truncated: false,
+      modules: [
+        { id: "apps/server", name: "apps/server", color: "#38bdf8", fileCount: 1, x: 0, y: 0, width: 100, height: 100 },
+        { id: "packages/narrator", name: "packages/narrator", color: "#a78bfa", fileCount: 1, x: 200, y: 0, width: 100, height: 100 },
+        { id: "apps/web", name: "apps/web", color: "#34d399", fileCount: 1, x: 400, y: 0, width: 100, height: 100 }
+      ],
+      nodes: [
+        { id: "apps/server/src/server.ts", label: "server.ts", moduleId: "apps/server", language: "typescript", lineCount: 80, inDegree: 1, outDegree: 2, pageRank: 1, isEntryPoint: true, symbols: [], x: 0, y: 0 },
+        { id: "packages/narrator/src/llm.ts", label: "llm.ts", moduleId: "packages/narrator", language: "typescript", lineCount: 50, inDegree: 1, outDegree: 0, pageRank: 0.7, isEntryPoint: false, symbols: [], x: 0, y: 0 },
+        { id: "apps/web/src/App.tsx", label: "App.tsx", moduleId: "apps/web", language: "typescript", lineCount: 120, inDegree: 0, outDegree: 1, pageRank: 0.8, isEntryPoint: true, symbols: [], x: 0, y: 0 }
+      ],
+      edges: [],
+      entryPoints: ["apps/server/src/server.ts", "apps/web/src/App.tsx"],
+      blueprint: {
+        overview: "Test blueprint",
+        layers: [],
+        modules: [
+          { id: "apps/server", name: "apps/server", layer: "orchestration", role: "HTTP server", fileCount: 1, entryFiles: ["apps/server/src/server.ts"], hubFiles: ["apps/server/src/server.ts"], keyExports: ["startServer"], dependsOn: ["packages/narrator"], dependedBy: [] },
+          { id: "packages/narrator", name: "packages/narrator", layer: "orchestration", role: "Narrator", fileCount: 1, entryFiles: ["packages/narrator/src/llm.ts"], hubFiles: ["packages/narrator/src/llm.ts"], keyExports: [], dependsOn: [], dependedBy: ["apps/server"] },
+          { id: "apps/web", name: "apps/web", layer: "ui", role: "Web UI", fileCount: 1, entryFiles: ["apps/web/src/App.tsx"], hubFiles: ["apps/web/src/App.tsx"], keyExports: ["App"], dependsOn: [], dependedBy: [] }
+        ],
+        coreHubs: [],
+        moduleFlows: [{ fromModule: "apps/server", toModule: "packages/narrator", edgeCount: 1, sampleSymbols: [] }]
+      }
+    };
+
+    const steps = [
+      traceStep(0, {
+        primaryFile: "apps/server/src/server.ts",
+        targetFiles: ["apps/server/src/server.ts"],
+        rawReasoning: "Maybe startServer delegates directly to narrator.",
+        narrator: { source: "heuristic", status: "ready", title: "Read server", why: "Check server entry", whatFound: "startServer dispatches requests" }
+      }),
+      traceStep(1, {
+        primaryFile: "apps/server/src/server.ts",
+        targetFiles: ["apps/server/src/server.ts"],
+        rawReasoning: "Actually, discard the cache branch; it posts directly to state.",
+        narrator: {
+          source: "heuristic", status: "ready", title: "Pivot in server", why: "Verify dispatch",
+          whatFound: "Confirmed direct state handoff", discardedHypothesis: "Excluded stale cache branch"
+        }
+      })
+    ];
+    const dossier = generateHeuristicSessionDossier({
+      session: { task: "Trace full data flow across apps/server, packages/narrator, and apps/web", steps },
+      graph,
+      language: "en"
+    });
+    expect(dossier.subGoals).toEqual([
+      expect.objectContaining({ id: "goal:apps/server", status: "verified", stepIndices: [0, 1] }),
+      expect.objectContaining({ id: "goal:packages/narrator", status: "unvisited", stepIndices: [] }),
+      expect.objectContaining({ id: "goal:apps/web", status: "unvisited", stepIndices: [] })
+    ]);
+    expect(dossier.structuredPivots).toEqual([
+      expect.objectContaining({ stepIndex: 1, summary: "Excluded stale cache branch" })
+    ]);
+    expect(dossier.phases[1]?.pivotStepIndices).toEqual([1]);
+    expect(dossier.hypotheses).toEqual(expect.arrayContaining([
+      expect.objectContaining({ status: "refuted", pivotStep: 1 }),
+      expect.objectContaining({ status: "open", evidenceSteps: [0] }),
+      expect.objectContaining({ status: "confirmed" })
+    ]));
+    expect(dossier.coverageGaps).toEqual(expect.arrayContaining([
+      expect.objectContaining({ area: "packages/narrator", suggestedFiles: ["packages/narrator/src/llm.ts"] }),
+      expect.objectContaining({ area: "apps/web", suggestedFiles: ["apps/web/src/App.tsx"] })
+    ]));
+    expect(dossier.coverageStats).toEqual({
+      visitedModules: ["apps/server"],
+      totalModules: 3,
+      visitedFiles: 1
+    });
+
+    const legacy: SessionDossier = {
+      source: "llm",
+      status: "ready",
+      model: "legacy-model",
+      skillId: "intent-dissector",
+      generatedAt: "2026-12-04T00:00:00Z",
+      stepCount: 2,
+      goal: "Legacy LLM goal",
+      summary: "Legacy LLM summary",
+      phases: [{ title: "Legacy phase", startStep: 0, endStep: 1, summary: "Read server" }],
+      pivots: [],
+      keyFiles: [{ file: "apps/server/src/server.ts", role: "entry" }]
+    };
+    const hydrated = enrichDossierWithHeuristics(legacy, {
+      session: { task: "Trace full data flow across apps/server and apps/web", steps },
+      graph,
+      language: "zh"
+    });
+    expect(hydrated.source).toBe("llm");
+    expect(hydrated.goal).toBe("Legacy LLM goal");
+    expect(hydrated.phases[0]?.pivotStepIndices).toEqual([1]);
+    expect(hydrated.subGoals?.some((g) => g.id === "goal:apps/web" && g.status === "unvisited")).toBe(true);
+    expect(hydrated.coverageGaps?.some((g) => g.area === "apps/web")).toBe(true);
+  });
+
+  it("preserves middle pivot/edit keyframes above 60 steps and accepts optional structured dossier fields from LLM", async () => {
+    const steps: TourStep[] = Array.from({ length: 75 }, (_, i) =>
+      traceStep(i, {
+        phase: i === 33 ? "edit" : "read",
+        actionKind: i === 33 ? "edit" : "read",
+        narrator: {
+          source: "heuristic",
+          status: "ready",
+          title: `Step ${i}`,
+          why: `Inspect #${i}`,
+          whatFound: `Read item ${i}`,
+          ...(i === 27 ? { discardedHypothesis: "Mid-run pivot at step 27" } : {})
+        }
+      })
+    );
+
+    const fetchMock = vi.fn(async (_url: URL, init: RequestInit) => {
+      const payload = JSON.parse(String(init.body));
+      const userData = JSON.parse(payload.messages[1].content);
+      const sentIndices = userData.transcript.map((item: { index: number }) => item.index);
+      expect(sentIndices).toContain(27);
+      expect(sentIndices).toContain(33);
+      expect(Array.isArray(userData.stageDigests)).toBe(true);
+      expect(userData.stageDigests.length).toBeGreaterThanOrEqual(4);
+      expect(userData.stageDigests.length).toBeLessThanOrEqual(12);
+      expect(userData.stageDigests[0].startStep).toBe(0);
+      expect(userData.stageDigests.at(-1).endStep).toBe(74);
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  goal: "Inspect 75 steps",
+                  summary: "Complete breakdown",
+                  phases: [{ title: "All steps", startStep: 0, endStep: 74, summary: "Done" }],
+                  pivots: ["Mid-run pivot at step 27"],
+                  keyFiles: [{ file: "store.ts", role: "core" }],
+                  subGoals: [{ id: "g1", title: "Verify store", status: "verified", stepIndices: [0, 33], files: ["store.ts"] }],
+                  hypotheses: [{ id: "h1", claim: "Legacy route unused", status: "refuted", evidenceSteps: [27], pivotStep: 27 }],
+                  coverageGaps: [],
+                  structuredPivots: [{ stepIndex: 27, summary: "Mid-run pivot at step 27" }]
+                })
+              }
+            }
+          ]
+        })
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const skill = resolveDissectionSkill(await loadDissectionSkills(), "intent-dissector");
+    const result = await synthesizeSessionDossier({ session: { task: "Long run", steps }, skill }, config);
+    expect(result.source).toBe("llm");
+    expect(result.subGoals).toEqual([
+      expect.objectContaining({ id: "g1", title: "Verify store", status: "verified", stepIndices: [0, 33] })
+    ]);
+    expect(result.hypotheses).toEqual([
+      expect.objectContaining({ id: "h1", status: "refuted", pivotStep: 27 })
+    ]);
+    expect(result.coverageGaps).toEqual([]);
+    expect(result.structuredPivots).toEqual([{ stepIndex: 27, summary: "Mid-run pivot at step 27" }]);
+  });
+
+  it("consolidates 60-step alternating multi-module runs into 4-12 macro stages without micro fragmentation", () => {
+    const modules = ["packages/code-graph", "packages/narrator", "apps/web"] as const;
+    const actions: Array<{ phase: TourStep["phase"]; actionKind: TourStep["actionKind"] }> = [
+      { phase: "search", actionKind: "grep" },
+      { phase: "read", actionKind: "read" },
+      { phase: "edit", actionKind: "edit" },
+      { phase: "command", actionKind: "bash" }
+    ];
+    const steps: TourStep[] = Array.from({ length: 60 }, (_, i) => {
+      const mod = modules[Math.floor(i / 20)];
+      const act = actions[i % actions.length];
+      const file = `${mod}/src/mod${i % 4}.ts`;
+      return traceStep(i, {
+        phase: act.phase,
+        actionKind: act.actionKind,
+        primaryFile: file,
+        targetFiles: [file],
+        toolSummary: `${act.actionKind} ${file}`,
+        narrator: {
+          source: "heuristic",
+          status: "ready",
+          title: `${act.actionKind} ${file}`,
+          why: `Stage step ${i}`,
+          whatFound: `Inspected ${file}`
+        }
+      });
+    });
+
+    const dossier = generateHeuristicSessionDossier({
+      session: { task: "Refactor three packages cleanly", steps },
+      language: "zh"
+    });
+    expect(dossier.phases.length).toBeGreaterThanOrEqual(4);
+    expect(dossier.phases.length).toBeLessThanOrEqual(12);
+    expect(dossier.phases[0].startStep).toBe(0);
+    expect(dossier.phases.at(-1)?.endStep).toBe(59);
+    for (let i = 0; i < dossier.phases.length; i++) {
+      const ph = dossier.phases[i];
+      if (i > 0) expect(ph.startStep).toBe(dossier.phases[i - 1].endStep + 1);
+      expect(["discover", "implement", "verify", "plan"]).toContain(ph.stageKind);
+      expect(ph.dominantModule).toBeTruthy();
+      expect(ph.keyFiles?.length).toBeGreaterThan(0);
+    }
+    const totalEdits = dossier.phases.reduce((sum, ph) => sum + (ph.editCount ?? 0), 0);
+    expect(totalEdits).toBe(15);
   });
 });

@@ -3,19 +3,21 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Open-CoT code-reading & guided-architecture workbench with Code Structure Graph, Narrator Plugin Model, DSH Trace Replay/Live Watch, and VS Code Companion.",
+  "description": "Local-first workbench for open-CoT reasoning models and coding agents (DSH, Claude Code, Codex, Gemini CLI) with Hub-Damped PPR Graph-RAG, verified narration, time-travel fork, MCP server, OpenTelemetry GenAI export, and VS Code companion.",
   "packageManager": "pnpm@10.0.0",
   "engines": {
     "node": ">=22.15.0"
   },
   "scripts": {
     "build:packages": "pnpm --filter @thought-tour/shared build && pnpm --filter @thought-tour/code-graph build && pnpm --filter @thought-tour/narrator build && pnpm --filter @thought-tour/trace-ingest build",
-    "build": "pnpm build:packages && pnpm --filter @thought-tour/server build && pnpm --filter @thought-tour/web build && pnpm --filter thought-tour-vscode build",
-    "build:vscode": "pnpm --filter @thought-tour/shared build && pnpm --filter thought-tour-vscode build",
+    "build": "pnpm build:packages && pnpm --filter @thought-tour/mcp-server build && pnpm --filter @thought-tour/eval build && pnpm --filter @thought-tour/server build && pnpm --filter @thought-tour/web build && pnpm --filter thought-tour-vscode build",
+    "build:vscode": "pnpm build:packages && pnpm --filter @thought-tour/web build && pnpm --filter thought-tour-vscode build",
     "dev": "pnpm build:packages && pnpm --parallel --filter @thought-tour/server --filter @thought-tour/web dev",
     "start": "node apps/server/dist/cli.js open . --no-browser",
-    "test": "pnpm build:packages && pnpm --filter @thought-tour/code-graph test && pnpm --filter @thought-tour/narrator test && pnpm --filter @thought-tour/trace-ingest test && pnpm --filter @thought-tour/server test && vitest run --root apps/web",
-    "typecheck": "pnpm --filter @thought-tour/shared typecheck && pnpm --filter @thought-tour/code-graph typecheck && pnpm --filter @thought-tour/narrator typecheck && pnpm --filter @thought-tour/trace-ingest typecheck && pnpm --filter @thought-tour/server typecheck && pnpm --filter @thought-tour/web typecheck && pnpm --filter thought-tour-vscode typecheck"
+    "mcp": "pnpm build:packages && pnpm --filter @thought-tour/mcp-server build && node packages/mcp-server/dist/cli.js",
+    "eval": "pnpm build:packages && pnpm --filter @thought-tour/eval build && pnpm --filter @thought-tour/eval eval",
+    "test": "pnpm build:packages && pnpm --filter @thought-tour/code-graph test && pnpm --filter @thought-tour/narrator test && pnpm --filter @thought-tour/trace-ingest test && pnpm --filter @thought-tour/mcp-server build && pnpm --filter @thought-tour/mcp-server test && pnpm --filter @thought-tour/eval build && pnpm --filter @thought-tour/eval test && pnpm --filter @thought-tour/server test && pnpm exec vitest run --root apps/web && pnpm --filter @thought-tour/web build && pnpm --filter thought-tour-vscode build && pnpm exec vitest run --root apps/vscode-extension",
+    "typecheck": "pnpm --filter @thought-tour/shared typecheck && pnpm --filter @thought-tour/code-graph typecheck && pnpm --filter @thought-tour/narrator typecheck && pnpm --filter @thought-tour/trace-ingest typecheck && pnpm --filter @thought-tour/mcp-server typecheck && pnpm --filter @thought-tour/eval typecheck && pnpm --filter @thought-tour/server typecheck && pnpm --filter @thought-tour/web typecheck && pnpm --filter thought-tour-vscode typecheck"
   },
   "devDependencies": {
     "typescript": "^5.7.3",

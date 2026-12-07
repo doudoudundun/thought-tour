@@ -2,10 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Braces,
   ChevronDown,
+  ChevronUp,
   CornerUpLeft,
   ExternalLink,
   FileCode2,
   Lightbulb,
+  Search,
   Sparkles
 } from "lucide-react";
 import type {
@@ -17,6 +19,11 @@ import type {
   WorkspaceFileEntry
 } from "@thought-tour/shared";
 import type { ExplorationNodeKind } from "../lib/explorationGraph.js";
+import {
+  getStepFileSearchContext,
+  highlightSyntaxTokens,
+  type CodeHoverTarget
+} from "../lib/stepPresentation.js";
 import { tokenizeDocumentCached } from "../lib/syntaxHighlight.js";
 
 export type FileDiscoveryState = ExplorationNodeKind | "active";
@@ -31,6 +38,11 @@ interface CodeViewerProps {
   loadingFile: boolean;
   displayedFile: string | null;
   inspectedLine: number | null;
+  hoverTarget?: CodeHoverTarget | null;
+  pinnedTarget?: CodeHoverTarget | null;
+  hasToolResult?: boolean;
+  toolResultOpen?: boolean;
+  onToggleToolResult?: () => void;
   onSelectFile: (path: string, line?: number) => void;
   onResetToStepFile: () => void;
   onSelectStep: (index: number) => void;
@@ -42,7 +54,7 @@ interface CodeViewerProps {
   }) => void;
 }
 
-const LINE_HEIGHT = 22;
+const LINE_HEIGHT = 23;
 const CODE_TOP_PAD = 14;
 const VIRTUAL_THRESHOLD = 400;
 const VIRTUAL_OVERSCAN = 30;
@@ -92,6 +104,11 @@ export function CodeViewer({
   loadingFile,
   displayedFile,
   inspectedLine,
+  hoverTarget = null,
+  pinnedTarget = null,
+  hasToolResult,
+  toolResultOpen,
+  onToggleToolResult,
   onSelectFile,
   onResetToStepFile,
   onSelectStep,
@@ -128,15 +145,47 @@ export function CodeViewer({
       ? activeStep?.focusRange
       : undefined;
 
-  const hitLines = useMemo(() => {
-    const set = new Set<number>();
-    for (const hit of activeStep?.searchHits ?? []) {
-      if (hit.file === displayedFile && hit.line) set.add(hit.line);
-    }
-    return set;
-  }, [activeStep?.searchHits, displayedFile]);
+  const searchContext = useMemo(
+    () => getStepFileSearchContext(activeStep, displayedFile),
+    [activeStep, displayedFile]
+  );
+  const hitLines = searchContext.hitLineSet;
+  const sortedHitLines = searchContext.hitLines;
+  const searchQuery = searchContext.query;
+  const allowSecondaryInlineMatch =
+    activeStep?.actionKind === "grep" &&
+    activeStep.toolName !== "find_symbol" &&
+    Boolean(searchQuery && searchQuery.trim().length >= 2);
 
-  const anchorLine = targetRange?.startLine ?? hitLines.values().next().value;
+  const anchorLine = targetRange?.startLine ?? sortedHitLines[0];
+  const isWideFocus = Boolean(
+    targetRange && targetRange.endLine - targetRange.startLine >= 12
+  );
+  const activeTermTarget = useMemo(() => {
+    if (hoverTarget && hoverTarget.file === displayedFile) return hoverTarget;
+    if (pinnedTarget && pinnedTarget.file === displayedFile) return pinnedTarget;
+    return null;
+  }, [displayedFile, hoverTarget, pinnedTarget]);
+
+  const activeHitIndex = useMemo(() => {
+    if (!sortedHitLines.length) return -1;
+    if (anchorLine !== undefined) {
+      const exactIdx = sortedHitLines.indexOf(anchorLine);
+      if (exactIdx >= 0) return exactIdx;
+    }
+    return 0;
+  }, [anchorLine, sortedHitLines]);
+  const activeHitLine = activeHitIndex >= 0 ? sortedHitLines[activeHitIndex] : undefined;
+
+  const jumpToHitOffset = useCallback(
+    (delta: number) => {
+      if (!displayedFile || !sortedHitLines.length) return;
+      const base = activeHitIndex >= 0 ? activeHitIndex : 0;
+      const nextIdx = (base + delta + sortedHitLines.length) % sortedHitLines.length;
+      onSelectFile(displayedFile, sortedHitLines[nextIdx]);
+    },
+    [activeHitIndex, displayedFile, onSelectFile, sortedHitLines]
+  );
 
   const files: WorkspaceFileEntry[] = useMemo(() => {
     if (workspaceFiles.length > 0) return workspaceFiles;
@@ -302,6 +351,38 @@ export function CodeViewer({
   }, [fileContent, anchorLine, activeStep?.id, isVirtualized]);
 
   useEffect(() => {
+    if (!activeTermTarget || !fileContent || !reader.current) return;
+    if (fileContent.relPath !== activeTermTarget.file) return;
+    const pane = reader.current;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (isVirtualized) {
+      const targetTop = Math.max(
+        0,
+        CODE_TOP_PAD + (activeTermTarget.line - 1) * LINE_HEIGHT - pane.clientHeight * 0.34
+      );
+      pane.scrollTo({ top: targetTop, behavior: reduced ? "instant" : "smooth" });
+      setScrollState((prev) => ({ ...prev, scrollTop: targetTop }));
+      return;
+    }
+    const lineEl = pane.querySelector<HTMLElement>(`[data-line="${activeTermTarget.line}"]`);
+    if (!lineEl) return;
+    const top =
+      lineEl.getBoundingClientRect().top -
+      pane.getBoundingClientRect().top +
+      pane.scrollTop;
+    pane.scrollTo({
+      top: Math.max(0, top - pane.clientHeight * 0.34),
+      behavior: reduced ? "instant" : "smooth"
+    });
+  }, [
+    activeTermTarget?.file,
+    activeTermTarget?.line,
+    activeTermTarget?.term,
+    fileContent,
+    isVirtualized
+  ]);
+
+  useEffect(() => {
     if (!selectionPrompt) return;
     function onDocSelectionChange() {
       const sel = window.getSelection();
@@ -409,7 +490,23 @@ export function CodeViewer({
             }}
           >
             <FileCode2 size={16} />
-            <span className="input-mono">{displayedFile ?? "代码文件"}</span>
+            {displayedFile ? (() => {
+              const slashIdx = displayedFile.lastIndexOf("/");
+              return slashIdx >= 0 ? (
+                <span className="file-trigger-label input-mono">
+                  <span className="file-trigger-dir">{displayedFile.slice(0, slashIdx + 1)}</span>
+                  <span className="file-trigger-name">{displayedFile.slice(slashIdx + 1)}</span>
+                </span>
+              ) : (
+                <span className="file-trigger-label input-mono">
+                  <span className="file-trigger-name">{displayedFile}</span>
+                </span>
+              );
+            })() : (
+              <span className="file-trigger-label input-mono">
+                <span className="file-trigger-name">代码文件</span>
+              </span>
+            )}
             {files.length > 0 && <ChevronDown size={13} />}
           </button>
 
@@ -466,6 +563,17 @@ export function CodeViewer({
         </div>
 
         <div className="code-viewer-actions">
+          {hasToolResult && onToggleToolResult && (
+            <button
+              type="button"
+              className={`code-tool-toggle${toolResultOpen ? " active" : ""}`}
+              onClick={onToggleToolResult}
+              aria-pressed={Boolean(toolResultOpen)}
+              title={toolResultOpen ? "收起工具结果区" : "显示当前步骤的工具结果区"}
+            >
+              工具结果
+            </button>
+          )}
           {targetRange && (
             <span className="code-range-badge" title="当前焦点行区间">
               L{targetRange.startLine}
@@ -557,6 +665,49 @@ export function CodeViewer({
         </div>
       </div>
 
+      {sortedHitLines.length > 0 && displayedFile && (
+        <div className="code-hit-bar" role="region" aria-label="文件内搜索命中导航">
+          <div className="code-hit-info">
+            <Search size={13} />
+            <span className="code-hit-count">
+              {sortedHitLines.length > 1
+                ? `搜索命中 ${activeHitIndex + 1} / ${sortedHitLines.length}`
+                : "本文件命中 1 处"}
+            </span>
+            {searchQuery && (
+              <mark className="code-hit-query" title={`搜索关键词：${searchQuery}`}>
+                {searchQuery}
+              </mark>
+            )}
+            {activeHitLine !== undefined && (
+              <span className="code-hit-ln-badge">L{activeHitLine}</span>
+            )}
+          </div>
+          {sortedHitLines.length > 1 && (
+            <div className="code-hit-nav" role="group" aria-label="切换命中行">
+              <button
+                type="button"
+                className="code-hit-btn"
+                onClick={() => jumpToHitOffset(-1)}
+                title="跳转到上一处命中"
+              >
+                <ChevronUp size={13} />
+                <span>上一处</span>
+              </button>
+              <button
+                type="button"
+                className="code-hit-btn"
+                onClick={() => jumpToHitOffset(1)}
+                title="跳转到下一处命中"
+              >
+                <span>下一处</span>
+                <ChevronDown size={13} />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {isInspectingOtherFile && activeStep?.primaryFile && (
         <div className="code-return">
           <button type="button" className="btn btn-sm" onClick={onResetToStepFile}>
@@ -589,7 +740,7 @@ export function CodeViewer({
         </div>
       ) : (
         <div
-          className="code-scroll"
+          className={`code-scroll${isWideFocus ? " is-wide-focus" : ""}`}
           ref={reader}
           tabIndex={0}
           aria-label={`源码 ${displayedFile}`}
@@ -614,17 +765,48 @@ export function CodeViewer({
             const focusStart = inFocus && ln === targetRange!.startLine;
             const focusEnd = inFocus && ln === targetRange!.endLine;
             const isHit = hitLines.has(ln);
+            const isActiveHit = isHit && ln === activeHitLine;
+            const hoverStart = activeTermTarget?.line;
+            const hoverEnd = activeTermTarget?.endLine ?? activeTermTarget?.line;
+            const inHoverRange =
+              hoverStart !== undefined &&
+              hoverEnd !== undefined &&
+              ln >= hoverStart &&
+              ln <= hoverEnd;
+            const isHoverTargetLine = hoverStart !== undefined && ln === hoverStart;
+            const inHoverContext =
+              hoverStart !== undefined &&
+              hoverEnd !== undefined &&
+              ln >= hoverStart - 2 &&
+              ln <= hoverEnd + 2;
             const dim =
               focusMode &&
               anchorLine !== undefined &&
               !inFocus &&
               !isHit &&
+              !inHoverContext &&
               Math.abs(ln - anchorLine) > 4;
             const sweepClass = inFocus
               ? focusSweepParity
                 ? "sweep-a"
                 : "sweep-b"
               : "";
+            const hoverHighlighted =
+              tokens.length > 0 && inHoverRange && activeTermTarget?.term
+                ? highlightSyntaxTokens(tokens, activeTermTarget.term, false, true)
+                : null;
+            const hasHoverWordMatch = Boolean(hoverHighlighted?.some((tok) => tok.match));
+            const searchHighlighted =
+              !hasHoverWordMatch &&
+              tokens.length > 0 &&
+              searchQuery &&
+              (isHit || allowSecondaryInlineMatch)
+                ? highlightSyntaxTokens(
+                    tokens,
+                    searchQuery,
+                    isHit ? searchContext.allowWhitespaceFallback : false
+                  )
+                : null;
 
             return (
               <div
@@ -635,6 +817,8 @@ export function CodeViewer({
                   focusStart ? " focus-start" : ""
                 }${focusEnd ? " focus-end" : ""}${sweepClass ? ` ${sweepClass}` : ""}${
                   isHit ? " hit-line" : ""
+                }${isActiveHit ? " hit-active" : ""}${inHoverRange ? " hover-range" : ""}${
+                  isHoverTargetLine ? " hover-target" : ""
                 }${dim ? " dim" : ""}`}
               >
                 <span className="code-ln" aria-hidden="true">
@@ -643,15 +827,52 @@ export function CodeViewer({
                 <span className="code-src">
                   {tokens.length === 0
                     ? " "
-                    : tokens.map((tok, tokIdx) =>
-                        tok.kind === "plain" ? (
-                          tok.text
-                        ) : (
-                          <span key={tokIdx} className={`tok-${tok.kind}`}>
-                            {tok.text}
-                          </span>
+                    : hasHoverWordMatch && hoverHighlighted
+                      ? hoverHighlighted.map((tok, tokIdx) =>
+                          tok.match ? (
+                            <mark key={tokIdx} className="code-hover-mark">
+                              {tok.text}
+                            </mark>
+                          ) : tok.kind === "plain" ? (
+                            tok.text
+                          ) : (
+                            <span key={tokIdx} className={`tok-${tok.kind}`}>
+                              {tok.text}
+                            </span>
+                          )
                         )
-                      )}
+                      : searchHighlighted
+                        ? searchHighlighted.map((tok, tokIdx) =>
+                            tok.match ? (
+                              <mark
+                                key={tokIdx}
+                                className={`code-match-mark${
+                                  isActiveHit || inFocus
+                                    ? " is-active"
+                                    : isHit
+                                      ? ""
+                                      : " is-secondary"
+                                }`}
+                              >
+                                {tok.text}
+                              </mark>
+                            ) : tok.kind === "plain" ? (
+                              tok.text
+                            ) : (
+                              <span key={tokIdx} className={`tok-${tok.kind}`}>
+                                {tok.text}
+                              </span>
+                            )
+                          )
+                        : tokens.map((tok, tokIdx) =>
+                            tok.kind === "plain" ? (
+                              tok.text
+                            ) : (
+                              <span key={tokIdx} className={`tok-${tok.kind}`}>
+                                {tok.text}
+                              </span>
+                            )
+                          )}
                 </span>
               </div>
             );

@@ -4,9 +4,21 @@ import { once } from "node:events";
 import { createServer, request, type ServerResponse } from "node:http";
 import { WebSocket } from "ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type {
-  ChatMessage, CodeGraph, DshSessionSummary, DualModelConfigSummary, SavedSessionSummary, ServerWsEvent, TourSession, TourStep,
-  WorkbenchStateResponse, WorkspaceFilesResponse
+import {
+  validateOtelTracePayload,
+  type ChatMessage,
+  type CodeGraph,
+  type DshSessionSummary,
+  type DualModelConfigSummary,
+  type OtelExportTraceServiceRequest,
+  type RepoMemoryValidationResult,
+  type SavedSessionSummary,
+  type ServerWsEvent,
+  type TourSession,
+  type TourStep,
+  type TrajectoryDiffReport,
+  type WorkbenchStateResponse,
+  type WorkspaceFilesResponse
 } from "@thought-tour/shared";
 import { startServer, type ThoughtTourServer } from "./server.js";
 
@@ -22,8 +34,12 @@ let app: ThoughtTourServer;
 const clients: WebSocket[] = [];
 
 beforeEach(async () => {
-  vi.stubEnv("DEEPSEEK_API_KEY", "");
-  vi.stubEnv("OPENROUTER_API_KEY", "");
+  for (const key of [
+    "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY",
+    "GOOGLE_API_KEY", "DASHSCOPE_API_KEY", "MOONSHOT_API_KEY", "SILICONFLOW_API_KEY", "OLLAMA_API_KEY"
+  ]) {
+    vi.stubEnv(key, "");
+  }
   root = await mkdtemp(join(import.meta.dirname, ".fixture-"));
   repo = join(root, "repo");
   configPath = join(root, "config/config.json");
@@ -800,5 +816,710 @@ describe("ThoughtTour server", () => {
     } finally {
       await new Promise<void>((resolve) => upstream.close(() => resolve()));
     }
+  });
+
+  it("sends current definitions and next-step identifier references to the narrator", async () => {
+    await writeFile(join(repo, "contracts.ts"), [
+      "export interface Settings { enabled: boolean }",
+      "",
+      "export type SessionState = Settings",
+      "export type State = SessionState",
+      "export const x = 1"
+    ].join("\n"));
+    expect((await post("/api/workspace/scan", { repoRoot: repo })).status).toBe(200);
+    await post("/api/config", {
+      narrator: { source: "manual", baseUrl: "http://127.0.0.1:8123/v1", model: "fixture", apiKey: MANUAL_FIXTURE, enabled: true }
+    });
+    const narrateSpy = vi.spyOn(app.state.narrator, "narrateWithLlm")
+      .mockImplementation(async (note) => app.state.narrator.narrateInstant(note));
+    const session = await app.state.newSession({
+      title: "Contract use", task: "Trace settings", repoRoot: repo, sourceKind: "open-cot-api", status: "completed"
+    });
+    const [first, next] = testSteps(2);
+    const preview = "import type { Settings, SessionState } from './contracts'; const x = 1;";
+    app.state.addStep(session, {
+      ...first, primaryFile: "contracts.ts", targetFiles: ["contracts.ts"], focusRange: { startLine: 1, endLine: 2 }
+    }, false);
+    app.state.addStep(session, {
+      ...next, primaryFile: "load.ts", toolOutputPreview: preview, rawReasoning: "Check $State and State_suffix"
+    }, false);
+
+    expect((await post("/api/steps/0/narrate")).status).toBe(200);
+    const settings = { name: "Settings", kind: "interface", startLine: 1, endLine: 1, exported: true };
+    expect(narrateSpy.mock.calls[0]?.[0]).toMatchObject({
+      definedSymbols: [settings],
+      nextStepContext: {
+        stepIndex: 1, actionKind: "read", primaryFile: "load.ts", previewExcerpt: preview,
+        usedSymbolsFromCurrentRange: [settings],
+        referencedSymbolsOutsideRange: [{ name: "SessionState", kind: "type", startLine: 3, endLine: 3, exported: true }]
+      }
+    });
+  });
+
+  it("includes prior step results in priorStepSummaries when narrating subsequent steps", async () => {
+    await post("/api/config", {
+      narrator: { source: "manual", baseUrl: "http://127.0.0.1:8123/v1", model: "fixture", apiKey: MANUAL_FIXTURE, enabled: true }
+    });
+    const narrateSpy = vi.spyOn(app.state.narrator, "narrateWithLlm").mockImplementation(async (note) => ({
+      ...app.state.narrator.narrateInstant(note),
+      source: "llm"
+    }));
+    const steps = testSteps(2);
+    const session = await app.state.newSession({
+      title: "Prior context",
+      task: "Trace entry",
+      repoRoot: repo,
+      sourceKind: "open-cot-api",
+      status: "completed"
+    });
+    app.state.addStep(session, steps[0], false);
+    session.steps[0].narrator = {
+      source: "llm",
+      status: "ready",
+      title: "定位入口",
+      why: "先确定入口位置",
+      whatFound: "发现 load.ts 是唯一配置加载入口"
+    };
+    app.state.addStep(session, steps[1], false);
+
+    const res = await post("/api/steps/1/narrate");
+    expect(res.status).toBe(200);
+    expect(narrateSpy).toHaveBeenCalledOnce();
+    expect(narrateSpy.mock.calls[0][0].priorStepSummaries).toEqual([
+      "#1 Read step 0 (load.ts) => 得到：发现 load.ts 是唯一配置加载入口"
+    ]);
+  });
+
+  it("discovers multi-agent logs, imports Claude Code sessions cleanly, and blocks unauthorized paths", async () => {
+    const claudeHome = join(root, "claude");
+    const codexHome = join(root, "codex");
+    const geminiHome = join(root, "gemini");
+    const claudeDir = join(claudeHome, "projects/fixture-repo");
+    const codexDir = join(codexHome, "sessions/2026/12/05");
+    const geminiDir = join(geminiHome, "tmp/h1/chats");
+    await Promise.all([
+      mkdir(claudeDir, { recursive: true }),
+      mkdir(codexDir, { recursive: true }),
+      mkdir(geminiDir, { recursive: true })
+    ]);
+
+    const claudeLog = join(claudeDir, "claude-1.jsonl");
+    const codexLog = join(codexDir, "rollout-2026-12-05T18-00-00-c1.jsonl");
+    const geminiLog = join(geminiDir, "session-g1.json");
+    const outsideLog = join(root, "outside-claude.jsonl");
+
+    await writeFile(claudeLog, [
+      { type: "user", sessionId: "claude-1", cwd: repo, message: { role: "user", content: "Inspect load.ts" } },
+      { type: "assistant", message: { role: "assistant", model: "claude-sonnet-4-5", content: [{ type: "thinking", thinking: "Read loader" }, { type: "tool_use", id: "u1", name: "Read", input: { file_path: join(repo, "load.ts"), offset: 1, limit: 3 } }] } },
+      { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "u1", content: '     1→export function load() {\n     2→  return "workspace fixture";\n     3→}' }] } }
+    ].map((x) => JSON.stringify(x)).join("\n") + "\n");
+
+    await writeFile(codexLog, [
+      { type: "session_meta", payload: { id: "c1", cwd: repo } },
+      { type: "event_msg", payload: { type: "user_message", message: "Inspect index.ts" } },
+      { type: "response_item", payload: { type: "function_call", call_id: "x1", name: "read_file", arguments: '{"path":"index.ts"}' } },
+      { type: "response_item", payload: { type: "function_call_output", call_id: "x1", output: "ok" } }
+    ].map((x) => JSON.stringify(x)).join("\n") + "\n");
+
+    await writeFile(geminiLog, JSON.stringify({
+      sessionId: "g1", cwd: repo,
+      messages: [
+        { role: "user", content: "Gemini inspect" },
+        { role: "model", model: "gemini-2.5-pro", toolCalls: [{ id: "g1", name: "read_file", args: { path: "index.ts" }, result: "ok" }] }
+      ]
+    }));
+
+    await writeFile(outsideLog, JSON.stringify({ type: "user", cwd: repo, message: { role: "user", content: "Not allowed" } }) + "\n");
+
+    const multiApp = await startServer({
+      port: 0,
+      configPath: join(root, "multi-config/config.json"),
+      dshHome,
+      claudeHome,
+      codexHome,
+      geminiHome,
+      webDist
+    });
+    try {
+      const listRes = await fetch(multiApp.url + "/api/agent/sessions");
+      expect(listRes.status).toBe(200);
+      const listed = (await listRes.json()) as { sessions: DshSessionSummary[] };
+      expect(new Set(listed.sessions.map((s) => s.agent))).toEqual(new Set(["claude-code", "codex", "gemini-cli"]));
+
+      const filteredRes = await fetch(multiApp.url + "/api/agent/sessions?agent=claude-code");
+      expect(((await filteredRes.json()) as { sessions: DshSessionSummary[] }).sessions).toHaveLength(1);
+
+      const importedRes = await fetch(multiApp.url + "/api/agent/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ logPath: claudeLog, liveWatch: false })
+      });
+      expect(importedRes.status).toBe(200);
+      expect(await importedRes.json()).toMatchObject({
+        session: {
+          sourceKind: "agent-replay",
+          agentSource: "claude-code",
+          actorModel: "claude-sonnet-4-5",
+          steps: [{ actionKind: "read", primaryFile: "load.ts", rawReasoning: "Read loader" }]
+        }
+      });
+
+      const blockedRes = await fetch(multiApp.url + "/api/agent/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ logPath: outsideLog, liveWatch: false })
+      });
+      expect(blockedRes.status).toBe(404);
+    } finally {
+      await multiApp.close();
+    }
+  });
+
+  it("hydrates legacy saved dossiers with subGoals and coverage gaps on load, and feeds AST symbolEdges & currentPhase to narrator", async () => {
+    const sessionsDir = join(root, "legacy-sessions");
+    await mkdir(sessionsDir);
+    await mkdir(join(repo, "packages/shared/src"), { recursive: true });
+    await mkdir(join(repo, "apps/web/src"), { recursive: true });
+    await writeFile(join(repo, "packages/shared/src/types.ts"), "export interface PlanContract { id: string }\nexport function useContract(): string { return 'ok'; }\n");
+    await writeFile(join(repo, "apps/web/src/App.tsx"), 'import { useContract } from "../../../packages/shared/src/types.js";\nexport function AppView() { return useContract(); }\n');
+
+    await app.close();
+    app = await startServer({ port: 0, configPath, dshHome, sessionsDir, repoRoot: repo });
+    await writeFile(
+      join(sessionsDir, "legacy-session-1.json"),
+      JSON.stringify({
+        id: "legacy-session-1",
+        title: "Legacy flow trace",
+        task: "Trace flow between packages/shared and apps/web",
+        sourceKind: "open-cot-api",
+        repoRoot: repo,
+        status: "completed",
+        activeStepIndex: 0,
+        liveFollow: false,
+        activeSkillId: "intent-dissector",
+        createdAt: "2026-12-04T00:00:00Z",
+        updatedAt: "2026-12-04T00:00:00Z",
+        steps: [
+          {
+            id: "step:0",
+            index: 0,
+            timestamp: "2026-12-04T00:00:00Z",
+            phase: "read",
+            actionKind: "read",
+            toolSummary: "Read types.ts",
+            rawReasoning: "Actually, discard the old type guess.",
+            targetFiles: ["packages/shared/src/types.ts"],
+            primaryFile: "packages/shared/src/types.ts",
+            focusRange: { startLine: 2, endLine: 2 },
+            blastRadiusFiles: [],
+            narrator: { source: "heuristic", status: "ready", title: "Read types", why: "Check contract", whatFound: "Found useContract" }
+          }
+        ],
+        dossier: {
+          source: "llm",
+          status: "ready",
+          model: "legacy-model",
+          skillId: "intent-dissector",
+          generatedAt: "2026-12-04T00:00:00Z",
+          stepCount: 1,
+          goal: "Legacy LLM preserved goal",
+          summary: "Only read shared types so far.",
+          phases: [{ title: "Verify shared contract", startStep: 0, endStep: 0, summary: "Read types.ts" }],
+          pivots: [],
+          keyFiles: [{ file: "packages/shared/src/types.ts", role: "contract" }]
+        }
+      })
+    );
+
+    const loaded = await post("/api/sessions/legacy-session-1/load");
+    expect(loaded.status).toBe(200);
+    const loadedJson = (await loaded.json()) as { session: TourSession; graph: CodeGraph };
+    expect(loadedJson.session.dossier).toMatchObject({
+      source: "llm",
+      goal: "Legacy LLM preserved goal",
+      coverageStats: expect.objectContaining({ visitedModules: ["packages/shared"] }),
+      subGoals: expect.arrayContaining([
+        expect.objectContaining({ id: "goal:packages/shared", status: "exploring" }),
+        expect.objectContaining({ id: "goal:apps/web", status: "unvisited" })
+      ]),
+      coverageGaps: expect.arrayContaining([
+        expect.objectContaining({ area: "apps/web", suggestedFiles: ["apps/web/src/App.tsx"] })
+      ])
+    });
+
+    await post("/api/config", {
+      narrator: { source: "manual", baseUrl: "http://127.0.0.1:8123/v1", model: "fixture", apiKey: MANUAL_FIXTURE, enabled: true }
+    });
+    const narrateSpy = vi.spyOn(app.state.narrator, "narrateWithLlm")
+      .mockImplementation(async (note) => app.state.narrator.narrateInstant(note));
+    const { events } = await socket("web");
+
+    app.state.addStep(app.state.session!, {
+      id: "step:1",
+      index: 1,
+      timestamp: new Date().toISOString(),
+      phase: "read",
+      actionKind: "read",
+      toolSummary: "Read App.tsx",
+      rawReasoning: "Check web call site",
+      targetFiles: ["apps/web/src/App.tsx"],
+      primaryFile: "apps/web/src/App.tsx",
+      focusRange: { startLine: 1, endLine: 2 },
+      blastRadiusFiles: [],
+      narrator: { source: "heuristic", status: "ready", title: "", why: "", whatFound: "" }
+    }, true);
+
+    await vi.waitFor(() => expect(events.some((e) => e.type === "session.dossier" && e.dossier.stepCount === 2)).toBe(true));
+    expect(app.state.session?.dossier?.coverageStats?.visitedModules).toEqual(["packages/shared", "apps/web"]);
+
+    expect((await post("/api/steps/0/narrate")).status).toBe(200);
+    expect(narrateSpy.mock.calls.at(-1)?.[0]).toMatchObject({
+      nextStepContext: expect.objectContaining({
+        primaryFile: "apps/web/src/App.tsx",
+        symbolCallEdges: [expect.stringContaining("AppView -[call]-> useContract")]
+      }),
+      dossier: expect.objectContaining({
+        goal: "Trace flow between packages/shared and apps/web",
+        currentPhase: expect.objectContaining({ title: expect.any(String), startStep: 0 })
+      })
+    });
+  });
+
+  it("queues only a focused 5-step window on loadSavedSession and debounces dossier per batch with adaptive cadence", async () => {
+    const sessionsDir = join(root, "long-sessions");
+    await mkdir(sessionsDir, { recursive: true });
+    await app.close();
+    app = await startServer({ port: 0, configPath, dshHome, sessionsDir, repoRoot: repo });
+    const makeStep = (idx: number) => ({
+      id: `step:${idx}`,
+      index: idx,
+      timestamp: "2026-12-05T00:00:00Z",
+      phase: "read" as const,
+      actionKind: "read" as const,
+      toolSummary: `Read file ${idx}`,
+      rawReasoning: `Inspect step ${idx}`,
+      targetFiles: ["loader.ts"],
+      primaryFile: "loader.ts",
+      focusRange: { startLine: 1, endLine: 2 },
+      blastRadiusFiles: [],
+      narrator: { source: "heuristic" as const, status: "ready" as const, title: `Step ${idx}`, why: "Inspect", whatFound: "Found" }
+    });
+
+    await writeFile(
+      join(sessionsDir, "long-saved-18.json"),
+      JSON.stringify({
+        id: "long-saved-18",
+        title: "Long saved session",
+        task: "Inspect 18 steps",
+        sourceKind: "agent-replay",
+        repoRoot: repo,
+        status: "completed",
+        steps: Array.from({ length: 18 }, (_, i) => makeStep(i)),
+        activeStepIndex: 10,
+        liveFollow: false,
+        createdAt: "2026-12-05T00:00:00Z",
+        updatedAt: "2026-12-05T00:00:00Z"
+      })
+    );
+
+    await post("/api/config", {
+      narrator: { source: "manual", baseUrl: "http://127.0.0.1:8123/v1", model: "fixture", apiKey: MANUAL_FIXTURE, enabled: true }
+    });
+
+    const narrateIndices: number[] = [];
+    vi.spyOn(app.state.narrator, "narrateWithLlm").mockImplementation(async (note) => {
+      narrateIndices.push(note.stepIndex);
+      return { ...app.state.narrator.narrateInstant(note), source: "llm" };
+    });
+
+    const loaded = await post("/api/sessions/long-saved-18/load");
+    expect(loaded.status).toBe(200);
+    await vi.waitFor(() => expect(narrateIndices.length).toBe(5));
+    await new Promise((r) => setTimeout(r, 40));
+    expect(narrateIndices).toHaveLength(5);
+    expect(new Set(narrateIndices)).toEqual(new Set([9, 10, 11, 12, 13]));
+
+    const stateAnalyzeInstantSpy = vi.spyOn(app.state, "analyzeInstant");
+    const analyzeLlmSpy = vi.spyOn(app.state.narrator, "analyzeSessionWithLlm")
+      .mockImplementation(async (input) => ({ ...app.state.narrator.analyzeSessionInstant(input), source: "llm" }));
+
+    // Batch add 12 steps at once -> state.analyzeInstant called once per batch, LLM triggers once (stepCount=30, interval=4)
+    app.state.addStepsBatch(
+      app.state.session!,
+      Array.from({ length: 12 }, (_, idx) => makeStep(18 + idx))
+    );
+    expect(stateAnalyzeInstantSpy).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(analyzeLlmSpy).toHaveBeenCalledTimes(1));
+
+    // Advance to 45 steps (< 8 interval since last triggered at 30? Wait: 45-30=15 >= 8; add 4 steps at 46 -> 45+2=47 -> let's test adaptive interval above 40!)
+    // At count=30 lastDossierStepCount=30. Adding a 12-step batch brings count=42 (interval 8 since 42 > 40, diff 12 >= 8 -> triggers).
+    app.state.addStepsBatch(
+      app.state.session!,
+      Array.from({ length: 12 }, (_, idx) => makeStep(30 + idx))
+    );
+    await vi.waitFor(() => expect(analyzeLlmSpy).toHaveBeenCalledTimes(2));
+
+    // At count=42 (<= 80, interval=8), adding 4 steps -> count=46 (diff 4 < 8) should NOT trigger LLM dossier synthesis!
+    app.state.addStepsBatch(
+      app.state.session!,
+      Array.from({ length: 4 }, (_, idx) => makeStep(42 + idx))
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(analyzeLlmSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("emits single-frame steps.batch for multi-step batches and preserves sidecar session index caching & invalidation", async () => {
+    const sessionsDir = join(root, "indexed-sessions");
+    await mkdir(sessionsDir, { recursive: true });
+    await app.close();
+    app = await startServer({ port: 0, configPath, dshHome, sessionsDir, repoRoot: repo });
+
+    const { events } = await socket("web");
+    const created = await app.state.newSession(
+      { title: "Batch & Index Test", task: "Check batch WS", repoRoot: repo, sourceKind: "agent-live", status: "watching" },
+      testSteps(2)
+    );
+
+    const makeStep = (idx: number): TourStep => ({
+      id: "batch-" + idx,
+      index: idx,
+      timestamp: "2026-12-06T16:15:" + String(idx).padStart(2, "0") + ".000Z",
+      phase: "read",
+      actionKind: "read",
+      toolName: "read_file",
+      toolSummary: "Read file " + idx,
+      rawReasoning: "inspect " + idx,
+      targetFiles: ["src/a.ts"],
+      primaryFile: "src/a.ts",
+      blastRadiusFiles: [],
+      transitionLabel: "精读",
+      narrator: { source: "heuristic", status: "ready", title: "Step " + idx, why: "", whatFound: "" }
+    });
+
+    events.length = 0;
+    app.state.addStepsBatch(created, [makeStep(2), makeStep(3), makeStep(4), makeStep(5)]);
+    await vi.waitFor(() => expect(events.some((e) => e.type === "steps.batch")).toBe(true));
+    expect(events.filter((e) => e.type === "steps.batch")).toHaveLength(1);
+    expect(events.filter((e) => e.type === "step.added")).toHaveLength(0);
+    expect((events.find((e) => e.type === "steps.batch") as Extract<ServerWsEvent, { type: "steps.batch" }>).steps).toHaveLength(4);
+
+    events.length = 0;
+    app.state.addStepsBatch(created, [makeStep(6)]);
+    await vi.waitFor(() => expect(events.some((e) => e.type === "step.added")).toBe(true));
+    expect(events.filter((e) => e.type === "step.added")).toHaveLength(1);
+    expect(events.filter((e) => e.type === "steps.batch")).toHaveLength(0);
+
+    // Trigger save + list -> .index.json created with mode 0600 and serves cached summaries
+    const firstList = (await (await get("/api/sessions")).json()) as { sessions: SavedSessionSummary[] };
+    expect(firstList.sessions.find((s) => s.id === created.id)?.stepCount).toBe(7);
+
+    const indexPath = join(sessionsDir, ".index.json");
+    expect((await stat(indexPath)).mode & 0o777).toBe(0o600);
+    const indexBefore = JSON.parse(await readFile(indexPath, "utf8")) as {
+      version: number;
+      entries: Record<string, { mtimeMs: number; size: number; summary: SavedSessionSummary }>;
+    };
+    expect(indexBefore.version).toBe(1);
+    expect(indexBefore.entries[created.id]?.summary.stepCount).toBe(7);
+
+    // Replace summary inside .index.json without touching session file -> second GET /api/sessions uses cached summary
+    indexBefore.entries[created.id].summary.title = "Cached Title Override";
+    await writeFile(indexPath, JSON.stringify(indexBefore) + "\n", { mode: 0o600 });
+    const cachedList = (await (await get("/api/sessions")).json()) as { sessions: SavedSessionSummary[] };
+    expect(cachedList.sessions.find((s) => s.id === created.id)?.title).toBe("Cached Title Override");
+
+    // Modify the underlying session file -> size/mtime invalidates cache and refreshes title
+    const sessionPath = join(sessionsDir, created.id + ".json");
+    const diskSession = JSON.parse(await readFile(sessionPath, "utf8")) as TourSession;
+    diskSession.title = "Externally Updated Session Title";
+    await writeFile(sessionPath, JSON.stringify(diskSession, null, 2) + "\n", { mode: 0o600 });
+    const invalidatedList = (await (await get("/api/sessions")).json()) as { sessions: SavedSessionSummary[] };
+    expect(invalidatedList.sessions.find((s) => s.id === created.id)?.title).toBe("Externally Updated Session Title");
+
+    // Clear active session first so delete succeeds without active conflict, then verify delete removes ID from .index.json
+    await post("/api/session/clear");
+    expect((await fetch(app.url + "/api/sessions/" + created.id, { method: "DELETE" })).status).toBe(200);
+    const indexAfterDelete = JSON.parse(await readFile(indexPath, "utf8")) as {
+      entries: Record<string, unknown>;
+    };
+    expect(indexAfterDelete.entries[created.id]).toBeUndefined();
+  });
+
+  it("exposes GET /api/telemetry, broadcasts session.telemetry and chat.tool traces cleanly", async () => {
+    await post("/api/workspace/scan", { repoRoot: repo });
+    expect(await (await get("/api/telemetry")).json()).toEqual({ telemetry: null });
+
+    const { events } = await socket("web");
+    const session = await app.state.newSession(
+      { title: "Telemetry Test", task: "Inspect telemetry", repoRoot: repo, sourceKind: "open-cot-api", status: "completed" },
+      testSteps(1)
+    );
+    app.state.recordTelemetry(session, {
+      id: "tel-1",
+      role: "actor",
+      model: "fixture-model",
+      timestamp: "2026-12-06T00:00:00Z",
+      latencyMs: 150,
+      ttftMs: 45,
+      promptTokens: 800,
+      cachedTokens: 400,
+      completionTokens: 60,
+      reasoningTokens: 0,
+      retries: 0,
+      repairAttempts: 0,
+      fallbackUsed: false,
+      toolCallCount: 2,
+      cacheHits: 1,
+      loopGuardsTriggered: 1,
+      status: "ok"
+    });
+    const pendingMsg = app.state.appendChatMessage(session, {
+      channel: "narrator",
+      role: "assistant",
+      content: "",
+      status: "pending"
+    });
+    app.state.appendChatToolTrace(session, "narrator", pendingMsg.id, {
+      id: "trace-1",
+      toolName: "find_references",
+      summary: "References to load",
+      durationMs: 12,
+      status: "ok"
+    });
+
+    await vi.waitFor(() => {
+      expect(events.some((e) => e.type === "session.telemetry")).toBe(true);
+      expect(events.some((e) => e.type === "chat.tool")).toBe(true);
+    });
+
+    const telemetryPayload = (await (await get("/api/telemetry")).json()) as {
+      telemetry: { totalCalls: number; promptCacheHitRatio: number; toolCacheHits: number } | null;
+    };
+    expect(telemetryPayload.telemetry).toMatchObject({
+      totalCalls: 1,
+      promptCacheHitRatio: 0.5,
+      toolCacheHits: 1
+    });
+  });
+
+  it("forks sessions from step K with preserved LLM narration, model override, redaction, and computes trajectory diffs", async () => {
+    await post("/api/workspace/scan", { repoRoot: repo });
+
+    // 1. Seed a parent session with 1 LLM-narrated step and 2 trailing steps, plus mock upstream for open-cot fork
+    const upstreamRequests: Array<{ model?: string; reasoning_effort?: string; bodyText: string }> = [];
+    const upstream = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const raw = Buffer.concat(chunks).toString("utf8");
+      const parsed = JSON.parse(raw) as { model?: string; reasoning_effort?: string };
+      upstreamRequests.push({ model: parsed.model, reasoning_effort: parsed.reasoning_effort, bodyText: raw });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          choices: [{ message: { content: "Forked branch inspected index.ts safely." } }],
+          usage: { prompt_tokens: 450, completion_tokens: 30 }
+        })
+      );
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+
+    try {
+      const addr = upstream.address();
+      if (!addr || typeof addr === "string") throw new Error("Mock upstream failed");
+
+      await post("/api/config", {
+        actor: {
+          source: "manual",
+          baseUrl: `http://127.0.0.1:${addr.port}/v1`,
+          model: "default-actor",
+          apiKey: MANUAL_FIXTURE,
+          reasoningEffort: "low"
+        },
+        narrator: { enabled: false }
+      });
+
+      const parentSteps = testSteps(3);
+      parentSteps[0] = {
+        ...parentSteps[0],
+        toolName: "read_symbol",
+        toolArgs: { name: "load" },
+        narrator: {
+          source: "llm",
+          status: "ready",
+          model: "narrator-fixture",
+          title: "Frozen LLM step 0",
+          why: "Inspect load entry",
+          whatFound: "Confirmed load() in load.ts"
+        }
+      };
+
+      const parent = await app.state.newSession(
+        {
+          title: "Parent investigation",
+          task: "Audit load and index",
+          repoRoot: repo,
+          sourceKind: "open-cot-api",
+          status: "completed",
+          actorModel: "default-actor"
+        },
+        parentSteps
+      );
+
+      // 2. Fork at step index 1 with model override, reasoningEffort override, and secret-containing guidance
+      const forkResp = await post("/api/session/fork", {
+        forkStepIndex: 1,
+        guidance: `Inspect index.ts without leaking ${MANUAL_FIXTURE}`,
+        mode: "open-cot-api",
+        actorModel: "fork-override-model",
+        reasoningEffort: "high",
+        maxSteps: 6
+      });
+      expect(forkResp.status).toBe(202);
+      const forkJson = (await forkResp.json()) as { session: TourSession; parentSessionId: string };
+      expect(forkJson.parentSessionId).toBe(parent.id);
+      expect(forkJson.session.forkOrigin).toMatchObject({
+        parentSessionId: parent.id,
+        forkedFromStepIndex: 1,
+        parentTotalSteps: 3,
+        overrideModel: "fork-override-model",
+        overrideReasoningEffort: "high"
+      });
+      // Redacted guidance & preserved frozen LLM narrator on prefix step 0
+      expect(forkJson.session.forkOrigin?.guidance).not.toContain(MANUAL_FIXTURE);
+      expect(forkJson.session.steps[0].narrator).toMatchObject({
+        source: "llm",
+        title: "Frozen LLM step 0"
+      });
+
+      await vi.waitFor(() => expect(app.state.session?.status).toBe("completed"), { timeout: 3000 });
+      expect(upstreamRequests.length).toBeGreaterThanOrEqual(1);
+      expect(upstreamRequests[0].model).toBe("fork-override-model");
+      expect(upstreamRequests[0].reasoning_effort).toBe("high");
+      expect(upstreamRequests[0].bodyText).not.toContain(MANUAL_FIXTURE);
+      expect(upstreamRequests[0].bodyText).toContain("[Time-Travel Fork at Step #2]");
+
+      // Parent session should remain saved on disk with forkOrigin recorded for the child
+      const savedList = (await (await get("/api/sessions")).json()) as { sessions: SavedSessionSummary[] };
+      expect(savedList.sessions.some((s) => s.id === parent.id)).toBe(true);
+      expect(savedList.sessions.find((s) => s.id === forkJson.session.id)?.forkOrigin?.parentSessionId).toBe(parent.id);
+
+      // 3. Verify GET /api/sessions/:id/diff (implicit parent and validation failures)
+      const diffResp = await get(`/api/sessions/${forkJson.session.id}/diff`);
+      expect(diffResp.status).toBe(200);
+      const diffBody = (await diffResp.json()) as { diff: TrajectoryDiffReport };
+      expect(diffBody.diff.baselineSessionId).toBe(parent.id);
+      expect(diffBody.diff.candidateSessionId).toBe(forkJson.session.id);
+      expect(diffBody.diff.divergenceStepIndex).toBe(1);
+
+      const explicitDiff = await get(`/api/sessions/${forkJson.session.id}/diff?compareTo=${parent.id}`);
+      expect(explicitDiff.status).toBe(200);
+
+      // Parent has no forkOrigin -> 400 when no compareTo supplied; non-existent -> 404
+      expect((await get(`/api/sessions/${parent.id}/diff`)).status).toBe(400);
+      expect((await get("/api/sessions/nonexistent_session_999/diff")).status).toBe(404);
+
+      // Local-guided fork smoke test from current session
+      const guidedFork = await post("/api/session/fork", {
+        forkStepIndex: 1,
+        guidance: "Check index.ts locally",
+        mode: "local-guided",
+        maxSteps: 4
+      });
+      expect(guidedFork.status).toBe(202);
+      await vi.waitFor(() => expect(app.state.session?.status).toBe("completed"), { timeout: 3000 });
+      expect(app.state.session?.steps.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    }
+  });
+
+  it("distills/recalls hash-invalidated repo memories and exports valid OTLP gen_ai.* traces", async () => {
+    await post("/api/workspace/scan", { repoRoot: repo });
+    expect((await get("/api/session/otel")).status).toBe(404);
+
+    const session = await app.state.newSession(
+      {
+        title: "Memory & OTel Session",
+        task: "Verify load() invariant",
+        repoRoot: repo,
+        sourceKind: "open-cot-api",
+        status: "completed",
+        actorModel: "gpt-4.1-mini"
+      },
+      [
+        {
+          id: "mstep:0",
+          index: 0,
+          timestamp: "2026-12-06T12:00:00.000Z",
+          phase: "read",
+          actionKind: "read",
+          toolName: "read_symbol",
+          toolSummary: "Read load()",
+          rawReasoning: "Checking load return string",
+          targetFiles: ["load.ts"],
+          primaryFile: "load.ts",
+          focusRange: { startLine: 1, endLine: 3, symbolName: "load" },
+          blastRadiusFiles: [],
+          narrator: {
+            source: "llm",
+            status: "ready",
+            title: "Verify load entry",
+            why: "Check return value",
+            whatFound: "Confirmed load() in load.ts",
+            pitfalls: ["Keep load() export compatible with index.ts"],
+            grounding: { status: "verified", score: 1, checkedClaims: 1, verifiedClaims: 1, repairAttempts: 0, issues: [] }
+          }
+        }
+      ]
+    );
+    app.state.recordTelemetry(session, {
+      id: "otel-c1",
+      role: "actor",
+      model: "gpt-4.1-mini",
+      timestamp: "2026-12-06T12:00:01.000Z",
+      latencyMs: 120,
+      promptTokens: 500,
+      cachedTokens: 200,
+      completionTokens: 60,
+      reasoningTokens: 0,
+      retries: 0,
+      repairAttempts: 0,
+      fallbackUsed: false,
+      status: "ok"
+    });
+
+    const distillRes = await post("/api/memory/distill", {});
+    expect(distillRes.status).toBe(200);
+    const distillBody = (await distillRes.json()) as { added: number; entries: Array<{ id: string }> };
+    expect(distillBody.added).toBeGreaterThanOrEqual(1);
+
+    const memRes = await get("/api/memory?query=load&file=load.ts");
+    expect(memRes.status).toBe(200);
+    const memBody = (await memRes.json()) as RepoMemoryValidationResult & { matched: Array<{ id: string }> };
+    expect(memBody.active.length).toBeGreaterThanOrEqual(1);
+    expect(memBody.stale).toHaveLength(0);
+    expect(memBody.matched.length).toBeGreaterThanOrEqual(1);
+
+    // Edit load.ts -> GET /api/memory immediately flags old anchor hash as stale
+    await writeFile(join(repo, "load.ts"), 'export function load() {\n  return "updated fixture";\n}\n');
+    const afterEditMem = (await (await get("/api/memory")).json()) as RepoMemoryValidationResult;
+    expect(afterEditMem.active).toHaveLength(0);
+    expect(afterEditMem.stale.length).toBeGreaterThanOrEqual(1);
+    expect(afterEditMem.stale[0].reason).toBe("modified");
+
+    // Delete stale entry cleanly via DELETE /api/memory/:id
+    const delId = afterEditMem.stale[0].entry.id;
+    const delRes = await fetch(`${app.url}/api/memory/${encodeURIComponent(delId)}`, { method: "DELETE" });
+    expect(delRes.status).toBe(200);
+
+    // Export OTLP trace from both active session and saved snapshot
+    const otelActive = (await (await get("/api/session/otel")).json()) as OtelExportTraceServiceRequest;
+    expect(validateOtelTracePayload(otelActive)).toMatchObject({ valid: true, spanCount: 3 });
+
+    const otelSavedRes = await get(`/api/sessions/${session.id}/otel`);
+    expect(otelSavedRes.status).toBe(200);
+    const otelSaved = (await otelSavedRes.json()) as OtelExportTraceServiceRequest;
+    expect(validateOtelTracePayload(otelSaved)).toMatchObject({ valid: true, spanCount: 3 });
   });
 });

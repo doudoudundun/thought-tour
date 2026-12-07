@@ -7,8 +7,44 @@ import type {
   SessionDossier,
   SearchHit,
   StepActionKind,
-  StepPhase
+  StepPhase,
+  SymbolKind
 } from "@thought-tour/shared";
+
+export interface NarratorSymbolRef {
+  name: string;
+  kind: SymbolKind;
+  startLine: number;
+  endLine: number;
+  exported: boolean;
+}
+
+export interface NarratorNextStepContext {
+  stepIndex: number;
+  actionKind: StepActionKind;
+  toolName?: string;
+  toolSummary: string;
+  primaryFile?: string;
+  focusRange?: FocusRange;
+  usedSymbolsFromCurrentRange: NarratorSymbolRef[];
+  referencedSymbolsOutsideRange: NarratorSymbolRef[];
+  symbolCallEdges?: string[];
+  previewExcerpt?: string;
+}
+
+export interface NarratorDossierContext {
+  goal: string;
+  summary: string;
+  currentPhase?: {
+    title: string;
+    startStep: number;
+    endStep: number;
+    summary: string;
+  };
+  subGoals?: Array<{ title: string; status: string }>;
+  openHypotheses?: string[];
+  coverageGaps?: string[];
+}
 
 export interface NarratorInput {
   task: string;
@@ -30,8 +66,11 @@ export interface NarratorInput {
   graph?: CodeGraph | null;
   priorStepSummaries?: string[];
   skillInstructions?: string;
-  dossier?: Pick<SessionDossier, "goal" | "summary">;
+  dossier?: NarratorDossierContext;
   language?: "zh" | "en";
+  definedSymbols?: NarratorSymbolRef[];
+  nextStepContext?: NarratorNextStepContext;
+  repoMemories?: string[];
 }
 
 function splitSentences(text: string): string[] {
@@ -95,6 +134,37 @@ function summarizeFileContext(
   };
 }
 
+/** Summarize multiline directory scan output into module counts and sample entry files. */
+function summarizeGlobOutput(toolOutputPreview?: string): string | undefined {
+  if (!toolOutputPreview?.trim()) return undefined;
+  const files = toolOutputPreview
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && line !== "No files in the scanned graph");
+  if (files.length === 0) return undefined;
+  if (files.length <= 6) {
+    return `共扫描到 ${files.length} 个文件（${files.join("、")}）。`;
+  }
+  const counts = new Map<string, number>();
+  for (const file of files) {
+    const parts = file.split("/").filter(Boolean);
+    const group =
+      parts.length >= 3 && (parts[0] === "apps" || parts[0] === "packages")
+        ? `${parts[0]}/${parts[1]}`
+        : parts.length >= 2
+          ? parts[0]
+          : "根目录";
+    counts.set(group, (counts.get(group) ?? 0) + 1);
+  }
+  const ranked = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const topGroups = ranked
+    .slice(0, 4)
+    .map(([group, count]) => `${group} (${count})`)
+    .join("、");
+  const samples = files.slice(0, 3).join("、");
+  return `共扫描到 ${files.length} 个文件，分布在 ${topGroups}${ranked.length > 4 ? " 等目录" : ""}（含 ${samples} 等）。`;
+}
+
 export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNote {
   const {
     stepIndex,
@@ -112,6 +182,7 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
   const discardedHypothesis = extractPivotOrDiscarded(rawReasoning);
   const fileCtx = summarizeFileContext(graph, primaryFile);
   const stepNo = stepIndex + 1;
+  const isContinuation = stepIndex > 0;
 
   let title = `步骤 ${stepNo}：${toolSummary}`;
   let why = "";
@@ -127,10 +198,10 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
       title = `步骤 ${stepNo}：扫描目录定位入口结构`;
       why =
         intentFromCot ??
-        "在阅读具体实现之前，先从目录与入口文件建立项目全局地图，避免直接扎进细节分支迷路。";
-      whatFound = toolOutputPreview
-        ? `目录扫描结果：${toolOutputPreview.slice(0, 180)}`
-        : toolSummary;
+        (isContinuation
+          ? "承接上一步线索，进一步扫描局部目录边界并定位入口文件。"
+          : "在阅读具体实现之前，先从目录与入口文件建立项目全局地图，避免直接扎进细节分支迷路。");
+      whatFound = summarizeGlobOutput(toolOutputPreview) ?? toolSummary;
       focusHint = primaryFile
         ? `在右侧探索图中从候选文件 ${primaryFile} 开始追踪。`
         : "在左侧代码视图的文件列表中查看入口文件与核心目录。";
@@ -150,7 +221,9 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
         : `步骤 ${stepNo}：全库检索关键符号与调用点`;
       why =
         intentFromCot ??
-        `通过关键标识符${pattern ? `「${pattern}」` : ""}快速跨模块定位所有声明与引用位置，缩小阅读范围。`;
+        (isContinuation
+          ? `承接上一步结果，检索${pattern ? `「${pattern}」` : "关键符号"}定位关联调用点。`
+          : `通过关键标识符${pattern ? `「${pattern}」` : ""}快速跨模块定位所有声明与引用位置，缩小阅读范围。`);
       const hitCount = searchHits?.length ?? 0;
       whatFound =
         hitCount > 0
@@ -177,7 +250,9 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
         : `步骤 ${stepNo}：深入阅读核心代码实现`;
       why =
         intentFromCot ??
-        `已经定位到关键文件 ${primaryFile ?? ""}，这一步需要核对它的接口定义、状态流转与外部依赖边界。`;
+        (isContinuation
+          ? `承接上一步线索，精读 ${primaryFile ?? "目标文件"}（${rangeText}）核对具体实现。`
+          : `已经定位到关键文件 ${primaryFile ?? ""}，这一步需要核对它的接口定义、状态流转与外部依赖边界。`);
       whatFound =
         toolOutputPreview?.trim()
           ? `读入并提取上下文：${toolOutputPreview.replace(/\s+/g, " ").slice(0, 180)}`
@@ -199,7 +274,11 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
     case "deps": {
       transitionLabel = "追踪依赖";
       title = `步骤 ${stepNo}：追踪${primaryFile ? ` ${primaryFile} 的` : ""}直接依赖`;
-      why = intentFromCot ?? "核对当前文件依赖哪些模块，以及哪些调用方会受到改动影响。";
+      why =
+        intentFromCot ??
+        (isContinuation
+          ? `承接上一步结果，核对${primaryFile ? ` ${primaryFile} 的` : "当前文件的"}上下游依赖与波及面。`
+          : "核对当前文件依赖哪些模块，以及哪些调用方会受到改动影响。");
       whatFound = toolOutputPreview?.slice(0, 180) || toolSummary;
       focusHint = primaryFile ? "在右侧探索图查看当前文件和这一步发现的直接依赖线索。" : undefined;
       break;
@@ -213,7 +292,9 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
         : `步骤 ${stepNo}：执行或推演代码改动`;
       why =
         intentFromCot ??
-        `在确认调用链和契约边界后，在 ${primaryFile ?? "目标文件"} 落地改动，优先保证依赖方不出现契约断裂。`;
+        (isContinuation
+          ? `承接前面确认的契约边界，推进 ${primaryFile ?? "目标文件"} 的改动方案。`
+          : `在确认调用链和契约边界后，在 ${primaryFile ?? "目标文件"} 落地改动，优先保证依赖方不出现契约断裂。`);
       whatFound = toolOutputPreview?.slice(0, 180) || toolSummary;
       focusHint = focusRange
         ? `聚焦变更区间第 ${focusRange.startLine}–${focusRange.endLine} 行，确认与上游/下游接口一致。`
@@ -231,7 +312,9 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
       title = `步骤 ${stepNo}：执行命令验证或排查状态`;
       why =
         intentFromCot ??
-        "通过构建、测试或运行探针命令验证前面的推断，避免仅靠静态阅读产生认知偏差。";
+        (isContinuation
+          ? "承接上一步发现，执行命令直接验证状态或差异。"
+          : "通过构建、测试或运行探针命令验证前面的推断，避免仅靠静态阅读产生认知偏差。");
       whatFound = toolOutputPreview?.slice(0, 180) || toolSummary;
       focusHint = "结合命令输出确认前面阅读路径上的假设是否成立。";
       socraticQuestion = "如果这条命令报错，我们应该回退到前几步的哪个节点重新检查？";
@@ -244,7 +327,9 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
       title = `步骤 ${stepNo}：推理分析与路线规划`;
       why =
         intentFromCot ??
-        "模型正在整合前面收集的证据，决定下一步该沿着哪条依赖边继续深入或收敛结论。";
+        (isContinuation
+          ? "基于上一步拿到的结果收敛判断，规划下一步或总结结论。"
+          : "模型正在整合前面收集的证据，决定下一步该沿着哪条依赖边继续深入或收敛结论。");
       whatFound =
         input.assistantText?.slice(0, 180) ||
         toolOutputPreview?.slice(0, 180) ||
@@ -258,6 +343,39 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
     }
   }
 
+  const pitfalls: string[] = [];
+  let nextStepUsage: string | undefined;
+  const next = input.nextStepContext;
+  if (next) {
+    const formatSymbols = (symbols: NarratorSymbolRef[], limit: number) =>
+      symbols.slice(0, limit).map((symbol) => `${symbol.name} (L${symbol.startLine})`).join("、");
+    const nextLabel = `#${next.stepIndex + 1}（${next.primaryFile || next.toolSummary}）`;
+    const used = formatSymbols(next.usedSymbolsFromCurrentRange, 6);
+    const outside = formatSymbols(next.referencedSymbolsOutsideRange, 6);
+    if (used) {
+      nextStepUsage = `${nextLabel} 用到了本步片段中的 ${used}。`;
+      if (outside) nextStepUsage += `这一步还引入或引用了同一文件当前片段之外的 ${outside}。`;
+    } else if (outside) {
+      nextStepUsage = `${nextLabel} 尚未直接使用本步片段中的符号，已引入或引用同一文件当前片段之外的 ${outside}。`;
+    } else if (next.primaryFile) {
+      nextStepUsage = `承接本步，#${next.stepIndex + 1} 转到 ${next.primaryFile}（${next.toolName || next.actionKind}）。`;
+    }
+    if (outside && focusRange) {
+      pitfalls.push(`本步只查看了 L${focusRange.startLine}–${focusRange.endLine}，#${next.stepIndex + 1} 已引用同一文件尚未读到的 ${formatSymbols(next.referencedSymbolsOutsideRange, 4)}。`);
+    }
+  }
+  const lineCount = graph?.nodes.find((node) => node.id === primaryFile)?.lineCount;
+  if (fileCtx.downstreamCount >= 10) {
+    pitfalls.push(`修改字段名、可选性或语义会影响 ${fileCtx.downstreamCount} 个下游文件，需同步核对契约定义和所有调用方。`);
+  } else if (actionKind === "read" && focusRange && input.definedSymbols?.length
+    && (focusRange.startLine > 1 || (lineCount ?? 0) > focusRange.endLine)) {
+    pitfalls.push(`本步只检查了第 ${focusRange.startLine}–${focusRange.endLine} 行，下结论前需核对该范围之外的定义。`);
+  }
+  if (graph?.truncated) pitfalls.push("静态工作区依赖图已截断，下游影响文件数可能不完整。");
+  if ((actionKind === "edit" || actionKind === "write") && fileCtx.downstreamCount > 0) {
+    pitfalls.push(`定稿前核对直接调用方与相关测试，当前依赖图中共有 ${fileCtx.downstreamCount} 个下游文件。`);
+  }
+
   return {
     source: "heuristic",
     status: "ready",
@@ -269,6 +387,8 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
     architectureNote: fileCtx.architectureNote,
     discardedHypothesis,
     socraticQuestion,
-    socraticHint
+    socraticHint,
+    nextStepUsage,
+    pitfalls: pitfalls.length ? pitfalls.slice(0, 3) : undefined
   };
 }

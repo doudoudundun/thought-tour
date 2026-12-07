@@ -8,6 +8,7 @@ import * as zlib from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { scanCodeGraph } from "@thought-tour/code-graph";
 import {
+  compactActorHistory,
   decodeZstdFrames, discoverDshProviders, discoverDshSessions, DshSessionWatcher, extractReasoningAndText,
   getDefaultDshConfig, parseDshSessionFile, readSessionText, resolveDshEndpoint, runLocalGuidedTask, runOpenCotTask
 } from "./index.js";
@@ -81,8 +82,12 @@ describe("DSH compression and providers", () => {
 
   it("merges profile metadata, resolves references privately and picks apiling", async () => {
     const root = await fixture();
-    vi.stubEnv("DEEPSEEK_API_KEY", "");
-    vi.stubEnv("OPENROUTER_API_KEY", "");
+    for (const envName of [
+      "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY",
+      "GOOGLE_API_KEY", "DASHSCOPE_API_KEY", "MOONSHOT_API_KEY", "SILICONFLOW_API_KEY", "OLLAMA_API_KEY"
+    ]) {
+      vi.stubEnv(envName, "");
+    }
     await writeFile(join(root, ".credentials.yaml"), "refs:\n  APILING_API_KEY: " + KEY + "\n  TRACE_HEADER: " + HEADER + "\n");
     await mkdir(join(root, "profiles/default"), { recursive: true });
     await mkdir(join(root, "profiles/acp"), { recursive: true });
@@ -388,7 +393,10 @@ describe("task runners", () => {
     expect(first.messages.at(-1)).toEqual({ role: "user", content: "Show the other branch" });
     expect(JSON.stringify(first.messages)).not.toContain("private-fixture");
     expect(first.tools.map((entry: { function: { name: string } }) => entry.function.name))
-      .toEqual(["list_files", "search_code", "find_symbol", "git_diff", "read_file", "inspect_dependencies", "propose_edit"]);
+      .toEqual([
+        "get_repo_overview", "list_files", "search_code", "find_symbol", "find_references",
+        "read_symbol", "git_diff", "read_file", "inspect_dependencies", "pack_context", "propose_edit"
+      ]);
     const second = JSON.parse(fetchMock.mock.calls[1][1].body);
     expect(second.messages[13]).toMatchObject({ role: "assistant", reasoning_content: "Read remaining evidence" });
     expect(steps.map(({ id, index }) => [id, index])).toEqual([["step:8", 8], ["step:9", 9]]);
@@ -461,6 +469,42 @@ describe("task runners", () => {
     expect(JSON.stringify(second)).not.toContain("OUTSIDE_FIXTURE");
     expect(emitted).toHaveBeenCalledTimes(4);
   });
+
+  it("retries transient 502 responses from the actor endpoint", async () => {
+    const repo = await sourceFixture(await fixture());
+    const completion = new Response(JSON.stringify({ choices: [{ message: { content: "Recovered after retry." } }] }));
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response("bad gateway", { status: 502 }))
+      .mockResolvedValueOnce(completion);
+    vi.stubGlobal("fetch", fetchMock);
+    const steps = await runOpenCotTask({
+      task: "Recover from 502",
+      repoRoot: repo,
+      onStep: () => undefined,
+      endpoint: { baseUrl: "http://localhost/v1", apiKey: KEY, model: "fixture" }
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(steps).toHaveLength(1);
+    expect(steps[0]).toMatchObject({ actionKind: "summary", assistantText: "Recovered after retry." });
+  });
+
+  it("retries transient network errors from the actor endpoint", async () => {
+    const repo = await sourceFixture(await fixture());
+    const completion = new Response(JSON.stringify({ choices: [{ message: { content: "Recovered after retry." } }] }));
+    const fetchMock = vi.fn()
+      .mockRejectedValueOnce(new TypeError("fetch failed"))
+      .mockResolvedValueOnce(completion);
+    vi.stubGlobal("fetch", fetchMock);
+    const steps = await runOpenCotTask({
+      task: "Recover from network error",
+      repoRoot: repo,
+      onStep: () => undefined,
+      endpoint: { baseUrl: "http://localhost/v1", apiKey: KEY, model: "fixture" }
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(steps).toHaveLength(1);
+    expect(steps[0]).toMatchObject({ actionKind: "summary", assistantText: "Recovered after retry." });
+  });
 });
 
 describe("read-only repository tools", () => {
@@ -491,6 +535,54 @@ describe("read-only repository tools", () => {
     expect(matches.searchHits?.map(({ line }) => line)).toEqual([1, 2, 1]);
     expect((await observeTool("find_symbol", { name: "load", path: "nested", limit: 1 }, graph)).searchHits)
       .toMatchObject([{ file: "nested/index.ts", line: 2 }]);
+  });
+
+  it("supports get_repo_overview, read_symbol, and find_references with path guards", async () => {
+    const repo = await sourceFixture(await fixture());
+    await mkdir(join(repo, "apps/api"), { recursive: true });
+    await writeFile(
+      join(repo, "apps/api/handler.ts"),
+      [
+        'import { load } from "../../loader.js";',
+        "export function handleRequest(input: string): string {",
+        "  return load() + ':' + input;",
+        "}"
+      ].join("\n")
+    );
+    const graph = await scanCodeGraph(repo);
+
+    const overview = await observeTool("get_repo_overview", {}, graph);
+    expect(overview.output).toContain("Architecture Layers & Modules:");
+    expect(overview.output).toContain("apps/api");
+    expect(makeStep(graph, 0, overview, { name: "get_repo_overview" }).transitionLabel).toBe("全景概览");
+
+    const modOverview = await observeTool("get_repo_overview", { module: "apps/api" }, graph);
+    expect(modOverview.output).toContain("apps/api/handler.ts");
+    expect(modOverview.output).toContain("handleRequest");
+    expect(modOverview.files).toEqual(["apps/api/handler.ts"]);
+    await expect(observeTool("get_repo_overview", { module: "../escape" }, graph)).rejects.toThrow("Invalid module path");
+
+    const symRead = await observeTool("read_symbol", { name: "load" }, graph);
+    expect(symRead.actionKind).toBe("read");
+    expect(symRead.files).toEqual(["loader.ts"]);
+    expect(symRead.focusRange).toMatchObject({ startLine: 1, endLine: 3, symbolName: "load" });
+    expect(symRead.output).toContain("// Symbol: load [function]");
+    expect(symRead.output).toContain("// Used by:");
+    expect(symRead.output).toContain("apps/api/handler.ts");
+    await expect(observeTool("read_symbol", { name: "load", path: "../outside.ts" }, graph)).rejects.toThrow("outside");
+
+    const refs = await observeTool("find_references", { name: "load" }, graph);
+    expect(refs.actionKind).toBe("grep");
+    expect(makeStep(graph, 1, refs, { name: "find_references" }).transitionLabel).toBe("追踪引用");
+    expect(refs.searchHits).toEqual(expect.arrayContaining([
+      expect.objectContaining({ file: "loader.ts", line: 1, preview: expect.stringContaining("[def function] load") }),
+      expect.objectContaining({ file: "index.ts", line: 2, preview: expect.stringContaining("[call] in main") }),
+      expect.objectContaining({ file: "apps/api/handler.ts", line: 3, preview: expect.stringContaining("[call] in handleRequest") })
+    ]));
+
+    const filteredRefs = await observeTool("find_references", { name: "load", path: "apps/api" }, graph);
+    expect(filteredRefs.searchHits).toHaveLength(1);
+    expect(filteredRefs.searchHits?.[0].file).toBe("apps/api/handler.ts");
   });
 
   it("shows a read-only Git patch, filters secret files and handles non-Git directories", async () => {
@@ -524,5 +616,41 @@ describe("read-only repository tools", () => {
     expect((await observeTool("git_diff", {}, graph)).files).toEqual(["loader.ts"]);
     await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "update");
     expect((await observeTool("git_diff", { ref: "HEAD~1..HEAD", path: "loader.ts" }, graph)).files).toEqual(["loader.ts"]);
+  });
+
+  it("compacts older tool outputs beyond latest 6 when actor history exceeds budget while preserving IDs", () => {
+    const completionsHistory = [
+      { role: "system", content: "System instructions" },
+      { role: "user", content: "Inspect long repo" },
+      ...Array.from({ length: 10 }, (_, idx) => ({
+        role: "tool",
+        tool_call_id: `call_${idx}`,
+        content: `HEAD_${idx} ` + "x".repeat(6000) + ` TAIL_${idx}`
+      }))
+    ];
+    const compacted = compactActorHistory(completionsHistory, false, 48_000);
+    expect(compacted).toHaveLength(completionsHistory.length);
+    expect(compacted[0]).toEqual(completionsHistory[0]);
+    expect(compacted[1]).toEqual(completionsHistory[1]);
+    // First 4 tool outputs compacted; latest 6 kept verbatim
+    for (let i = 0; i < 4; i++) {
+      const entry = compacted[2 + i];
+      expect(entry.tool_call_id).toBe(`call_${i}`);
+      expect(String(entry.content)).toMatch(/^\[Compacted earlier tool output \(\d+ chars\):/);
+      expect(String(entry.content).length).toBeLessThan(430);
+    }
+    for (let i = 4; i < 10; i++) {
+      expect(compacted[2 + i]).toEqual(completionsHistory[2 + i]);
+    }
+
+    const responsesHistory = Array.from({ length: 8 }, (_, idx) => ({
+      type: "function_call_output",
+      call_id: `resp_${idx}`,
+      output: `R_${idx} ` + "y".repeat(7500)
+    }));
+    const compactedResp = compactActorHistory(responsesHistory, true, 48_000);
+    expect(String(compactedResp[0].output)).toContain("[Compacted earlier tool output");
+    expect(compactedResp[0].call_id).toBe("resp_0");
+    expect(compactedResp[7].output).toBe(responsesHistory[7].output);
   });
 });

@@ -1,22 +1,38 @@
 # ThoughtTour Companion for VS Code
 
-Use **ThoughtTour: 打开右侧导读工作台 (Open Workbench)** from the Command Palette or click **打开右侧分屏工作台** in the ThoughtTour sidebar. The workbench opens beside the editor and follows the VS Code color theme. Files opened from the workbench and line highlights appear in the left editor group.
+Self-contained VS Code companion for the ThoughtTour open-CoT code-reading & architecture workbench. The VSIX package bundles the extension host, the local ThoughtTour server (`dist/server/cli.cjs`), the built web workbench (`dist/web`), and built-in analysis skills (`dist/skills`), so it works out of the box on any local repository without separate server setup.
 
-Select code in a workspace file and choose **ThoughtTour: 问拆解助手这段代码 (Ask Narrator)** from the editor context menu. The workbench receives the file path, line range, and up to 2,000 characters of the selection.
+## Features
 
-## Local server
+- **Synchronized Split Workbench (`ThoughtTour: 打开右侧导读工作台`)**: Opens the ThoughtTour graph, exploration steps, and chat workbench beside your VS Code editor and follows the active VS Code light/dark theme.
+- **Multi-Agent Log Import (`ThoughtTour: 导入本地 Agent 日志`)**: Automatically discovers and replays/follows local traces from **DSH**, **Claude Code**, **Codex CLI**, and **Gemini CLI**.
+- **Multi-Source Model & Credential Configuration (`ThoughtTour: 模型与资源设置`)**: Aggregates endpoints from local agent configs (DSH / Codex), environment variables, and built-in presets, keeping plaintext secrets on the local server.
+- **Word-Level Code Highlight & Contract Bridge**: Hovering or pinning symbols in the workbench highlights exact identifier occurrences in the left editor group and jumps to the matching line; the sidebar card surfaces why, what was found, clickable contract links, and pitfalls.
+- **Ask Selection (`ThoughtTour: 问拆解助手这段代码`)**: Select any code snippet in the editor and open the editor context menu to ask the Narrator assistant directly with file path and line context.
 
-The workbench attaches to `ws://127.0.0.1:4318/ws` by default. When opening it, the extension syncs the server’s workspace to the active VS Code folder. With `thoughtTour.autoStartServer` enabled, the extension can launch the built CLI from a trusted workspace if the service is unavailable. Node.js must be on the VS Code extension host’s `PATH`.
+## Local Server & Settings
 
-Build the ThoughtTour server and web app first. The VSIX contains the VS Code companion. When editing a different project, set `thoughtTour.serverCliPath` in VS Code Settings to the absolute path of ThoughtTour’s built `apps/server/dist/cli.js`, or start the local service separately. Set `thoughtTour.autoStartServer` to `false` to use an existing service only.
+By default, opening the workbench attaches to `ws://127.0.0.1:4318/ws` and starts the bundled server using VS Code's built-in Node runtime (`ELECTRON_RUN_AS_NODE=1`) if the port is idle.
 
-## Build and install the VSIX
+Available settings:
 
-Run these commands from the ThoughtTour repository root.
+- `thoughtTour.serverUrl`: Local daemon WebSocket URL (`ws://127.0.0.1:4318/ws`).
+- `thoughtTour.autoStartServer`: Start the bundled server automatically when needed (default `true`).
+- `thoughtTour.serverCliPath`: Optional path to an external ThoughtTour CLI entrypoint (overrides the bundled server).
+- `thoughtTour.nodePath`: Optional Node.js binary path for launching the local server.
+
+Additional commands in the Command Palette:
+
+- `ThoughtTour: 重启本地服务 (Restart Local Server)`
+- `ThoughtTour: 下一步 (Next Step)` / `ThoughtTour: 上一步 (Previous Step)` / `ThoughtTour: 切换 Live 跟随`
+
+## Build and Install the VSIX Locally
+
+From the ThoughtTour repository root:
 
 ```sh
+pnpm build:vscode
 pnpm --filter thought-tour-vscode package:vsix
-code --install-extension apps/vscode-extension/thought-tour-vscode-0.1.0.vsix
 ```
 
-You can also use **Extensions: Install from VSIX…** in VS Code. Packaging requires Node.js, pnpm, and `/usr/bin/zip`.
+Then install `apps/vscode-extension/thought-tour-vscode-0.1.0.vsix` via the VS Code Command Palette (**Extensions: Install from VSIX...**) or `code --install-extension apps/vscode-extension/thought-tour-vscode-0.1.0.vsix`.

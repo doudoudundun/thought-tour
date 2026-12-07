@@ -1,15 +1,46 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { Waypoints, X } from "lucide-react";
-import type { ChatChannel } from "@thought-tour/shared";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { X } from "lucide-react";
+import type { ChatChannel, SessionPhase } from "@thought-tour/shared";
 import { useWorkbench } from "./hooks/useWorkbench.js";
 import { TopBar } from "./components/TopBar.js";
 import { CodeGraphView } from "./components/CodeGraphView.js";
+import { ForkSessionModal } from "./components/ForkSessionModal.js";
 import { GuideDock, type GuidePopover } from "./components/GuideDock.js";
-import { CodeViewer, type FileDiscoveryState } from "./components/CodeViewer.js";
-import { ChatPanel, type ChatLayoutMode } from "./components/ChatPanel.js";
-import { DshDrawer } from "./components/DshDrawer.js";
-import { ConfigDrawer } from "./components/ConfigDrawer.js";
-import { buildExplorationGraph } from "./lib/explorationGraph.js";
+import type { FileDiscoveryState } from "./components/CodeViewer.js";
+import type { ChatLayoutMode } from "./components/ChatPanel.js";
+import { NextStepDirectionBar, ToolResultPanel } from "./components/ToolResultPanel.js";
+import { DockWorkspace, type DockPaneDescriptor } from "./components/DockWorkspace.js";
+import { IntentPanel } from "./features/intent/IntentPanel.js";
+import { buildExplorationGraph, type ExplorationRevealScope } from "./lib/explorationGraph.js";
+import {
+  analyzeStepContractBridge,
+  getNextStepDirection,
+  type CodeHoverTarget
+} from "./lib/stepPresentation.js";
+import { hasPane, type WorkbenchPaneId } from "./lib/workbenchLayout.js";
+import { OverlayHost } from "./shell/OverlayHost.js";
+import { useOverlayManager } from "./shell/useOverlayManager.js";
+import { type AskSelectionPayload, useVsCodeBridge } from "./shell/useVsCodeBridge.js";
+import { useWorkbenchLayout } from "./shell/useWorkbenchLayout.js";
+
+const LazyCodeViewer = lazy(() =>
+  import("./components/CodeViewer.js").then((m) => ({ default: m.CodeViewer }))
+);
+const LazyChatPanel = lazy(() =>
+  import("./components/ChatPanel.js").then((m) => ({ default: m.ChatPanel }))
+);
+
+const MAX_STEPS_STORAGE_KEY = "thought-tour:actor-max-steps";
+
+function loadActorMaxSteps(): number {
+  try {
+    const raw = Number(window.localStorage.getItem(MAX_STEPS_STORAGE_KEY));
+    if (raw === 16 || raw === 32 || raw === 60) return raw;
+  } catch {
+    // Ignore storage access errors.
+  }
+  return 16;
+}
 
 export function App() {
   const embedParams = useMemo(() => {
@@ -23,15 +54,31 @@ export function App() {
   const wb = useWorkbench();
   const [theme, setTheme] = useState<"dark" | "light">(embedParams.initialTheme);
   const [runMode, setRunMode] = useState<"auto" | "open-cot-api" | "local-guided">("auto");
-  const [split, setSplit] = useState(48);
-  const [chatWidth, setChatWidth] = useState(360);
-  const [chatOpen, setChatOpen] = useState(false);
+  const [actorMaxSteps, setActorMaxSteps] = useState<number>(loadActorMaxSteps);
+  const [guidePopover, setGuidePopover] = useState<GuidePopover>("none");
+  const [pinBlast, setPinBlast] = useState(false);
+  const [guideCollapsed, setGuideCollapsed] = useState(false);
+  const [graphRevealScope, setGraphRevealScope] = useState<ExplorationRevealScope>("built");
+
   const [chatMode, setChatMode] = useState<ChatLayoutMode>("tabs");
   const [chatTab, setChatTab] = useState<ChatChannel>("actor");
   const [chatFocusTrigger, setChatFocusTrigger] = useState(0);
-  const [dshOpen, setDshOpen] = useState(false);
-  const [configOpen, setConfigOpen] = useState(false);
-  const codePane = useRef<HTMLDivElement>(null);
+  const [hoverTarget, setHoverTarget] = useState<CodeHoverTarget | null>(null);
+  const [pinnedTarget, setPinnedTarget] = useState<CodeHoverTarget | null>(null);
+  const [forkDraft, setForkDraft] = useState<{ stepIndex: number; defaultGuidance?: string } | null>(null);
+  const codePaneRef = useRef<HTMLDivElement | null>(null);
+  const onPaneDockedRef = useRef<(pane: WorkbenchPaneId) => void>(() => {});
+
+  const layoutCtrl = useWorkbenchLayout({
+    isVsCodeEmbed: embedParams.isVsCodeEmbed,
+    onPaneDocked: (pane) => onPaneDockedRef.current(pane)
+  });
+
+  const overlays = useOverlayManager({
+    maximizedPane: layoutCtrl.maximizedPane,
+    onClearMaximized: layoutCtrl.clearMaximized
+  });
+  onPaneDockedRef.current = overlays.handlePaneDocked;
 
   const inspectRef = useRef(wb.inspectFile);
   inspectRef.current = wb.inspectFile;
@@ -40,36 +87,62 @@ export function App() {
   const activeStepRef = useRef(wb.activeStep);
   activeStepRef.current = wb.activeStep;
 
+  const chatDocked = layoutCtrl.visiblePanes.includes("chat");
+  const intentDocked = layoutCtrl.visiblePanes.includes("intent");
+  const toolDocked = layoutCtrl.visiblePanes.includes("tool");
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(MAX_STEPS_STORAGE_KEY, String(actorMaxSteps));
+    } catch {
+      // Ignore storage errors.
+    }
+  }, [actorMaxSteps]);
+
+  useEffect(() => {
+    setHoverTarget(null);
+    setPinnedTarget(null);
+  }, [wb.activeStep?.id]);
+
+  // Preserve layout & sizes across session switches; reset only ephemeral popovers.
+  useEffect(() => {
+    setGuidePopover("none");
+    setPinBlast(false);
+    setForkDraft(null);
+  }, [wb.session?.id]);
+
+  const intentVisible = intentDocked || overlays.activeDrawer === "intent";
+  const fetchSavedRef = useRef(wb.fetchSavedSessions);
+  fetchSavedRef.current = wb.fetchSavedSessions;
+  useEffect(() => {
+    if (intentVisible && wb.session?.id) {
+      void fetchSavedRef.current();
+    }
+  }, [intentVisible, wb.session?.id]);
+
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
 
-  useEffect(() => {
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key !== "Escape") return;
-      if (configOpen) {
-        setConfigOpen(false);
-      } else if (dshOpen) {
-        setDshOpen(false);
-      } else if (chatOpen) {
-        setChatOpen(false);
+  const openChat = useCallback(
+    (tab: ChatChannel) => {
+      setChatTab(tab);
+      if (hasPane(layoutCtrl.layout, "chat")) {
+        layoutCtrl.ensurePaneDocked("chat");
+        if (layoutCtrl.maximizedPane && layoutCtrl.maximizedPane !== "chat") {
+          layoutCtrl.setMaximizedPane("chat");
+        }
+      } else {
+        overlays.openDrawer("chat");
       }
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [chatOpen, configOpen, dshOpen]);
+    },
+    [layoutCtrl, overlays]
+  );
 
   const askSelection = useCallback(
-    (payload: {
-      relPath: string;
-      startLine: number;
-      endLine: number;
-      selectedText: string;
-      customPrompt?: string;
-    }) => {
+    (payload: AskSelectionPayload) => {
       const { relPath, startLine, endLine, selectedText, customPrompt } = payload;
-      setChatTab("narrator");
-      setChatOpen(true);
+      openChat("narrator");
       setChatFocusTrigger((n) => n + 1);
       if (relPath) {
         inspectRef.current(relPath, startLine);
@@ -86,36 +159,21 @@ export function App() {
         focusLine: startLine
       });
     },
-    []
+    [openChat]
   );
 
-  // VS Code Webview iframe bridge (ready, theme sync, ask-selection)
-  useEffect(() => {
-    if (!embedParams.isVsCodeEmbed) return;
-    function onMessage(event: MessageEvent) {
-      const msg = event.data as Record<string, unknown> | null;
-      if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
-
-      if (msg.type === "thought-tour:theme") {
-        if (msg.theme === "light" || msg.theme === "dark") {
-          setTheme(msg.theme);
-        }
-      } else if (msg.type === "thought-tour:ask-selection") {
-        const relPath = typeof msg.relPath === "string" ? msg.relPath : "";
-        const startLine = typeof msg.startLine === "number" ? msg.startLine : 1;
-        const endLine = typeof msg.endLine === "number" ? msg.endLine : startLine;
-        const selectedText = typeof msg.selectedText === "string" ? msg.selectedText : "";
-        const customPrompt = typeof msg.prompt === "string" ? msg.prompt.trim() : "";
-
-        askSelection({ relPath, startLine, endLine, selectedText, customPrompt });
-      }
-    }
-    window.addEventListener("message", onMessage);
-    if (window.parent && window.parent !== window) {
-      window.parent.postMessage({ type: "thought-tour:ready" }, "*");
-    }
-    return () => window.removeEventListener("message", onMessage);
-  }, [askSelection, embedParams.isVsCodeEmbed]);
+  const { focusCodeLocation } = useVsCodeBridge({
+    isVsCodeEmbed: embedParams.isVsCodeEmbed,
+    vscodeClients: wb.clients.vscode,
+    hoverTarget,
+    pinnedTarget,
+    codePaneRef,
+    inspectFile: wb.inspectFile,
+    sendEditorFocus: wb.sendEditorFocus,
+    onSetTheme: setTheme,
+    onAskSelection: askSelection,
+    onOpenDrawer: overlays.openDrawer
+  });
 
   const knownFiles = useMemo(() => {
     const set = new Set<string>();
@@ -150,55 +208,409 @@ export function App() {
 
   const handleInspectFile = useCallback(
     (relPath: string, line?: number, endLine?: number) => {
-      wb.inspectFile(relPath, line);
-      if (embedParams.isVsCodeEmbed && window.parent && window.parent !== window) {
-        window.parent.postMessage(
-          { type: "thought-tour:open-file", relPath, line, endLine },
-          "*"
-        );
-      }
-      if (embedParams.isVsCodeEmbed || wb.clients.vscode > 0) {
-        wb.sendEditorFocus(relPath, line, endLine);
-      }
-      if (!embedParams.isVsCodeEmbed && window.matchMedia("(max-width: 760px)").matches) {
-        codePane.current?.scrollIntoView({ block: "start" });
-      }
+      setPinnedTarget(null);
+      focusCodeLocation(relPath, line, endLine);
     },
-    [embedParams.isVsCodeEmbed, wb]
+    [focusCodeLocation]
+  );
+
+  const handlePinTarget = useCallback(
+    (target: CodeHoverTarget) => {
+      setPinnedTarget(target);
+      focusCodeLocation(target.file, target.line, target.endLine ?? target.line, target.term);
+    },
+    [focusCodeLocation]
   );
 
   const handleSendActorFromOutside = async (prompt: string) => {
-    setChatTab("actor");
-    setChatOpen(true);
-    await wb.sendActorMessage(prompt, runMode);
+    openChat("actor");
+    await wb.sendActorMessage(prompt, runMode, { maxSteps: actorMaxSteps });
   };
 
-  const handleSendNarrator = async (question: string, skillId?: string) => {
-    setChatTab("narrator");
-    setChatOpen(true);
-    await wb.sendNarratorMessage(question, {
-      skillId,
-      stepIndex: wb.activeStep?.index,
-      relPath: wb.activeFileToDisplay ?? undefined,
-      focusLine:
-        wb.inspectedLine ??
-        (wb.activeFileToDisplay === wb.activeStep?.primaryFile
-          ? wb.activeStep?.focusRange?.startLine
-          : undefined)
-    });
-  };
+  const handleContinueExplore = useCallback(
+    (area: string, suggestedFiles?: string[]) => {
+      const filesHint = suggestedFiles?.length
+        ? `（可先看 ${suggestedFiles.slice(0, 3).join("、")}）`
+        : "";
+      const prompt = `继续探索之前尚未覆盖的模块 ${area}${filesHint}，说明它与已读路径之间的调用/数据流连接。`;
+      openChat("actor");
+      void wb.sendActorMessage(prompt, runMode, { reset: false, maxSteps: actorMaxSteps });
+    },
+    [actorMaxSteps, openChat, runMode, wb]
+  );
 
-  const handleAskStep = () => {
-    setChatTab("narrator");
-    setChatOpen(true);
+  const handleSendNarrator = useCallback(
+    async (question: string, skillId?: string) => {
+      openChat("narrator");
+      await wb.sendNarratorMessage(question, {
+        skillId,
+        stepIndex: wb.activeStep?.index,
+        relPath: wb.activeFileToDisplay ?? undefined,
+        focusLine:
+          wb.inspectedLine ??
+          (wb.activeFileToDisplay === wb.activeStep?.primaryFile
+            ? wb.activeStep?.focusRange?.startLine
+            : undefined)
+      });
+    },
+    [openChat, wb]
+  );
+
+  const handleAskStep = useCallback(() => {
+    openChat("narrator");
     setChatFocusTrigger((n) => n + 1);
-  };
+  }, [openChat]);
 
-  const splitStyle = {
-    "--code-width": `${split}%`,
-    "--code-ratio": `${(split / 100).toFixed(4)}`,
-    "--chat-width": `${chatWidth}px`
-  } as CSSProperties;
+  const handleFocusStage = useCallback(
+    (phase: SessionPhase) => {
+      setGraphRevealScope("phase");
+      layoutCtrl.ensurePaneDocked("graph");
+      void wb.selectStep(phase.startStep);
+    },
+    [layoutCtrl, wb]
+  );
+
+  const handleAnalyzeStage = useCallback(
+    (phase: SessionPhase) => {
+      openChat("narrator");
+      setChatFocusTrigger((n) => n + 1);
+      const rangeText =
+        phase.endStep > phase.startStep
+          ? `第 #${phase.startStep + 1}–#${phase.endStep + 1} 步`
+          : `第 #${phase.startStep + 1} 步`;
+      const modHint = phase.dominantModule ? `，核心模块为 ${phase.dominantModule}` : "";
+      const fileHint = phase.keyFiles?.length
+        ? `，重点文件包括 ${phase.keyFiles.map((f) => `\`${f}\``).join("、")}`
+        : "";
+      const prompt = `请专题复盘阶段「${phase.title}」（${rangeText}${modHint}${fileHint}）：说明模型在这一阶段想验证或解决什么子问题、中途是否发生思路转折，以及沉淀出的关键代码结论。`;
+      void wb.sendNarratorMessage(prompt, {
+        stepIndex: phase.startStep,
+        relPath: phase.keyFiles?.[0]
+      });
+    },
+    [openChat, wb]
+  );
+
+  const handleToggleChat = useCallback(() => {
+    if (chatDocked) layoutCtrl.togglePane("chat");
+    else overlays.toggleDrawer("chat");
+  }, [chatDocked, layoutCtrl, overlays]);
+
+  const handleToggleIntent = useCallback(() => {
+    if (intentDocked) layoutCtrl.togglePane("intent");
+    else overlays.toggleDrawer("intent");
+  }, [intentDocked, layoutCtrl, overlays]);
+
+  const handleOpenIntentOverlay = useCallback(() => {
+    if (intentDocked) layoutCtrl.ensurePaneDocked("intent");
+    else overlays.openDrawer("intent");
+  }, [intentDocked, layoutCtrl, overlays]);
+
+  const handleToggleToolResult = useCallback(() => {
+    if (toolDocked) layoutCtrl.togglePane("tool");
+    else overlays.toggleDrawer("tool");
+  }, [layoutCtrl, overlays, toolDocked]);
+
+  const handleDockFromDrawer = useCallback(
+    (pane: WorkbenchPaneId) => {
+      overlays.closeDrawer();
+      layoutCtrl.ensurePaneDocked(pane);
+    },
+    [layoutCtrl, overlays]
+  );
+
+  const handleOpenForkModal = useCallback((stepIndex: number, defaultGuidance?: string) => {
+    setGuidePopover("none");
+    setForkDraft({ stepIndex, defaultGuidance });
+  }, []);
+
+  const hasToolResult = Boolean(
+    wb.activeStep &&
+      (wb.activeStep.actionKind !== "read" ||
+        wb.activeStep.toolOutputPreview ||
+        wb.activeStep.searchHits?.length ||
+        wb.activeStep.targetFiles.length)
+  );
+  const nextDirection = useMemo(
+    () => getNextStepDirection(wb.session, wb.session?.activeStepIndex ?? -1),
+    [wb.session]
+  );
+  const contractBridge = useMemo(
+    () => analyzeStepContractBridge(wb.session, wb.activeStep, wb.graph),
+    [wb.activeStep, wb.graph, wb.session]
+  );
+  const isStreaming =
+    wb.runningTask || wb.session?.status === "running" || wb.session?.status === "watching";
+
+  const renderPane = useCallback(
+    (pane: WorkbenchPaneId): DockPaneDescriptor => {
+      switch (pane) {
+        case "code":
+          return {
+            title: "源码视图",
+            meta:
+              wb.activeFileToDisplay ||
+              (wb.graph ? `${wb.workspaceFiles.length} 文件` : "未选择目录"),
+            content: (
+              <div className="dock-code-stack" ref={codePaneRef}>
+                <div className="dock-code-viewer">
+                  <Suspense fallback={<div className="dock-empty-pane">正在加载源码模块…</div>}>
+                    <LazyCodeViewer
+                      graph={wb.graph}
+                      workspaceFiles={wb.workspaceFiles}
+                      discoveredRoles={discoveredRoles}
+                      session={wb.session}
+                      activeStep={wb.activeStep}
+                      fileContent={wb.fileContent}
+                      loadingFile={wb.loadingFile}
+                      displayedFile={wb.activeFileToDisplay}
+                      inspectedLine={wb.inspectedLine}
+                      hoverTarget={hoverTarget}
+                      pinnedTarget={pinnedTarget}
+                      hasToolResult={hasToolResult}
+                      toolResultOpen={toolDocked || overlays.activeDrawer === "tool"}
+                      onToggleToolResult={handleToggleToolResult}
+                      onSelectFile={handleInspectFile}
+                      onResetToStepFile={wb.resetInspectedFile}
+                      onSelectStep={(index) =>
+                        void wb.selectStep(index, wb.activeFileToDisplay ?? undefined)
+                      }
+                      onAskSelection={askSelection}
+                    />
+                  </Suspense>
+                </div>
+                {wb.activeStep && (
+                  <NextStepDirectionBar
+                    session={wb.session}
+                    activeStep={wb.activeStep}
+                    nextDirection={nextDirection}
+                    usedSymbols={contractBridge?.usedInNext.map((s) => s.name)}
+                    isStreaming={isStreaming}
+                    onSelectStep={(index) => void wb.selectStep(index)}
+                  />
+                )}
+              </div>
+            )
+          };
+
+        case "guide":
+          return {
+            title: "步骤精讲",
+            meta: wb.session?.steps.length
+              ? `#${(wb.session.activeStepIndex ?? 0) + 1}/${wb.session.steps.length}`
+              : undefined,
+            content: wb.activeStep ? (
+              <GuideDock
+                graph={wb.graph}
+                knownFiles={knownFiles}
+                displayedFile={wb.activeFileToDisplay}
+                fileContent={wb.fileContent}
+                activeHoverTarget={hoverTarget ?? pinnedTarget}
+                session={wb.session}
+                activeStep={wb.activeStep}
+                popover={guidePopover}
+                pinBlast={pinBlast}
+                collapsed={guideCollapsed}
+                docked
+                isVsCodeEmbed={embedParams.isVsCodeEmbed}
+                hasToolResult={hasToolResult}
+                toolResultOpen={toolDocked || overlays.activeDrawer === "tool"}
+                onToggleCollapse={() => setGuideCollapsed((value) => !value)}
+                onToggleToolResult={handleToggleToolResult}
+                onOpenIntentOverlay={handleOpenIntentOverlay}
+                onPrev={wb.prevStep}
+                onNext={wb.nextStep}
+                onSelect={(index) => void wb.selectStep(index)}
+                onToggleLiveFollow={wb.toggleLiveFollow}
+                onSetPopover={setGuidePopover}
+                onTogglePin={() => setPinBlast((value) => !value)}
+                onRenarrate={wb.renarrateStep}
+                onInspectFile={handleInspectFile}
+                onHoverTarget={setHoverTarget}
+                onPinTarget={handlePinTarget}
+                onAskStep={handleAskStep}
+                onForkStep={(idx) => handleOpenForkModal(idx)}
+                onFocusStage={handleFocusStage}
+                onAnalyzeStage={handleAnalyzeStage}
+              />
+            ) : (
+              <div className="dock-empty-pane">
+                输入探索任务或在右上角导入本地 Agent 日志，步骤精讲与思路转折将在此同步呈现。
+              </div>
+            )
+          };
+
+        case "graph":
+          return {
+            title: "探索图谱",
+            meta: wb.graph
+              ? `${wb.graph.modules.length} 模块 · ${wb.graph.nodes.length} 节点`
+              : undefined,
+            content: (
+              <CodeGraphView
+                graph={wb.graph}
+                session={wb.session}
+                displayedFile={wb.activeFileToDisplay}
+                lastStepFile={wb.lastStepFile}
+                showBlast={pinBlast || guidePopover === "context"}
+                isVsCodeEmbed={embedParams.isVsCodeEmbed}
+                revealScope={graphRevealScope}
+                onChangeRevealScope={setGraphRevealScope}
+                onSelectFile={handleInspectFile}
+                onSelectStep={(index) => void wb.selectStep(index)}
+                onNextStep={wb.nextStep}
+                onQuickTask={(task) => void handleSendActorFromOutside(task)}
+                onClearSession={() => void wb.clearSession()}
+              />
+            )
+          };
+
+        case "intent":
+          return {
+            title: "意图与阶段",
+            meta: wb.session?.dossier?.phases.length
+              ? `${wb.session.dossier.phases.length} 阶段`
+              : undefined,
+            content: (
+              <IntentPanel
+                mode="panel"
+                session={wb.session}
+                analyzingDossier={wb.analyzingDossier}
+                trajectoryDiff={wb.trajectoryDiff}
+                loadingDiff={wb.loadingDiff}
+                savedSessions={wb.savedSessions}
+                onSelectStep={(index) => void wb.selectStep(index)}
+                onInspectFile={handleInspectFile}
+                onAnalyzeSession={(forceLlm) =>
+                  void wb.analyzeSession(wb.session?.activeSkillId, forceLlm)
+                }
+                onContinueExplore={handleContinueExplore}
+                onFocusStage={handleFocusStage}
+                onAnalyzeStage={handleAnalyzeStage}
+                onForkStep={handleOpenForkModal}
+                onCompareSession={(compareToId) => {
+                  if (wb.session?.id) {
+                    void wb.fetchTrajectoryDiff(wb.session.id, compareToId);
+                  }
+                }}
+                onLoadSavedSession={(sessionId) => {
+                  void wb.loadSavedSession(sessionId);
+                }}
+              />
+            )
+          };
+
+        case "chat":
+          return {
+            title: "双模型对话",
+            meta: isStreaming ? "执行中" : undefined,
+            content: (
+              <Suspense fallback={<div className="dock-empty-pane">正在加载对话模块…</div>}>
+                <LazyChatPanel
+                  open
+                  docked
+                  mode={chatMode}
+                  activeTab={chatTab}
+                  focusTrigger={chatFocusTrigger}
+                  session={wb.session}
+                  activeStep={wb.activeStep}
+                  displayedFile={wb.activeFileToDisplay}
+                  inspectedLine={wb.inspectedLine}
+                  knownFiles={knownFiles}
+                  hasGraph={!!wb.graph}
+                  actorModelName={wb.config?.actor.model}
+                  narratorModelName={
+                    wb.config?.narrator.enabled ? wb.config.narrator.model : "即时规则解说"
+                  }
+                  skills={wb.skills}
+                  runningTask={wb.runningTask}
+                  sendingActor={wb.sendingActor}
+                  sendingNarrator={wb.sendingNarrator}
+                  pendingNarratorQuestion={wb.pendingNarratorQuestion}
+                  analyzingDossier={wb.analyzingDossier}
+                  onChangeMode={setChatMode}
+                  onChangeTab={setChatTab}
+                  onClose={() => layoutCtrl.togglePane("chat")}
+                  onSendActor={(msg, reset) =>
+                    wb.sendActorMessage(msg, runMode, { reset, maxSteps: actorMaxSteps })
+                  }
+                  onStopActor={wb.stopTask}
+                  onSendNarrator={(msg, skillId) => handleSendNarrator(msg, skillId)}
+                  onAnalyzeSession={(skillId, forceLlm) => wb.analyzeSession(skillId, forceLlm)}
+                  onSelectStep={(idx) => void wb.selectStep(idx)}
+                  onInspectFile={handleInspectFile}
+                  onResetSession={wb.clearSession}
+                />
+              </Suspense>
+            )
+          };
+
+        case "tool":
+          return {
+            title: "工具输出",
+            meta: wb.activeStep?.toolName || wb.activeStep?.actionKind,
+            content: wb.activeStep ? (
+              <ToolResultPanel
+                graph={wb.graph}
+                session={wb.session}
+                activeStep={wb.activeStep}
+                displayedFile={wb.activeFileToDisplay}
+                inspectedLine={wb.inspectedLine}
+                layout="expanded"
+                hideNextBar
+                isStreaming={isStreaming}
+                onInspectFile={handleInspectFile}
+                onSelectStep={(index) => void wb.selectStep(index)}
+                onChangeLayout={(next) => {
+                  if (next === "collapsed") {
+                    layoutCtrl.removeDockedPane("tool");
+                  }
+                }}
+              />
+            ) : (
+              <div className="dock-empty-pane">
+                选择任意探索步骤后可在此查看工具调用原始输出与检索命中列表。
+              </div>
+            )
+          };
+      }
+    },
+    [
+      actorMaxSteps,
+      askSelection,
+      chatFocusTrigger,
+      chatMode,
+      chatTab,
+      contractBridge?.usedInNext,
+      discoveredRoles,
+      embedParams.isVsCodeEmbed,
+      graphRevealScope,
+      guideCollapsed,
+      guidePopover,
+      handleAnalyzeStage,
+      handleAskStep,
+      handleContinueExplore,
+      handleFocusStage,
+      handleInspectFile,
+      handleOpenForkModal,
+      handleOpenIntentOverlay,
+      handlePinTarget,
+      handleSendNarrator,
+      handleToggleToolResult,
+      hasToolResult,
+      hoverTarget,
+      isStreaming,
+      knownFiles,
+      layoutCtrl,
+      nextDirection,
+      overlays.activeDrawer,
+      pinBlast,
+      pinnedTarget,
+      runMode,
+      toolDocked,
+      wb
+    ]
+  );
 
   return (
     <div className={`app-stage${embedParams.isVsCodeEmbed ? " is-vscode-embed" : ""}`}>
@@ -209,17 +621,32 @@ export function App() {
         clients={wb.clients}
         scanning={wb.scanning}
         runningTask={wb.runningTask}
-        chatOpen={chatOpen}
+        chatOpen={chatDocked || overlays.activeDrawer === "chat"}
+        intentOpen={intentDocked || overlays.activeDrawer === "intent"}
         hasChatActivity={hasChatActivity}
+        isVsCodeEmbed={embedParams.isVsCodeEmbed}
         theme={theme}
+        presets={layoutCtrl.presets}
+        visiblePanes={layoutCtrl.visiblePanes}
+        availablePanes={layoutCtrl.availablePanes}
+        canUndoLayout={layoutCtrl.canUndoLayout}
+        customPresets={layoutCtrl.customPresets}
+        onApplyPreset={layoutCtrl.handleApplyPreset}
+        onTogglePane={layoutCtrl.togglePane}
+        onResetLayout={layoutCtrl.handleResetLayout}
+        onUndoLayout={layoutCtrl.handleUndoLayout}
+        onSaveCustomPreset={layoutCtrl.handleSaveCustomPreset}
+        onApplyCustomPreset={layoutCtrl.handleApplyCustomPreset}
+        onDeleteCustomPreset={layoutCtrl.handleDeleteCustomPreset}
         onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
         onScanRepo={wb.scanRepo}
         onSendActor={handleSendActorFromOutside}
         onSendNarrator={(q) => handleSendNarrator(q)}
         onStopTask={wb.stopTask}
-        onToggleChat={() => setChatOpen((v) => !v)}
-        onOpenDshDrawer={() => setDshOpen(true)}
-        onOpenConfigDrawer={() => setConfigOpen(true)}
+        onToggleIntent={handleToggleIntent}
+        onToggleChat={handleToggleChat}
+        onOpenDshDrawer={() => overlays.openDrawer("dsh")}
+        onOpenConfigDrawer={() => overlays.openDrawer("config")}
       />
 
       {wb.error && (
@@ -236,229 +663,64 @@ export function App() {
         </div>
       )}
 
-      <main
-        className={`workbench-split${chatOpen ? " has-chat" : ""}${
-          embedParams.isVsCodeEmbed ? " is-embed" : ""
-        }`}
-        style={splitStyle}
-      >
-        {!embedParams.isVsCodeEmbed && (
-          <>
-            <div className="code-pane" ref={codePane}>
-              <CodeViewer
-                graph={wb.graph}
-                workspaceFiles={wb.workspaceFiles}
-                discoveredRoles={discoveredRoles}
-                session={wb.session}
-                activeStep={wb.activeStep}
-                fileContent={wb.fileContent}
-                loadingFile={wb.loadingFile}
-                displayedFile={wb.activeFileToDisplay}
-                inspectedLine={wb.inspectedLine}
-                onSelectFile={handleInspectFile}
-                onResetToStepFile={wb.resetInspectedFile}
-                onSelectStep={(index) =>
-                  void wb.selectStep(index, wb.activeFileToDisplay ?? undefined)
-                }
-                onAskSelection={askSelection}
-              />
-            </div>
-
-            <div
-              className="pane-splitter"
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="调整代码窗宽度"
-              aria-valuemin={28}
-              aria-valuemax={68}
-              aria-valuenow={Math.round(split)}
-              tabIndex={0}
-              onPointerDown={(event) => {
-                if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId);
-              }}
-              onPointerMove={(event) => {
-                if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
-                const bounds = event.currentTarget.parentElement?.getBoundingClientRect();
-                if (!bounds) return;
-                const availWidth = chatOpen
-                  ? Math.max(400, bounds.width - chatWidth - 24)
-                  : bounds.width;
-                setSplit(
-                  Math.min(68, Math.max(28, ((event.clientX - bounds.left) / availWidth) * 100))
-                );
-              }}
-              onKeyDown={(event) => {
-                if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-                event.preventDefault();
-                setSplit((width) =>
-                  Math.min(68, Math.max(28, width + (event.key === "ArrowRight" ? 3 : -3)))
-                );
-              }}
-              onDoubleClick={() => setSplit(48)}
-            />
-          </>
-        )}
-
-        <ExplorationPane
-          key={wb.session?.id ?? "idle"}
-          wb={wb}
-          onInspectFile={handleInspectFile}
-          onQuickTask={(task) => void handleSendActorFromOutside(task)}
-          onClearSession={() => void wb.clearSession()}
-          onAskStep={handleAskStep}
+      <main className={`workbench-dock-host${embedParams.isVsCodeEmbed ? " is-embed" : ""}`}>
+        <DockWorkspace
+          layout={layoutCtrl.layout}
+          maximizedPane={layoutCtrl.maximizedPane}
+          renderPane={renderPane}
+          onResizeSplit={layoutCtrl.handleResizeSplit}
+          onMovePane={layoutCtrl.handleMovePane}
+          onActivateTab={layoutCtrl.handleActivateTab}
+          onRemovePane={layoutCtrl.removeDockedPane}
+          onToggleMaximize={layoutCtrl.toggleMaximize}
         />
-
-        {chatOpen && (
-          <>
-            <div
-              className="pane-splitter chat-splitter"
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="调整对话面板宽度"
-              aria-valuemin={280}
-              aria-valuemax={540}
-              aria-valuenow={Math.round(chatWidth)}
-              tabIndex={0}
-              onPointerDown={(event) => {
-                if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId);
-              }}
-              onPointerMove={(event) => {
-                if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
-                const bounds = event.currentTarget.parentElement?.getBoundingClientRect();
-                if (!bounds) return;
-                setChatWidth(
-                  Math.min(540, Math.max(280, Math.round(bounds.right - event.clientX - 12)))
-                );
-              }}
-              onKeyDown={(event) => {
-                if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-                event.preventDefault();
-                setChatWidth((w) =>
-                  Math.min(540, Math.max(280, w + (event.key === "ArrowLeft" ? 24 : -24)))
-                );
-              }}
-              onDoubleClick={() => setChatWidth(360)}
-            />
-
-            <ChatPanel
-              open={chatOpen}
-              mode={chatMode}
-              activeTab={chatTab}
-              focusTrigger={chatFocusTrigger}
-              session={wb.session}
-              activeStep={wb.activeStep}
-              displayedFile={wb.activeFileToDisplay}
-              inspectedLine={wb.inspectedLine}
-              knownFiles={knownFiles}
-              hasGraph={!!wb.graph}
-              actorModelName={wb.config?.actor.model}
-              narratorModelName={
-                wb.config?.narrator.enabled ? wb.config.narrator.model : "即时规则解说"
-              }
-              skills={wb.skills}
-              runningTask={wb.runningTask}
-              sendingActor={wb.sendingActor}
-              sendingNarrator={wb.sendingNarrator}
-              pendingNarratorQuestion={wb.pendingNarratorQuestion}
-              analyzingDossier={wb.analyzingDossier}
-              onChangeMode={setChatMode}
-              onChangeTab={setChatTab}
-              onClose={() => setChatOpen(false)}
-              onSendActor={(msg, reset) => wb.sendActorMessage(msg, runMode, { reset })}
-              onStopActor={wb.stopTask}
-              onSendNarrator={(msg, skillId) => handleSendNarrator(msg, skillId)}
-              onAnalyzeSession={(skillId, forceLlm) => wb.analyzeSession(skillId, forceLlm)}
-              onSelectStep={(idx) => void wb.selectStep(idx)}
-              onInspectFile={handleInspectFile}
-              onResetSession={wb.clearSession}
-            />
-          </>
-        )}
       </main>
 
-      <DshDrawer
-        open={dshOpen}
-        currentSession={wb.session}
-        sessions={wb.dshSessions}
-        loading={wb.loadingDshSessions}
-        savedSessions={wb.savedSessions}
-        loadingSaved={wb.loadingSavedSessions}
-        onClose={() => setDshOpen(false)}
-        onRefresh={wb.fetchDshSessions}
-        onImport={(logPath, liveWatch) => wb.importDsh(logPath, liveWatch)}
-        onRefreshSaved={wb.fetchSavedSessions}
-        onLoadSaved={wb.loadSavedSession}
-        onDeleteSaved={wb.deleteSavedSession}
-      />
-
-      <ConfigDrawer
-        open={configOpen}
-        config={wb.config}
-        dshProviders={wb.dshProviders}
+      <OverlayHost
+        activeDrawer={overlays.activeDrawer}
+        wb={wb}
+        knownFiles={knownFiles}
+        chatMode={chatMode}
+        chatTab={chatTab}
+        chatFocusTrigger={chatFocusTrigger}
         runMode={runMode}
+        actorMaxSteps={actorMaxSteps}
+        isStreaming={isStreaming}
+        onChangeChatMode={setChatMode}
+        onChangeChatTab={setChatTab}
         onChangeRunMode={setRunMode}
-        onClose={() => setConfigOpen(false)}
-        onSave={wb.updateConfig}
+        onChangeActorMaxSteps={setActorMaxSteps}
+        onInspectFile={handleInspectFile}
+        onSendNarrator={handleSendNarrator}
+        onContinueExplore={handleContinueExplore}
+        onFocusStage={handleFocusStage}
+        onAnalyzeStage={handleAnalyzeStage}
+        onForkStep={handleOpenForkModal}
+        onDockFromDrawer={handleDockFromDrawer}
+        onClose={overlays.closeDrawer}
       />
+
+      {forkDraft && wb.session && (
+        <ForkSessionModal
+          open
+          session={wb.session}
+          initialStepIndex={forkDraft.stepIndex}
+          defaultGuidance={forkDraft.defaultGuidance}
+          actorModel={wb.config?.actor.model}
+          defaultRunMode={runMode}
+          defaultMaxSteps={actorMaxSteps}
+          forking={wb.forking}
+          onClose={() => setForkDraft(null)}
+          onSubmit={async (options) => {
+            try {
+              await wb.forkSession(options);
+              setForkDraft(null);
+            } catch {
+              // Error toast handled in useWorkbench
+            }
+          }}
+        />
+      )}
     </div>
-  );
-}
-
-function ExplorationPane({
-  wb,
-  onInspectFile,
-  onQuickTask,
-  onClearSession,
-  onAskStep
-}: {
-  wb: ReturnType<typeof useWorkbench>;
-  onInspectFile: (path: string, line?: number) => void;
-  onQuickTask: (task: string) => void;
-  onClearSession: () => void;
-  onAskStep: () => void;
-}) {
-  const [popover, setPopover] = useState<GuidePopover>("none");
-  const [pinBlast, setPinBlast] = useState(false);
-
-  return (
-    <section className="exploration-pane" aria-label="模型探索路径">
-      <div className="pane-header exploration-header">
-        <div className="exploration-title-group">
-          <Waypoints size={16} />
-          <h1>探索路径</h1>
-        </div>
-        {wb.session?.task && (
-          <span className="exploration-session-task" title={wb.session.task}>
-            {wb.session.task}
-          </span>
-        )}
-      </div>
-      <CodeGraphView
-        graph={wb.graph}
-        session={wb.session}
-        displayedFile={wb.activeFileToDisplay}
-        lastStepFile={wb.lastStepFile}
-        showBlast={pinBlast || popover === "context"}
-        onSelectFile={onInspectFile}
-        onNextStep={wb.nextStep}
-        onQuickTask={onQuickTask}
-        onClearSession={onClearSession}
-      />
-      <GuideDock
-        session={wb.session}
-        activeStep={wb.activeStep}
-        popover={popover}
-        pinBlast={pinBlast}
-        onPrev={wb.prevStep}
-        onNext={wb.nextStep}
-        onSelect={(index) => void wb.selectStep(index)}
-        onToggleLiveFollow={wb.toggleLiveFollow}
-        onSetPopover={setPopover}
-        onTogglePin={() => setPinBlast((value) => !value)}
-        onRenarrate={wb.renarrateStep}
-        onInspectFile={onInspectFile}
-        onAskStep={onAskStep}
-      />
-    </section>
   );
 }

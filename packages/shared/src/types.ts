@@ -24,6 +24,7 @@ export interface SymbolInfo {
   startLine: number;
   endLine: number;
   exported: boolean;
+  signature?: string;
 }
 
 export interface CodeNode {
@@ -46,6 +47,63 @@ export interface CodeEdge {
   source: string;
   target: string;
   kind: "import" | "export" | "require";
+  symbols?: string[];
+}
+
+export interface SymbolReferenceEdge {
+  id: string;
+  sourceFile: string;
+  sourceSymbol?: string;
+  targetFile: string;
+  targetSymbol: string;
+  kind: "call" | "type" | "reference";
+  line: number;
+}
+
+export type ArchitectureLayerId =
+  | "entry"
+  | "ui"
+  | "orchestration"
+  | "domain"
+  | "shared"
+  | "infra";
+
+export interface RepoModuleSummary {
+  id: string;
+  name: string;
+  layer: ArchitectureLayerId;
+  role: string;
+  fileCount: number;
+  entryFiles: string[];
+  hubFiles: string[];
+  keyExports: string[];
+  dependsOn: string[];
+  dependedBy: string[];
+}
+
+export interface RepoFlowStep {
+  fromModule: string;
+  toModule: string;
+  edgeCount: number;
+  sampleSymbols: string[];
+}
+
+export interface RepoBlueprint {
+  overview: string;
+  layers: Array<{
+    id: ArchitectureLayerId;
+    label: string;
+    moduleIds: string[];
+  }>;
+  modules: RepoModuleSummary[];
+  coreHubs: Array<{
+    file: string;
+    moduleId: string;
+    inDegree: number;
+    outDegree: number;
+    topSymbols: string[];
+  }>;
+  moduleFlows: RepoFlowStep[];
 }
 
 export interface CodeModule {
@@ -59,6 +117,15 @@ export interface CodeModule {
   height: number;
 }
 
+export interface CodeGraphCacheStats {
+  mode: "cold" | "warm-hit" | "warm-partial" | "disabled";
+  totalParsedFiles: number;
+  reusedFiles: number;
+  reparsedFiles: number;
+  removedFiles: number;
+  scanDurationMs: number;
+}
+
 export interface CodeGraph {
   repoRoot: string;
   repoName: string;
@@ -69,6 +136,9 @@ export interface CodeGraph {
   edges: CodeEdge[];
   modules: CodeModule[];
   entryPoints: string[];
+  symbolEdges?: SymbolReferenceEdge[];
+  blueprint?: RepoBlueprint;
+  cacheStats?: CodeGraphCacheStats;
 }
 
 export interface BlastRadiusResult {
@@ -118,6 +188,249 @@ export interface DiscoveredFileSignal {
   line?: number;
 }
 
+export interface GroundingIssue {
+  kind: GroundingIssueKind;
+  severity: GroundingSeverity;
+  token: string;
+  detail: string;
+  suggestedFix?: string;
+}
+
+export type GroundingIssueKind =
+  | "invalid_path"
+  | "invalid_symbol"
+  | "line_out_of_bounds"
+  | "invalid_step_ref";
+
+export type GroundingSeverity = "high" | "medium";
+
+export interface GroundingReport {
+  status: "verified" | "repaired" | "flagged";
+  score: number;
+  checkedClaims: number;
+  verifiedClaims: number;
+  repairAttempts: number;
+  issues: GroundingIssue[];
+}
+
+export type TrajectoryAntiPatternKind =
+  | "doom_loop"
+  | "blind_paging"
+  | "unverified_hub_edit"
+  | "tool_error_streak";
+
+export interface TrajectoryAntiPattern {
+  kind: TrajectoryAntiPatternKind;
+  severity: "high" | "medium" | "low";
+  title: string;
+  detail: string;
+  stepIndices: number[];
+  files: string[];
+  recommendation: string;
+}
+
+export interface TrajectoryHealthReport {
+  score: number;
+  duplicateCallCount: number;
+  duplicateCallRatio: number;
+  blindPagingCount: number;
+  unverifiedHubEdits: number;
+  toolErrorCount: number;
+  antiPatterns: TrajectoryAntiPattern[];
+}
+
+export type LlmCallRole =
+  | "actor"
+  | "narrator_step"
+  | "narrator_dossier"
+  | "narrator_chat";
+
+export interface LlmCallTelemetry {
+  id: string;
+  role: LlmCallRole;
+  model: string;
+  apiStyle?: "openai-completions" | "openai-responses";
+  timestamp: string;
+  latencyMs: number;
+  ttftMs?: number;
+  promptTokens: number;
+  cachedTokens: number;
+  completionTokens: number;
+  reasoningTokens: number;
+  retries: number;
+  repairAttempts: number;
+  fallbackUsed: boolean;
+  groundingScore?: number;
+  toolCallCount?: number;
+  cacheHits?: number;
+  loopGuardsTriggered?: number;
+  estimatedCostUsd?: number;
+  cacheSavingsUsd?: number;
+  status: "ok" | "fallback" | "error";
+}
+
+export interface SessionTelemetrySummary {
+  totalCalls: number;
+  callsByRole: Record<LlmCallRole, number>;
+  promptTokens: number;
+  cachedTokens: number;
+  completionTokens: number;
+  reasoningTokens: number;
+  promptCacheHitRatio: number;
+  avgLatencyMs: number;
+  p95LatencyMs: number;
+  avgTtftMs?: number;
+  fallbackCount: number;
+  repairCount: number;
+  avgGroundingScore?: number;
+  toolCacheHits: number;
+  loopGuardsTriggered: number;
+  estimatedCostUsd?: number;
+  cacheSavingsUsd?: number;
+  recentCalls: LlmCallTelemetry[];
+}
+
+export type RepoMemoryKind =
+  | "invariant"
+  | "pitfall"
+  | "hub_role"
+  | "refuted_hypothesis";
+
+export interface RepoMemoryAnchor {
+  file: string;
+  sha256: string;
+  symbols?: string[];
+}
+
+export interface RepoMemoryEntry {
+  id: string;
+  kind: RepoMemoryKind;
+  moduleId?: string;
+  claim: string;
+  detail?: string;
+  anchors: RepoMemoryAnchor[];
+  confidence: number;
+  hitCount: number;
+  sourceSessionId?: string;
+  sourceStepIndex?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RepoMemorySnapshot {
+  version: 1;
+  repoRoot: string;
+  updatedAt: string;
+  entries: RepoMemoryEntry[];
+}
+
+export type RepoMemoryStaleReason = "deleted" | "modified" | "missing_symbol";
+
+export interface RepoMemoryValidationResult {
+  active: RepoMemoryEntry[];
+  stale: Array<{
+    entry: RepoMemoryEntry;
+    reason: RepoMemoryStaleReason;
+    anchorFile: string;
+    detail: string;
+  }>;
+  checkedAt: string;
+}
+
+export type OtelAttributeValue =
+  | { stringValue: string }
+  | { intValue: string }
+  | { doubleValue: number }
+  | { boolValue: boolean }
+  | { arrayValue: { values: OtelAttributeValue[] } };
+
+export interface OtelKeyValue {
+  key: string;
+  value: OtelAttributeValue;
+}
+
+export interface OtelSpanEvent {
+  name: string;
+  timeUnixNano: string;
+  attributes?: OtelKeyValue[];
+}
+
+export interface OtelSpan {
+  traceId: string;
+  spanId: string;
+  parentSpanId?: string;
+  name: string;
+  kind: number;
+  startTimeUnixNano: string;
+  endTimeUnixNano: string;
+  attributes: OtelKeyValue[];
+  events?: OtelSpanEvent[];
+  status: {
+    code: number;
+    message?: string;
+  };
+}
+
+export interface OtelExportTraceServiceRequest {
+  resourceSpans: Array<{
+    resource: {
+      attributes: OtelKeyValue[];
+    };
+    scopeSpans: Array<{
+      scope: {
+        name: string;
+        version: string;
+      };
+      spans: OtelSpan[];
+    }>;
+  }>;
+}
+
+export interface JudgeRubricScore {
+  factuality: number;
+  architecturalDepth: number;
+  actionability: number;
+  overall: number;
+  source: "llm" | "deterministic";
+  model?: string;
+  rationale: string;
+  factualityCappedByAst?: boolean;
+}
+
+export interface ChatToolTrace {
+  id: string;
+  toolName: string;
+  summary: string;
+  argsPreview?: string;
+  durationMs: number;
+  resultPreview?: string;
+  status: "running" | "ok" | "error";
+}
+
+export interface PackedContextFile {
+  file: string;
+  moduleId: string;
+  score: number;
+  reason: string;
+  tokenEstimate: number;
+  symbols: Array<{
+    name: string;
+    kind: SymbolKind;
+    startLine: number;
+    endLine: number;
+    signature?: string;
+  }>;
+}
+
+export interface PackedGraphContext {
+  query: string;
+  budgetTokens: number;
+  usedTokens: number;
+  seedFiles: string[];
+  files: PackedContextFile[];
+  rendered: string;
+}
+
 export interface NarratorNote {
   source: "llm" | "heuristic";
   status: "pending" | "ready" | "error";
@@ -126,11 +439,14 @@ export interface NarratorNote {
   transitionLabel?: string;
   why: string;
   whatFound: string;
+  nextStepUsage?: string;
+  pitfalls?: string[];
   focusHint?: string;
   architectureNote?: string;
   discardedHypothesis?: string;
   socraticQuestion?: string;
   socraticHint?: string;
+  grounding?: GroundingReport;
 }
 
 export interface TourStep {
@@ -155,9 +471,15 @@ export interface TourStep {
   narrator: NarratorNote;
 }
 
+export type AgentSourceId = "dsh" | "claude-code" | "codex" | "gemini-cli";
+
+export type ProviderSourceKind = "dsh" | "codex" | "env" | "preset";
+
 export type TourSourceKind =
   | "dsh-replay"
   | "dsh-live"
+  | "agent-replay"
+  | "agent-live"
   | "open-cot-api"
   | "local-guided";
 
@@ -184,6 +506,8 @@ export interface ChatMessage {
   contextFile?: string;
   reasoning?: string;
   status?: "pending" | "ready" | "error";
+  toolTraces?: ChatToolTrace[];
+  grounding?: GroundingReport;
 }
 
 export interface DissectionSkillSummary {
@@ -195,11 +519,56 @@ export interface DissectionSkillSummary {
   suggestedQuestions: string[];
 }
 
+export type SubGoalStatus = "verified" | "exploring" | "unvisited";
+
+export interface SessionSubGoal {
+  id: string;
+  title: string;
+  status: SubGoalStatus;
+  summary?: string;
+  stepIndices: number[];
+  files: string[];
+  moduleIds?: string[];
+}
+
+export type HypothesisStatus = "confirmed" | "refuted" | "open";
+
+export interface SessionHypothesis {
+  id: string;
+  claim: string;
+  status: HypothesisStatus;
+  evidenceSteps: number[];
+  pivotStep?: number;
+  detail?: string;
+}
+
+export interface SessionCoverageGap {
+  area: string;
+  reason: string;
+  suggestedFiles?: string[];
+}
+
+export interface SessionPivot {
+  stepIndex: number;
+  summary: string;
+  fromHypothesis?: string;
+  toDirection?: string;
+}
+
+export type SessionStageKind = "discover" | "implement" | "verify" | "plan";
+
 export interface SessionPhase {
   title: string;
   startStep: number;
   endStep: number;
   summary: string;
+  stageKind?: SessionStageKind;
+  dominantModule?: string;
+  editCount?: number;
+  keyFiles?: string[];
+  goalId?: string;
+  pivotStepIndices?: number[];
+  keyTakeaway?: string;
 }
 
 export interface SessionDossier {
@@ -214,6 +583,77 @@ export interface SessionDossier {
   phases: SessionPhase[];
   pivots: string[];
   keyFiles: Array<{ file: string; role: string }>;
+  subGoals?: SessionSubGoal[];
+  hypotheses?: SessionHypothesis[];
+  coverageGaps?: SessionCoverageGap[];
+  structuredPivots?: SessionPivot[];
+  coverageStats?: {
+    visitedModules: string[];
+    totalModules: number;
+    visitedFiles: number;
+  };
+  diagnostics?: TrajectoryHealthReport;
+  grounding?: GroundingReport;
+}
+
+export interface SessionForkOrigin {
+  parentSessionId: string;
+  parentTitle: string;
+  forkedFromStepIndex: number;
+  parentTotalSteps: number;
+  guidance?: string;
+  overrideModel?: string;
+  overrideReasoningEffort?: ReasoningEffort;
+  createdAt: string;
+}
+
+export interface TrajectoryBranchMetrics {
+  sessionId: string;
+  title: string;
+  actorModel?: string;
+  totalSteps: number;
+  postForkSteps: number;
+  uniqueFiles: number;
+  uniqueModules: number;
+  healthScore: number;
+  antiPatternCount: number;
+  antiPatternKinds: TrajectoryAntiPatternKind[];
+  duplicateCallCount: number;
+  toolErrorCount: number;
+  promptTokens: number;
+  cachedTokens: number;
+  completionTokens: number;
+  promptCacheHitRatio: number;
+  avgGroundingScore?: number;
+}
+
+export interface TrajectoryDiffReport {
+  baselineSessionId: string;
+  candidateSessionId: string;
+  divergenceStepIndex: number;
+  sharedPrefixSteps: number;
+  baseline: TrajectoryBranchMetrics;
+  candidate: TrajectoryBranchMetrics;
+  deltas: {
+    stepsDelta: number;
+    postForkStepsDelta: number;
+    healthScoreDelta: number;
+    antiPatternDelta: number;
+    duplicateCallDelta: number;
+    promptTokensDelta: number;
+    completionTokensDelta: number;
+    uniqueFilesDelta: number;
+    uniqueModulesDelta: number;
+  };
+  onlyInBaselineFiles: string[];
+  onlyInCandidateFiles: string[];
+  sharedFiles: string[];
+  onlyInBaselineModules: string[];
+  onlyInCandidateModules: string[];
+  resolvedAntiPatterns: TrajectoryAntiPatternKind[];
+  introducedAntiPatterns: TrajectoryAntiPatternKind[];
+  verdict: "improved" | "regressed" | "tradeoff" | "equivalent";
+  summary: string;
 }
 
 export interface TourSession {
@@ -221,6 +661,7 @@ export interface TourSession {
   title: string;
   task: string;
   sourceKind: TourSourceKind;
+  agentSource?: AgentSourceId;
   repoRoot: string;
   actorModel?: string;
   narratorModel?: string;
@@ -233,7 +674,9 @@ export interface TourSession {
   dshLogPath?: string;
   error?: string;
   activeSkillId?: string;
+  forkOrigin?: SessionForkOrigin;
   dossier?: SessionDossier;
+  telemetry?: SessionTelemetrySummary;
   actorMessages?: ChatMessage[];
   narratorMessages?: ChatMessage[];
 }
@@ -244,11 +687,13 @@ export interface SavedSessionSummary {
   task: string;
   repoRoot: string;
   sourceKind: TourSourceKind;
+  agentSource?: AgentSourceId;
   status: TourSessionStatus;
   actorModel?: string;
   stepCount: number;
   createdAt: string;
   updatedAt: string;
+  forkOrigin?: SessionForkOrigin;
 }
 
 export type ReasoningEffort =
@@ -275,8 +720,12 @@ export interface DshProviderPreset {
   apiKeyEnv: string;
   hasCredential: boolean;
   hasCustomHeaders: boolean;
+  sourceKind?: ProviderSourceKind;
+  sourceLabel?: string;
   models: DshModelOption[];
 }
+
+export type ModelProviderPreset = DshProviderPreset;
 
 export interface ModelEndpointConfig {
   source: "dsh" | "manual";
@@ -316,6 +765,7 @@ export interface DualModelConfigSummary {
 }
 
 export interface DshSessionSummary {
+  agent?: AgentSourceId;
   sessionId: string;
   logPath: string;
   title: string;
@@ -325,6 +775,8 @@ export interface DshSessionSummary {
   updatedAt: string;
   stepCountHint?: number;
 }
+
+export type AgentSessionSummary = DshSessionSummary;
 
 export interface ClientsStatus {
   web: number;
@@ -382,6 +834,11 @@ export type ServerWsEvent =
       activeStepIndex: number;
     }
   | {
+      type: "steps.batch";
+      steps: TourStep[];
+      activeStepIndex: number;
+    }
+  | {
       type: "step.narrated";
       stepIndex: number;
       narrator: NarratorNote;
@@ -415,6 +872,16 @@ export type ServerWsEvent =
   | {
       type: "session.dossier";
       dossier: SessionDossier;
+    }
+  | {
+      type: "session.telemetry";
+      telemetry: SessionTelemetrySummary;
+    }
+  | {
+      type: "chat.tool";
+      channel: ChatChannel;
+      messageId: string;
+      trace: ChatToolTrace;
     }
   | {
       type: "editor.focus";

@@ -59,7 +59,8 @@ const SCANNER_SKIPPED_EXTENSIONS = new Set([".svg", ".map", ".lock"]);
 const MANIFEST = /(?:^|\/)(?:package\.json|go\.mod|[tj]sconfig[^/]*\.json)$/;
 
 const MAX_FILE_BYTES = 512 * 1024;
-const DEFAULT_MAX_FILES = 300;
+const DEFAULT_MAX_FILES = 500;
+const MAX_README_CHARS = 4096;
 
 export interface ScannedFile {
   relPath: string;
@@ -69,6 +70,19 @@ export interface ScannedFile {
   lineCount: number;
   depth: number;
   priority: number;
+  mtimeMs?: number;
+  size?: number;
+  ino?: number;
+  statReused?: boolean;
+}
+
+export interface ScanOptions {
+  maxFiles?: number;
+  canReuseFile?: (
+    relPath: string,
+    language: LanguageKind,
+    stat: { mtimeMs: number; size: number; ino: number }
+  ) => { lineCount: number } | null;
 }
 
 export interface ScanResult {
@@ -77,6 +91,7 @@ export interface ScanResult {
   truncated: boolean;
   files: ScannedFile[];
   manifests: ScannedFile[];
+  readme?: string;
 }
 
 export function detectLanguage(relPath: string): LanguageKind {
@@ -166,10 +181,29 @@ interface CandidateFile {
 
 export async function scanRepositoryFiles(
   repoRoot: string,
-  maxFiles = DEFAULT_MAX_FILES
+  maxFilesOrOptions: number | ScanOptions = DEFAULT_MAX_FILES
 ): Promise<ScanResult> {
+  const maxFiles =
+    typeof maxFilesOrOptions === "number"
+      ? maxFilesOrOptions
+      : (maxFilesOrOptions.maxFiles ?? DEFAULT_MAX_FILES);
+  const canReuseFile =
+    typeof maxFilesOrOptions === "object" && maxFilesOrOptions !== null
+      ? maxFilesOrOptions.canReuseFile
+      : undefined;
+
   const candidates: CandidateFile[] = [];
+  const rootReadmes: Array<{ absPath: string; relPath: string; rank: number }> = [];
   repoRoot = await realpath(repoRoot);
+
+  function readmeRank(name: string): number {
+    const lower = name.toLowerCase();
+    if (lower === "readme.md") return 0;
+    if (lower === "readme.mdx") return 1;
+    if (lower === "readme") return 2;
+    if (lower === "readme.txt") return 3;
+    return -1;
+  }
 
   async function walk(dir: string, depth: number): Promise<void> {
     let entries;
@@ -201,6 +235,12 @@ export async function scanRepositoryFiles(
       }
 
       const relPath = toPosixPath(relative(repoRoot, absPath));
+      if (depth === 0) {
+        const rank = readmeRank(entry.name);
+        if (rank >= 0) {
+          rootReadmes.push({ absPath, relPath, rank });
+        }
+      }
       const language = detectLanguage(relPath);
       if (!isSourceLanguage(language) && !MANIFEST.test(relPath) && language !== "markdown") {
         continue;
@@ -225,23 +265,49 @@ export async function scanRepositoryFiles(
 
   const files: ScannedFile[] = [];
   const manifests: ScannedFile[] = [];
+  const readByPath = new Map<string, string>();
+  const rootReadmePaths = new Set(rootReadmes.map((item) => item.relPath));
   for (const candidate of selected) {
     const manifest = MANIFEST.test(candidate.relPath);
+    const isRootReadme = rootReadmePaths.has(candidate.relPath);
     if (files.length >= limit && !manifest) continue;
     try {
       const info = await lstat(candidate.absPath);
       if (!info.isFile() || info.size > MAX_FILE_BYTES) {
         continue;
       }
+      if (!manifest && !isRootReadme && canReuseFile && files.length < limit) {
+        const reused = canReuseFile(candidate.relPath, candidate.language, {
+          mtimeMs: info.mtimeMs,
+          size: info.size,
+          ino: info.ino
+        });
+        if (reused) {
+          files.push({
+            ...candidate,
+            content: "",
+            lineCount: reused.lineCount,
+            mtimeMs: info.mtimeMs,
+            size: info.size,
+            ino: info.ino,
+            statReused: true
+          });
+          continue;
+        }
+      }
       const content = await readFile(candidate.absPath, "utf8");
       if (content.includes("\u0000")) {
         continue;
       }
+      readByPath.set(candidate.relPath, content);
       const lineCount = content.length === 0 ? 0 : content.split(/\r?\n/).length;
-      const file = {
+      const file: ScannedFile = {
         ...candidate,
         content,
-        lineCount
+        lineCount,
+        mtimeMs: info.mtimeMs,
+        size: info.size,
+        ino: info.ino
       };
       if (manifest) manifests.push(file);
       if (files.length < limit) files.push(file);
@@ -250,11 +316,32 @@ export async function scanRepositoryFiles(
     }
   }
 
+  let readme: string | undefined;
+  rootReadmes.sort((a, b) => a.rank - b.rank || a.relPath.localeCompare(b.relPath));
+  for (const item of rootReadmes) {
+    const cached = readByPath.get(item.relPath);
+    if (cached !== undefined) {
+      readme = cached.slice(0, MAX_README_CHARS);
+      break;
+    }
+    try {
+      const info = await lstat(item.absPath);
+      if (!info.isFile() || info.size > MAX_FILE_BYTES) continue;
+      const content = await readFile(item.absPath, "utf8");
+      if (content.includes("\u0000")) continue;
+      readme = content.slice(0, MAX_README_CHARS);
+      break;
+    } catch {
+      // Ignore unreadable README
+    }
+  }
+
   return {
     repoRoot,
     totalFiles,
     truncated,
     files,
-    manifests
+    manifests,
+    ...(readme !== undefined ? { readme } : {})
   };
 }

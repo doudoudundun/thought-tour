@@ -18,6 +18,18 @@
         "title": "ThoughtTour: 打开右侧导读工作台 (Open Workbench)"
       },
       {
+        "command": "thoughtTour.importLogs",
+        "title": "ThoughtTour: 导入本地 Agent 日志 (Import Agent Logs)"
+      },
+      {
+        "command": "thoughtTour.openConfig",
+        "title": "ThoughtTour: 模型与资源设置 (Model & Resource Settings)"
+      },
+      {
+        "command": "thoughtTour.restartServer",
+        "title": "ThoughtTour: 重启本地服务 (Restart Local Server)"
+      },
+      {
         "command": "thoughtTour.askSelection",
         "title": "ThoughtTour: 问拆解助手这段代码 (Ask Narrator)"
       },
@@ -85,13 +97,18 @@
         "thoughtTour.serverCliPath": {
           "type": "string",
           "default": "",
-          "description": "Optional path to the built ThoughtTour apps/server/dist/cli.js."
+          "description": "Optional path to an external ThoughtTour server CLI entrypoint (overrides the bundled server)."
+        },
+        "thoughtTour.nodePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Node.js executable path used to spawn the local ThoughtTour server."
         }
       }
     }
   },
   "scripts": {
-    "build": "esbuild src/extension.ts --bundle --platform=node --format=cjs --external:vscode --outfile=dist/extension.js",
+    "build": "node scripts/build-bundle.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "package:vsix": "pnpm build && node scripts/package-vsix.mjs"
   },

@@ -1,27 +1,55 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   Brain,
-  Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
-  Copy,
-  Download,
+  ChevronUp,
   Eye,
   FileCode2,
   Flame,
-  HelpCircle,
+  GitBranch,
   MessageSquare,
   Pause,
   PencilLine,
   Play,
   Radio,
+  RefreshCw,
   Search,
-  Sparkles,
-  Terminal,
-  X
+  Terminal
 } from "lucide-react";
-import type { StepActionKind, TourSession, TourStep } from "@thought-tour/shared";
-import { downloadTourMarkdown } from "../lib/exportTour.js";
+import type {
+  CodeGraph,
+  FileContentResponse,
+  SessionPhase,
+  StepActionKind,
+  TourSession,
+  TourStep
+} from "@thought-tour/shared";
+import { GuidePopovers, type GuidePopover } from "../features/guide/GuidePopovers.js";
+import { GuideStepBody } from "../features/guide/GuideStepBody.js";
+import {
+  buildStageModel,
+  cleanStepTitle,
+  STEP_RENDER_BATCH,
+  type StepFilterKind
+} from "../features/guide/guideStageModel.js";
+import {
+  analyzeStepContractBridge,
+  buildFallbackNextStepUsage,
+  computeImportantFileMap,
+  extractStepEvidence,
+  extractStepPitfalls,
+  formatScannablePoints,
+  formatStepAction,
+  getHighlightedStepFiles,
+  getPriorStepAnchor,
+  parseGlobFiles,
+  tokenizeRichHighlights,
+  type CodeHoverTarget
+} from "../lib/stepPresentation.js";
+
+export type { GuidePopover } from "../features/guide/GuidePopovers.js";
 
 const AUTOPLAY_SPEEDS = [
   { label: "2s", ms: 2000 },
@@ -30,10 +58,24 @@ const AUTOPLAY_SPEEDS = [
 ] as const;
 
 interface GuideDockProps {
+  graph?: CodeGraph | null;
+  knownFiles?: Set<string> | string[];
+  displayedFile?: string | null;
+  fileContent?: FileContentResponse | null;
+  activeHoverTarget?: CodeHoverTarget | null;
   session: TourSession | null;
   activeStep: TourStep | null;
   popover: GuidePopover;
   pinBlast: boolean;
+  collapsed?: boolean;
+  docked?: boolean;
+  isVsCodeEmbed?: boolean;
+  hasToolResult?: boolean;
+  toolResultOpen?: boolean;
+  customHeightPx?: number | null;
+  onToggleCollapse?: () => void;
+  onToggleToolResult?: () => void;
+  onOpenIntentOverlay?: () => void;
   onPrev: () => void;
   onNext: () => void;
   onSelect: (index: number) => void;
@@ -42,16 +84,15 @@ interface GuideDockProps {
   onTogglePin: () => void;
   onRenarrate: (stepIndex: number) => Promise<void>;
   onInspectFile: (relPath: string, line?: number) => void;
+  onHoverTarget?: (target: CodeHoverTarget | null) => void;
+  onPinTarget?: (target: CodeHoverTarget) => void;
   onAskStep?: () => void;
+  onForkStep?: (stepIndex: number) => void;
+  onFocusStage?: (phase: SessionPhase) => void;
+  onAnalyzeStage?: (phase: SessionPhase) => void;
 }
 
-export type GuidePopover = "none" | "steps" | "context" | "cot";
-
-function stepTitle(step: TourStep) {
-  return step.narrator.title.replace(/^步骤\s*\d+\s*[:：]\s*/, "") || step.toolSummary;
-}
-
-function ActionIcon({ kind }: { kind: StepActionKind }) {
+function renderActionIcon(kind: StepActionKind) {
   switch (kind) {
     case "grep":
     case "glob":
@@ -71,17 +112,25 @@ function ActionIcon({ kind }: { kind: StepActionKind }) {
   }
 }
 
-function fileBasename(relPath?: string): string {
-  if (!relPath) return "";
-  const idx = relPath.lastIndexOf("/");
-  return idx >= 0 ? relPath.slice(idx + 1) : relPath;
-}
-
 export function GuideDock({
+  graph = null,
+  knownFiles,
+  displayedFile = null,
+  fileContent = null,
+  activeHoverTarget = null,
   session,
   activeStep,
   popover,
   pinBlast,
+  collapsed = false,
+  docked = false,
+  isVsCodeEmbed = false,
+  hasToolResult = false,
+  toolResultOpen = false,
+  customHeightPx = null,
+  onToggleCollapse,
+  onToggleToolResult,
+  onOpenIntentOverlay,
   onPrev,
   onNext,
   onSelect,
@@ -90,12 +139,24 @@ export function GuideDock({
   onTogglePin,
   onRenarrate,
   onInspectFile,
-  onAskStep
+  onHoverTarget,
+  onPinTarget,
+  onAskStep,
+  onForkStep,
+  onFocusStage,
+  onAnalyzeStage
 }: GuideDockProps) {
   const [renarrating, setRenarrating] = useState(false);
   const [copiedStep, setCopiedStep] = useState<string | null>(null);
   const [autoPlaying, setAutoPlaying] = useState(false);
   const [speedIndex, setSpeedIndex] = useState(1);
+  const [whyExpanded, setWhyExpanded] = useState(false);
+  const [rawOpen, setRawOpen] = useState(false);
+  const [stepsFilter, setStepsFilter] = useState<StepFilterKind>("all");
+  const [stepsQuery, setStepsQuery] = useState("");
+  const [phaseExpandOverride, setPhaseExpandOverride] = useState<Record<number, boolean>>({});
+  const [expandedLimitByPhase, setExpandedLimitByPhase] = useState<Record<number, number>>({});
+  const [flatLimit, setFlatLimit] = useState(STEP_RENDER_BATCH);
 
   const steps = session?.steps ?? [];
   const activeIndex = session?.activeStepIndex ?? 0;
@@ -107,6 +168,9 @@ export function GuideDock({
     activeIndex < prevIndexRef.current ? "backward" : "forward";
   const onNextRef = useRef(onNext);
   onNextRef.current = onNext;
+  const hoverTimerRef = useRef<number | null>(null);
+  const onHoverTargetRef = useRef(onHoverTarget);
+  onHoverTargetRef.current = onHoverTarget;
 
   useEffect(() => {
     prevIndexRef.current = activeIndex;
@@ -114,7 +178,60 @@ export function GuideDock({
 
   useEffect(() => {
     setAutoPlaying(false);
+    setStepsFilter("all");
+    setStepsQuery("");
+    setPhaseExpandOverride({});
+    setExpandedLimitByPhase({});
+    setFlatLimit(STEP_RENDER_BATCH);
   }, [session?.id]);
+
+  useEffect(() => {
+    setExpandedLimitByPhase({});
+    setFlatLimit(STEP_RENDER_BATCH);
+  }, [stepsFilter, stepsQuery]);
+
+  const stageModel = useMemo(
+    () => buildStageModel(session, activeIndex),
+    [activeIndex, session]
+  );
+
+  useEffect(() => {
+    setWhyExpanded(false);
+    setRawOpen(false);
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    onHoverTargetRef.current?.(null);
+  }, [activeStep?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (hoverTimerRef.current !== null) {
+        window.clearTimeout(hoverTimerRef.current);
+        hoverTimerRef.current = null;
+      }
+      onHoverTargetRef.current?.(null);
+    };
+  }, []);
+
+  const scheduleHover = useCallback((target: CodeHoverTarget) => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+    }
+    hoverTimerRef.current = window.setTimeout(() => {
+      hoverTimerRef.current = null;
+      onHoverTargetRef.current?.(target);
+    }, 55);
+  }, []);
+
+  const clearHover = useCallback(() => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    onHoverTargetRef.current?.(null);
+  }, []);
 
   useEffect(() => {
     if (!autoPlaying) return;
@@ -212,298 +329,230 @@ export function GuideDock({
     }
   };
 
-  if (!activeStep) return null;
+  const evidence = useMemo(
+    () => (activeStep ? extractStepEvidence(activeStep) : null),
+    [activeStep]
+  );
+
+  const globFileList = useMemo(() => {
+    if (!activeStep || activeStep.actionKind !== "glob") return [];
+    const parsed = parseGlobFiles(activeStep.toolOutputPreview);
+    return parsed.length > 0 ? parsed : [...new Set(activeStep.targetFiles.filter(Boolean))];
+  }, [activeStep]);
+
+  const candidateFiles = useMemo(() => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const add = (path?: string) => {
+      if (!path || seen.has(path)) return;
+      seen.add(path);
+      out.push(path);
+    };
+    if (knownFiles) {
+      for (const path of knownFiles) add(path);
+    }
+    for (const node of graph?.nodes ?? []) add(node.id);
+    for (const path of globFileList) add(path);
+    if (activeStep) {
+      add(activeStep.primaryFile);
+      for (const path of activeStep.targetFiles) add(path);
+      for (const hit of activeStep.searchHits ?? []) add(hit.file);
+      for (const sig of activeStep.discoveredFiles ?? []) add(sig.file);
+    }
+    return out;
+  }, [activeStep, globFileList, graph?.nodes, knownFiles]);
+
+  const importantMap = useMemo(
+    () => computeImportantFileMap(session, activeStep, graph ?? null, candidateFiles),
+    [activeStep, candidateFiles, graph, session]
+  );
+
+  const strongHighlightFiles = useMemo(
+    () =>
+      getHighlightedStepFiles(session, activeStep, graph ?? null, candidateFiles, 12)
+        .filter((item) => item.tier !== "entry")
+        .slice(0, 4),
+    [activeStep, candidateFiles, graph, session]
+  );
+
+  const richTargetFile = activeStep?.primaryFile ?? displayedFile ?? null;
+  const richFileContent =
+    richTargetFile && richTargetFile === displayedFile ? fileContent?.content ?? null : null;
+
+  const richOptions = useMemo(
+    () => ({
+      candidateFiles,
+      targetFile: richTargetFile,
+      graph: graph ?? null,
+      fileContent: richFileContent,
+      focusRange: activeStep?.focusRange
+    }),
+    [activeStep?.focusRange, candidateFiles, graph, richFileContent, richTargetFile]
+  );
+
+  const resultBlocks = useMemo(
+    () => (evidence ? formatScannablePoints(evidence.resultText) : { points: [] }),
+    [evidence]
+  );
+
+  const contractBridge = useMemo(
+    () => analyzeStepContractBridge(session, activeStep, graph ?? null),
+    [activeStep, graph, session]
+  );
+
+  const handoffText = useMemo(() => {
+    if (!activeStep) return undefined;
+    return (
+      activeStep.narrator.nextStepUsage?.trim() ||
+      buildFallbackNextStepUsage(contractBridge, activeStep)
+    );
+  }, [activeStep, contractBridge]);
+
+  const handoffBlocks = useMemo(
+    () => (handoffText ? formatScannablePoints(handoffText) : { points: [] }),
+    [handoffText]
+  );
+
+  const pitfalls = useMemo(
+    () => (activeStep ? extractStepPitfalls(activeStep, graph ?? null, contractBridge) : []),
+    [activeStep, contractBridge, graph]
+  );
+
+  const isHoveredTarget = useCallback(
+    (target?: CodeHoverTarget) =>
+      Boolean(
+        activeHoverTarget &&
+          target &&
+          activeHoverTarget.file === target.file &&
+          activeHoverTarget.line === target.line &&
+          activeHoverTarget.term === target.term
+      ),
+    [activeHoverTarget]
+  );
+
+  const renderRichText = useCallback(
+    (text: string, keyPrefix: string) => {
+      const segments = tokenizeRichHighlights(text, richOptions);
+      return segments.map((seg, segIdx) => {
+        if (seg.file) {
+          return (
+            <button
+              key={`${keyPrefix}:${segIdx}:${seg.file}`}
+              type="button"
+              className="guide-inline-file"
+              onClick={() => onInspectFile(seg.file!)}
+              title={`在代码区打开 ${seg.file}`}
+            >
+              {seg.text}
+            </button>
+          );
+        }
+        if (seg.hoverTarget) {
+          const target = seg.hoverTarget;
+          const hovered = isHoveredTarget(target);
+          return (
+            <button
+              key={`${keyPrefix}:${segIdx}:${target.term}:${target.line}`}
+              type="button"
+              className={`guide-inline-token is-${seg.kind ?? "field"}${
+                hovered ? " is-hovered" : ""
+              }`}
+              onMouseEnter={() => scheduleHover(target)}
+              onMouseLeave={clearHover}
+              onFocus={() => scheduleHover(target)}
+              onBlur={clearHover}
+              onClick={() => {
+                clearHover();
+                if (onPinTarget) onPinTarget(target);
+                else onInspectFile(target.file, target.line);
+              }}
+              title={`悬停定位并高亮 ${target.file}:${target.line}（${target.term}），点击锁定`}
+            >
+              {seg.text}
+            </button>
+          );
+        }
+        return <span key={`${keyPrefix}:${segIdx}`}>{seg.text}</span>;
+      });
+    },
+    [clearHover, isHoveredTarget, onInspectFile, onPinTarget, richOptions, scheduleHover]
+  );
+
+  if (!activeStep || !evidence) return null;
 
   const blastCount = activeStep.blastRadiusFiles.length;
   const hitCount = activeStep.searchHits?.length ?? 0;
   const copiedCot = copiedStep === activeStep.id;
+  const action = formatStepAction(activeStep);
+  const priorAnchor = getPriorStepAnchor(session, activeIndex);
+  const whyText = activeStep.narrator.why.trim();
+  const isContinuationWhy = activeIndex > 0 && whyText.length > 96;
+  const isBucketedGlob = activeStep.actionKind === "glob" && globFileList.length > 6;
+  const hideSinglePrimaryChip =
+    activeStep.actionKind === "read" &&
+    evidence.overflowCount === 0 &&
+    evidence.chips.length === 1 &&
+    evidence.chips[0]?.file === activeStep.primaryFile;
+  const showEvidenceChips =
+    !hideSinglePrimaryChip &&
+    ((isBucketedGlob && strongHighlightFiles.length > 0) || evidence.chips.length > 0);
+  const hasContextCard =
+    hitCount > 0 ||
+    Boolean(activeStep.narrator.architectureNote) ||
+    blastCount > 0 ||
+    Boolean(activeStep.narrator.discardedHypothesis) ||
+    Boolean(activeStep.narrator.socraticQuestion);
+  const contextCount = hitCount + blastCount;
+
+  const activeStage =
+    stageModel.activePhaseIdx >= 0 ? stageModel.phases[stageModel.activePhaseIdx] : undefined;
+  const activeStageHasPivot = (activeStage?.pivotStepIndices?.length ?? 0) > 0;
 
   return (
-    <div className="guide-dock-wrap" aria-label="步骤解说引导">
-      {popover !== "none" && (
-        <div className="guide-popover" role="dialog" aria-label={popover === "steps" ? "步骤列表" : popover === "context" ? "线索与影响" : "原始思考"}>
-          {popover === "steps" && (
-            <>
-              <div className="guide-popover-head">
-                <span>全部思考步骤 ({steps.length})</span>
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  {session && (
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => downloadTourMarkdown(session)}
-                      title="导出当前完整导览报告 (.md)"
-                    >
-                      <Download size={12} />
-                      <span>导出 .md</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn-icon"
-                    onClick={closePopover}
-                    aria-label="关闭"
-                  >
-                    <X size={13} />
-                  </button>
-                </div>
-              </div>
-              <div className="guide-step-list">
-                {steps.map((step, idx) => {
-                  return (
-                    <button
-                      key={step.id}
-                      type="button"
-                      className={`guide-step-row ${idx === activeIndex ? "active" : ""}`}
-                      aria-current={idx === activeIndex ? "step" : undefined}
-                      onClick={() => {
-                        setAutoPlaying(false);
-                        onSelect(idx);
-                        closePopover();
-                      }}
-                    >
-                      <span className="input-mono" style={{ fontSize: 11, opacity: 0.7 }}>
-                        #{idx + 1}
-                      </span>
-                      <ActionIcon kind={step.actionKind} />
-                      <span
-                        style={{
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                          flex: 1
-                        }}
-                      >
-                        {stepTitle(step)}
-                      </span>
-                      {step.primaryFile && (
-                        <span
-                          className="input-mono"
-                          style={{ fontSize: 10.5, color: "var(--text-dim)" }}
-                        >
-                          {fileBasename(step.primaryFile)}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            </>
-          )}
-
-          {popover === "context" && (
-            <>
-              <div className="guide-popover-head">
-                <span>线索与影响</span>
-                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                  {(blastCount > 0 || pinBlast) && (
-                    <button
-                      type="button"
-                      className={`guide-chip-btn ${pinBlast ? "active" : ""}`}
-                      onClick={onTogglePin}
-                      aria-pressed={pinBlast}
-                      title="关闭浮层后保留探索图中的影响范围"
-                    >
-                      <Flame size={11} />
-                      {pinBlast ? "取消固定" : "固定到图上"}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn-icon"
-                    onClick={closePopover}
-                    aria-label="关闭"
-                  >
-                    <X size={13} />
-                  </button>
-                </div>
-              </div>
-
-              <div className="info-card">
-                <div className="info-card-title">
-                  <span>做了什么 & 发现</span>
-                  <span className="input-mono" style={{ fontSize: 10.5 }}>
-                    {activeStep.toolName || activeStep.actionKind}
-                  </span>
-                </div>
-                <div style={{ fontSize: 12, color: "var(--text)" }}>
-                  {activeStep.narrator.whatFound}
-                </div>
-                {hitCount > 0 && (
-                  <div className="chip-list">
-                    {activeStep.searchHits!.map((hit, i) => (
-                      <button
-                        key={`${i}:${hit.file}:${hit.line ?? ""}`}
-                        type="button"
-                        className="file-chip file-chip-teal"
-                        onClick={() => {
-                          onInspectFile(hit.file, hit.line);
-                          closePopover();
-                        }}
-                        title={hit.preview || hit.file}
-                      >
-                        <Search size={10} style={{ marginRight: 4, verticalAlign: "-1px" }} />
-                        {hit.file}
-                        {hit.line ? `:${hit.line}` : ""}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {(activeStep.narrator.architectureNote || blastCount > 0) && (
-                <div className="info-card">
-                  <div className="info-card-title">
-                    <span>架构位置 & 下游影响面 (Blast Radius)</span>
-                    <Flame size={12} style={{ color: "var(--amber)" }} />
-                  </div>
-                  {activeStep.narrator.architectureNote && (
-                    <div style={{ fontSize: 12, color: "var(--text)" }}>
-                      {activeStep.narrator.architectureNote}
-                    </div>
-                  )}
-                  {blastCount > 0 && (
-                    <div className="chip-list">
-                      {activeStep.blastRadiusFiles.map((f) => (
-                        <button
-                          key={f}
-                          type="button"
-                          className="file-chip file-chip-amber"
-                          onClick={() => {
-                            onInspectFile(f);
-                            closePopover();
-                          }}
-                        >
-                          {f}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {activeStep.narrator.discardedHypothesis && (
-                <div className="info-card">
-                  <div className="info-card-title">
-                    <span>排除的思路</span>
-                  </div>
-                  <div style={{ fontSize: 12, color: "var(--amber)" }}>
-                    {activeStep.narrator.discardedHypothesis}
-                  </div>
-                </div>
-              )}
-
-              {activeStep.narrator.socraticQuestion && (
-                <details className="fold-card">
-                  <summary>
-                    <HelpCircle
-                      size={12}
-                      style={{ color: "var(--violet)", marginRight: 5, verticalAlign: "-2px" }}
-                    />
-                    小自测：{activeStep.narrator.socraticQuestion}
-                  </summary>
-                  <div
-                    style={{
-                      marginTop: 6,
-                      fontSize: 12,
-                      color: "var(--text-muted)",
-                      lineHeight: 1.5
-                    }}
-                  >
-                    {activeStep.narrator.socraticHint ||
-                      "先结合右侧探索图连线猜一步，再点击「下一步」对照模型真实路线。"}
-                  </div>
-                </details>
-              )}
-            </>
-          )}
-
-          {popover === "cot" && (
-            <>
-              <div className="guide-popover-head">
-                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                  <Sparkles size={13} style={{ color: "var(--accent)" }} />
-                  <span>
-                    {activeStep.narrator.source === "llm"
-                      ? `插件精讲 · ${activeStep.narrator.model || "LLM"}`
-                      : activeStep.narrator.status === "pending"
-                        ? "插件精讲生成中…"
-                        : "即时规则解说"}
-                  </span>
-                </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={renarrating}
-                    onClick={() => void handleRenarrate()}
-                  >
-                    {renarrating ? "精讲中…" : "重新精讲"}
-                  </button>
-                  {(activeStep.rawReasoning || activeStep.toolOutputPreview) && (
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => void handleCopyCot()}
-                    >
-                      {copiedCot ? <Check size={12} /> : <Copy size={12} />}
-                      {copiedCot ? "已复制" : "复制"}
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    className="btn-icon"
-                    onClick={closePopover}
-                    aria-label="关闭"
-                  >
-                    <X size={13} />
-                  </button>
-                </div>
-              </div>
-
-              {activeStep.rawReasoning ? (
-                <pre className="cot-body">{activeStep.rawReasoning}</pre>
-              ) : (
-                <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                  该步骤未附带额外原始思维链文本（纯工具或摘要节点）。
-                </div>
-              )}
-
-              {activeStep.toolOutputPreview && (
-                <details className="fold-card">
-                  <summary>查看工具原始返回片段</summary>
-                  <pre className="cot-body">{activeStep.toolOutputPreview}</pre>
-                </details>
-              )}
-            </>
-          )}
-        </div>
-      )}
-
-      <section className="guide-card" aria-label="当前步骤精讲卡片">
-        {steps.length > 0 && (
+    <div className={`guide-dock-wrap${docked ? " is-docked" : ""}`} aria-label="步骤解说引导">
+      <section
+        className={`guide-card${collapsed ? " is-collapsed" : ""}${
+          docked ? " is-docked" : ""
+        }${customHeightPx && !collapsed && !docked ? " has-custom-height" : ""}`}
+        style={
+          customHeightPx && !collapsed && !docked
+            ? ({ "--guide-height": `${customHeightPx}px` } as CSSProperties)
+            : undefined
+        }
+        aria-label="当前步骤精讲卡片"
+      >
+        {stageModel.scrubberItems.length > 0 && (
           <div className="guide-progress-strip" aria-label="步骤进度条">
-            {steps.map((s, idx) => {
-              const isAutoSeg = autoPlaying && idx === activeIndex && idx < steps.length - 1;
+            {stageModel.scrubberItems.map((seg) => {
+              const isActiveSeg = activeIndex >= seg.start && activeIndex <= seg.end;
+              const isVisitedSeg = activeIndex > seg.end;
+              const isAutoSeg = autoPlaying && isActiveSeg && activeIndex < steps.length - 1;
+              const repStep = steps[seg.targetIdx];
+              const tip =
+                seg.end > seg.start
+                  ? `#${seg.start + 1}–#${seg.end + 1} · ${repStep?.narrator?.title || repStep?.toolSummary || ""}`
+                  : `#${seg.start + 1} ${repStep?.narrator?.title || repStep?.toolSummary || ""}`;
               return (
                 <button
-                  key={isAutoSeg ? `${s.id}-auto-${speed.ms}` : s.id}
+                  key={isAutoSeg ? `${seg.id}-auto-${speed.ms}` : seg.id}
                   type="button"
                   style={
                     isAutoSeg
                       ? ({ "--autoplay-ms": `${speed.ms}ms` } as CSSProperties)
                       : undefined
                   }
-                  className={`guide-progress-seg ${
-                    idx === activeIndex ? "active" : idx < activeIndex ? "visited" : ""
-                  }${isAutoSeg ? " is-autoplay" : ""}`}
+                  className={`guide-progress-seg${
+                    isActiveSeg ? " active" : isVisitedSeg ? " visited" : ""
+                  }${isAutoSeg ? " is-autoplay" : ""}${
+                    seg.phaseBoundary ? " is-phase-boundary" : ""
+                  }${seg.hasPivot ? " has-pivot" : ""}`}
                   onClick={() => {
                     setAutoPlaying(false);
-                    onSelect(idx);
+                    onSelect(seg.targetIdx);
                   }}
-                  title={`#${idx + 1} ${s.narrator?.title || s.toolSummary}`}
-                  aria-label={`跳转到第 ${idx + 1} 步`}
-                  aria-current={idx === activeIndex ? "step" : undefined}
+                  title={tip}
+                  aria-label={`跳转到第 ${seg.start + 1} 步`}
+                  aria-current={isActiveSeg ? "step" : undefined}
                   tabIndex={-1}
                 />
               );
@@ -511,22 +560,42 @@ export function GuideDock({
           </div>
         )}
 
-        <div className="guide-card-body">
+        <div className="guide-card-head">
           <div className="guide-header">
-            <div className="guide-title-wrap">
+            <div className="guide-header-meta">
               {(isStreaming || activeStep.narrator.status === "pending") && (
                 <span
                   className="live-dot"
                   title={isStreaming ? "思考推进中…" : "插件解说精讲中…"}
                 />
               )}
-              <div
-                key={`${activeStep.id}-title`}
-                className={`guide-title guide-step-enter is-${stepDirection}`}
-                title={stepTitle(activeStep)}
-              >
-                {stepTitle(activeStep)}
-              </div>
+              <span className="guide-step-badge">#{activeIndex + 1}</span>
+              {stageModel.phases.length > 1 && (
+                <button
+                  type="button"
+                  className={`guide-stage-trigger${popover === "stages" ? " open" : ""}`}
+                  aria-haspopup="dialog"
+                  aria-expanded={popover === "stages"}
+                  onClick={() => togglePopover("stages")}
+                  title={
+                    activeStage
+                      ? `阶段 ${stageModel.activePhaseIdx + 1}/${stageModel.phases.length} · ${activeStage.title}（点击切换阶段或专题复盘）`
+                      : "查看长任务阶段拆分"
+                  }
+                >
+                  <span>{`S${Math.max(1, stageModel.activePhaseIdx + 1)}/${stageModel.phases.length}`}</span>
+                  {activeStageHasPivot && <span className="guide-stage-dot" aria-hidden="true" />}
+                  <ChevronDown size={10} />
+                </button>
+              )}
+            </div>
+
+            <div
+              key={`${activeStep.id}-title`}
+              className={`guide-title guide-step-enter is-${stepDirection}`}
+              title={cleanStepTitle(activeStep)}
+            >
+              {cleanStepTitle(activeStep)}
             </div>
 
             <div className="guide-stepper">
@@ -598,72 +667,203 @@ export function GuideDock({
                 )}
                 <ChevronRight size={14} />
               </button>
-            </div>
-          </div>
 
-          <p
-            key={`${activeStep.id}-why`}
-            className={`guide-why guide-step-enter is-${stepDirection}`}
-            aria-live="polite"
-          >
-            {activeStep.narrator.why}
-          </p>
-
-          <div className="guide-footer">
-            <div className="guide-actions">
-              <button
-                type="button"
-                className={`guide-chip-btn ${popover === "context" ? "active" : ""}`}
-                onClick={() => togglePopover("context")}
-                aria-haspopup="dialog"
-                aria-expanded={popover === "context"}
-                title="按需查看本步搜索命中与下游影响面"
-              >
-                <Flame size={12} />
-                <span>线索与影响</span>
-                {pinBlast && <span className="pinned-dot" title="影响范围已固定" />}
-              </button>
-
-              <button
-                type="button"
-                className={`guide-chip-btn ${popover === "cot" ? "active" : ""}`}
-                onClick={() => togglePopover("cot")}
-                aria-haspopup="dialog"
-                aria-expanded={popover === "cot"}
-                title="按需查看原始开放思维链与重新精讲"
-              >
-                <Brain size={12} />
-                <span>原始思考</span>
-              </button>
-
-              {onAskStep && (
+              {onToggleCollapse && (
                 <button
                   type="button"
-                  className="guide-chip-btn"
-                  onClick={onAskStep}
-                  title="打开拆解对话并针对这一步继续追问"
+                  className="btn btn-sm guide-collapse-btn"
+                  onClick={onToggleCollapse}
+                  aria-expanded={!collapsed}
+                  title={collapsed ? "展开步骤精讲内容" : "收起精讲内容，查看更大的探索图"}
+                  aria-label={collapsed ? "展开精讲卡片" : "收起精讲卡片"}
                 >
-                  <MessageSquare size={12} />
-                  <span>追问这一步</span>
+                  {collapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
                 </button>
               )}
             </div>
-
-            {isStreaming && (
-              <button
-                type="button"
-                className={`guide-chip-btn ${session?.liveFollow ? "active" : ""}`}
-                onClick={() => onToggleLiveFollow(!(session?.liveFollow ?? true))}
-                aria-pressed={session?.liveFollow ?? false}
-                title="开启后将自动跳到最新一步"
-              >
-                <Radio size={11} />
-                <span>Live</span>
-              </button>
-            )}
           </div>
         </div>
+
+        {!collapsed && (
+          <>
+            <GuideStepBody
+              activeStep={activeStep}
+              stepDirection={stepDirection}
+              isVsCodeEmbed={isVsCodeEmbed}
+              action={action}
+              renderActionIcon={renderActionIcon}
+              priorAnchor={priorAnchor}
+              whyText={whyText}
+              isContinuationWhy={isContinuationWhy}
+              whyExpanded={whyExpanded}
+              onToggleWhyExpanded={() => setWhyExpanded((v) => !v)}
+              evidence={evidence}
+              resultBlocks={resultBlocks}
+              rawOpen={rawOpen}
+              onToggleRaw={() => setRawOpen((v) => !v)}
+              onOpenRaw={() => setRawOpen(true)}
+              showEvidenceChips={showEvidenceChips}
+              isBucketedGlob={isBucketedGlob}
+              strongHighlightFiles={strongHighlightFiles}
+              importantMap={importantMap}
+              hitCount={hitCount}
+              handoffText={handoffText}
+              handoffBlocks={handoffBlocks}
+              contractBridge={contractBridge}
+              pitfalls={pitfalls}
+              renderRichText={renderRichText}
+              isHoveredTarget={isHoveredTarget}
+              scheduleHover={scheduleHover}
+              clearHover={clearHover}
+              onSelect={onSelect}
+              onPauseAutoPlay={() => setAutoPlaying(false)}
+              onInspectFile={onInspectFile}
+              onPinTarget={onPinTarget}
+              onOpenContextPopover={() => togglePopover("context")}
+            />
+
+            <div className="guide-footer">
+              <div className="guide-actions">
+                <button
+                  type="button"
+                  className={`guide-chip-btn ${popover === "context" ? "active" : ""}`}
+                  onClick={() => togglePopover("context")}
+                  aria-haspopup="dialog"
+                  aria-expanded={popover === "context"}
+                  title="按需查看本步搜索命中与下游影响面"
+                >
+                  <Flame size={13} />
+                  <span>线索与影响</span>
+                  {contextCount > 0 && (
+                    <span className="guide-chip-count">{contextCount}</span>
+                  )}
+                  {pinBlast && <span className="pinned-dot" title="影响范围已固定" />}
+                </button>
+
+                <button
+                  type="button"
+                  className={`guide-chip-btn ${popover === "cot" ? "active" : ""}`}
+                  onClick={() => togglePopover("cot")}
+                  aria-haspopup="dialog"
+                  aria-expanded={popover === "cot"}
+                  title="按需查看原始开放思维链与重新精讲"
+                >
+                  <Brain size={13} />
+                  <span>原始思考</span>
+                </button>
+
+                {!activeStep.narrator.nextStepUsage && !activeStep.narrator.pitfalls?.length && (
+                  <button
+                    type="button"
+                    className="guide-chip-btn"
+                    disabled={renarrating}
+                    onClick={() => void handleRenarrate()}
+                    title="用最新版本解说词重析下一步用到的契约与易踩坑"
+                  >
+                    <RefreshCw size={12} className={renarrating ? "spin" : undefined} />
+                    <span>{renarrating ? "精讲中…" : "重新精讲"}</span>
+                  </button>
+                )}
+
+                {onAskStep && (
+                  <button
+                    type="button"
+                    className="guide-chip-btn"
+                    onClick={onAskStep}
+                    title="打开拆解对话并针对这一步继续追问"
+                  >
+                    <MessageSquare size={13} />
+                    <span>追问这一步</span>
+                  </button>
+                )}
+
+                {onForkStep && (
+                  <button
+                    type="button"
+                    className="guide-chip-btn"
+                    disabled={isStreaming}
+                    onClick={() => {
+                      setAutoPlaying(false);
+                      onForkStep(activeStep.index);
+                    }}
+                    title="冻结此前步骤上下文并从当前步分叉重跑，对比双轨迹差异"
+                  >
+                    <GitBranch size={12} />
+                    <span>分叉重跑</span>
+                  </button>
+                )}
+
+                {hasToolResult && onToggleToolResult && (
+                  <button
+                    type="button"
+                    className={`guide-chip-btn${toolResultOpen ? " active" : ""}`}
+                    aria-pressed={toolResultOpen}
+                    onClick={onToggleToolResult}
+                    title={toolResultOpen ? "收起工具结果浮层" : "按需查看当前步骤工具调用原始结果"}
+                  >
+                    <Terminal size={13} />
+                    <span>工具结果</span>
+                  </button>
+                )}
+              </div>
+
+              {isStreaming && (
+                <button
+                  type="button"
+                  className={`guide-chip-btn ${session?.liveFollow ? "active" : ""}`}
+                  onClick={() => onToggleLiveFollow(!(session?.liveFollow ?? true))}
+                  aria-pressed={session?.liveFollow ?? false}
+                  title="开启后将自动跳到最新一步"
+                >
+                  <Radio size={11} />
+                  <span>Live</span>
+                </button>
+              )}
+            </div>
+          </>
+        )}
       </section>
+
+      <GuidePopovers
+        popover={popover}
+        session={session}
+        activeStep={activeStep}
+        activeIndex={activeIndex}
+        steps={steps}
+        stageModel={stageModel}
+        evidence={evidence}
+        pinBlast={pinBlast}
+        hitCount={hitCount}
+        blastCount={blastCount}
+        hasContextCard={hasContextCard}
+        renarrating={renarrating}
+        copiedCot={copiedCot}
+        stepsFilter={stepsFilter}
+        stepsQuery={stepsQuery}
+        phaseExpandOverride={phaseExpandOverride}
+        expandedLimitByPhase={expandedLimitByPhase}
+        flatLimit={flatLimit}
+        renderActionIcon={renderActionIcon}
+        onChangeStepsFilter={setStepsFilter}
+        onChangeStepsQuery={setStepsQuery}
+        onTogglePhaseGroup={(pIdx, nextExpanded) =>
+          setPhaseExpandOverride((prev) => ({ ...prev, [pIdx]: nextExpanded }))
+        }
+        onExpandPhaseRows={(pIdx, count) =>
+          setExpandedLimitByPhase((prev) => ({ ...prev, [pIdx]: count }))
+        }
+        onShowMoreFlat={() => setFlatLimit((prev) => prev + STEP_RENDER_BATCH)}
+        onPauseAutoPlay={() => setAutoPlaying(false)}
+        onSelect={onSelect}
+        onInspectFile={onInspectFile}
+        onTogglePin={onTogglePin}
+        onRenarrate={() => void handleRenarrate()}
+        onCopyCot={() => void handleCopyCot()}
+        onFocusStage={onFocusStage}
+        onAnalyzeStage={onAnalyzeStage}
+        onOpenIntentOverlay={onOpenIntentOverlay}
+        onClose={closePopover}
+      />
     </div>
   );
 }

@@ -6,7 +6,10 @@ import {
   buildExplorationGraph,
   describeExplorationEdge,
   explorationNodeHeight,
-  explorationNodeWidth
+  explorationNodeWidth,
+  satelliteNodeHeight,
+  satelliteNodeWidth,
+  type BuildExplorationOptions
 } from "./explorationGraph.js";
 
 const serverEntry = "apps/server/src/index.ts";
@@ -27,8 +30,8 @@ function codeNode(
     language: "typescript",
     moduleId,
     lineCount: 60,
-    inDegree: 1,
-    outDegree: 1,
+    inDegree: index + 1,
+    outDegree: index + 2,
     pageRank: 0,
     isEntryPoint: file === serverEntry,
     symbols,
@@ -95,7 +98,14 @@ const steps = [
   step(1, {
     primaryFile: serverEntry,
     focusRange: { startLine: 10, endLine: 20 },
-    blastRadiusFiles: [narratorCore, loader, serverEntry]
+    blastRadiusFiles: [narratorCore, loader, serverEntry],
+    narrator: {
+      source: "llm",
+      status: "ready",
+      title: "步骤 2：检查服务启动入口",
+      why: "定位服务初始化",
+      whatFound: ""
+    }
   }),
   step(2, {
     phase: "search",
@@ -119,13 +129,27 @@ const steps = [
   step(3, {
     primaryFile: narratorCore,
     targetFiles: [narratorCore],
-    focusRange: { startLine: 38, endLine: 55, symbolName: "splitSentences" }
+    focusRange: { startLine: 38, endLine: 55, symbolName: "splitSentences" },
+    narrator: {
+      source: "llm",
+      status: "ready",
+      title: "精读意图拆分逻辑",
+      why: "查看语义拆分细节",
+      whatFound: ""
+    }
   }),
   step(4, {
     phase: "edit",
     actionKind: "edit",
     primaryFile: loader,
-    targetFiles: [loader, narratorCfg]
+    targetFiles: [loader, narratorCfg],
+    narrator: {
+      source: "llm",
+      status: "ready",
+      title: "修改配置解析器",
+      why: "补齐默认加载策略",
+      whatFound: ""
+    }
   })
 ];
 
@@ -145,7 +169,7 @@ function session(activeStepIndex: number, timeline = steps): TourSession {
   };
 }
 
-function explore(index: number, options: boolean | { showBlast?: boolean; showCandidates?: boolean } = false) {
+function explore(index: number, options: boolean | BuildExplorationOptions = false) {
   return buildExplorationGraph(graph, session(index), options);
 }
 
@@ -155,7 +179,7 @@ describe("exploration graph", () => {
     expect(buildExplorationGraph(graph, null)).toEqual(empty);
     expect(buildExplorationGraph(graph, session(0, []))).toEqual(empty);
     expect(explore(-1, true)).toEqual(empty);
-    expect(explore(0)).toEqual(empty);
+    expect(explore(0, { revealScope: "active" })).toEqual(empty);
     expect(buildExplorationGraph(graph, { ...session(2), repoRoot: "/other" })).toEqual(empty);
   });
 
@@ -170,34 +194,143 @@ describe("exploration graph", () => {
     expect(res.domains).toEqual([]);
   });
 
-  it("reveals module domains incrementally only as files inside each module are discovered", () => {
-    const step1 = explore(1);
+  it("stacks module domains vertically with dense vertical spine ordering", () => {
+    const res = explore(3);
+    expect(res.domains.map((d) => d.id)).toEqual(["apps/server", "packages/narrator"]);
+    const [d0, d1] = res.domains;
+    expect(d0.x).toBe(0);
+    expect(d1.x).toBe(0);
+    expect(d0.col).toBe(0);
+    expect(d1.col).toBe(0);
+    expect(d0.row).toBe(0);
+    expect(d1.row).toBe(1);
+    expect(d1.y).toBeGreaterThanOrEqual(d0.y + d0.height);
+
+    const serverNode = res.nodes.find((n) => n.file === serverEntry)!;
+    const loaderNode = res.nodes.find((n) => n.file === loader)!;
+    expect(serverNode.lane).toBe("spine");
+    expect(loaderNode.lane).toBe("spine");
+    expect(loaderNode.x).toBe(serverNode.x);
+    expect(loaderNode.y).toBeGreaterThanOrEqual(serverNode.y + serverNode.height);
+  });
+
+  it("builds progressively while anchored on early steps and highlights clicked steps without pruning later nodes", () => {
+    const live2 = buildExplorationGraph(graph, session(1, steps.slice(0, 2)));
+    expect(live2.nodes.map((n) => n.file)).toEqual([serverEntry]);
+    expect(live2.domains.map((d) => d.id)).toEqual(["apps/server"]);
+    expect(live2.nodes[0]).toMatchObject({ active: true, upcoming: false, isFrontier: true });
+
+    const live3 = buildExplorationGraph(graph, session(1, steps.slice(0, 3)));
+    expect(live3.nodes.map((n) => n.file)).toEqual([serverEntry, loader]);
+    expect(live3.nodes.find((n) => n.file === serverEntry)).toMatchObject({
+      active: true,
+      upcoming: false,
+      isFrontier: false
+    });
+    expect(live3.nodes.find((n) => n.file === loader)).toMatchObject({
+      active: false,
+      upcoming: true,
+      isFrontier: true
+    });
+
+    const live4 = buildExplorationGraph(graph, session(1, steps.slice(0, 4)));
+    expect(live4.domains.map((d) => d.id)).toEqual(["apps/server", "packages/narrator"]);
+    expect(live4.nodes.find((n) => n.file === narratorCore)).toMatchObject({
+      active: false,
+      upcoming: true,
+      isFrontier: true
+    });
+
+    // Clicking step 3 highlights narratorCore & its trail while keeping step 4's edit visible
+    const clicked3 = explore(3);
+    expect(clicked3.nodes.find((n) => n.file === narratorCore)).toMatchObject({
+      active: true,
+      upcoming: false
+    });
+    expect(clicked3.nodes.find((n) => n.file === loader)?.primarySteps).toEqual([2, 4]);
+    expect(
+      clicked3.edges.find((e) => e.kind === "trail" && e.to === narratorCore)
+    ).toMatchObject({ active: true, stepIndex: 3, reached: true, upcoming: false });
+  });
+
+  it("preserves clicked trail active highlight when the same file pair repeats in a later step", () => {
+    const repeatedTimeline = [
+      step(0, { primaryFile: serverEntry }),
+      step(1, { primaryFile: loader, narrator: { source: "llm", status: "ready", title: "首次进 loader", transitionLabel: "首次跳转", why: "第一次进入", whatFound: "" } }),
+      step(2, { primaryFile: serverEntry }),
+      step(3, { primaryFile: loader, narrator: { source: "llm", status: "ready", title: "再次进 loader", transitionLabel: "二次跳转", why: "第二次进入", whatFound: "" } })
+    ];
+    const atStep1 = buildExplorationGraph(graph, session(1, repeatedTimeline));
+    const edgeAt1 = atStep1.edges.find((e) => e.id === `trail:${JSON.stringify([serverEntry, loader])}`);
+    expect(edgeAt1).toMatchObject({
+      active: true,
+      fromStepIndex: 0,
+      stepIndex: 1,
+      label: "首次跳转",
+      reached: true,
+      upcoming: false
+    });
+
+    const atStep3 = buildExplorationGraph(graph, session(3, repeatedTimeline));
+    const edgeAt3 = atStep3.edges.find((e) => e.id === `trail:${JSON.stringify([serverEntry, loader])}`);
+    expect(edgeAt3).toMatchObject({
+      active: true,
+      fromStepIndex: 2,
+      stepIndex: 3,
+      label: "二次跳转",
+      reached: true,
+      upcoming: false
+    });
+  });
+
+  it("supports strict step-by-step revealScope='active' and hides undiscovered domains on rewind", () => {
+    const step1 = explore(1, { revealScope: "active" });
     expect(step1.domains.map((d) => d.id)).toEqual(["apps/server"]);
     expect(step1.domains[0]).toMatchObject({ color: "#8adac3", fileCount: 1 });
 
-    // Step 2 secondary candidate hits in `packages/narrator` are tucked into hiddenCandidates while showCandidates=false
-    const step2Collapsed = explore(2);
+    // Step 2 secondary candidate hits in `packages/narrator` stay tucked into hiddenCandidates while showCandidates=false
+    const step2Collapsed = explore(2, { revealScope: "active" });
     expect(step2Collapsed.domains.map((d) => d.id)).toEqual(["apps/server"]);
     expect(step2Collapsed.hiddenCandidates.map((c) => c.file)).toEqual([narratorCore, narratorCfg]);
 
-    // Stepping into `packages/narrator` in step 3 naturally materializes the second module domain!
-    const step3 = explore(3);
+    // Stepping into `packages/narrator` in step 3 naturally materializes the second module band
+    const step3 = explore(3, { revealScope: "active" });
     expect(step3.domains.map((d) => d.id)).toEqual(["apps/server", "packages/narrator"]);
-    expect(step3.domains[1]).toMatchObject({ color: "#60a5fa", col: 1 });
+    expect(step3.domains[1]).toMatchObject({ color: "#60a5fa", row: 1, col: 0 });
 
-    // Rewinding back to step 1 vanishes the undiscovered second domain cleanly
-    expect(explore(1).domains.map((d) => d.id)).toEqual(["apps/server"]);
+    // Rewinding back to step 1 hides the undiscovered second domain cleanly
+    expect(explore(1, { revealScope: "active" }).domains.map((d) => d.id)).toEqual(["apps/server"]);
   });
 
-  it("expands active focus node with AST/focus symbols and shrinks smoothly when deactivated", () => {
+  it("preserves dense symbols, focus ranges, summaries, and graph degrees across active and inactive spine cards", () => {
     const step3 = explore(3);
     const active = step3.nodes.find((n) => n.file === narratorCore)!;
     expect(active).toMatchObject({
       active: true,
+      lane: "spine",
       width: activeFocusWidth,
       height: activeFocusHeight,
       focusRangeLabel: "L38–55",
-      focusedSymbols: ["splitSentences", "extractIntent"]
+      focusedSymbols: ["splitSentences", "extractIntent"],
+      summary: "精读意图拆分逻辑",
+      actionKind: "read",
+      inDegree: 3,
+      outDegree: 4,
+      isEntryPoint: false,
+      primarySteps: [3]
+    });
+
+    const serverNode = step3.nodes.find((n) => n.file === serverEntry)!;
+    expect(serverNode).toMatchObject({
+      active: false,
+      width: explorationNodeWidth,
+      height: explorationNodeHeight,
+      focusRangeLabel: "L10–20",
+      focusedSymbols: ["bootServer"],
+      summary: "检查服务启动入口",
+      isEntryPoint: true,
+      inDegree: 1,
+      outDegree: 2
     });
 
     const step4 = explore(4);
@@ -206,21 +339,28 @@ describe("exploration graph", () => {
       active: false,
       width: explorationNodeWidth,
       height: explorationNodeHeight,
-      focusedSymbols: [],
-      focusRangeLabel: undefined
+      focusedSymbols: ["splitSentences", "extractIntent"],
+      focusRangeLabel: "L38–55",
+      summary: "精读意图拆分逻辑"
     });
   });
 
-  it("collapses secondary candidates by default and keeps spine coordinates identical when toggled", () => {
-    const spineOnly = explore(3, { showCandidates: false });
+  it("places candidates in the right satellite lane without shifting spine coordinates", () => {
+    const spineOnly = explore(3, { showCandidates: false, revealScope: "active" });
     expect(spineOnly.nodes.map((n) => n.file)).toEqual([serverEntry, loader, narratorCore]);
     expect(spineOnly.hiddenCandidates.map((c) => c.file)).toEqual([narratorCfg]);
 
-    const expanded = explore(3, { showCandidates: true });
+    const expanded = explore(3, { showCandidates: true, revealScope: "active" });
     expect(expanded.hiddenCandidates).toEqual([]);
-    expect(expanded.nodes.map((n) => n.file)).toContain(narratorCfg);
+    const candidate = expanded.nodes.find((n) => n.file === narratorCfg)!;
+    const narratorSpine = expanded.nodes.find((n) => n.file === narratorCore)!;
+    expect(candidate).toMatchObject({
+      lane: "satellite",
+      width: satelliteNodeWidth,
+      height: satelliteNodeHeight
+    });
+    expect(candidate.x).toBeGreaterThan(narratorSpine.x + narratorSpine.width);
 
-    // Every spine node keeps exact identical (x, y) coordinates when candidates toggle on!
     for (const sNode of spineOnly.nodes) {
       const match = expanded.nodes.find((n) => n.file === sNode.file)!;
       expect({ x: match.x, y: match.y }).toEqual({ x: sNode.x, y: sNode.y });
@@ -243,37 +383,48 @@ describe("exploration graph", () => {
     }
   });
 
-  it("reveals static import/export edges only after both endpoints become visible", () => {
-    expect(explore(1).edges.filter((e) => e.kind === "dependency")).toEqual([]);
-    const atStep2 = explore(2);
+  it("reveals static import/export edges cleanly in both active and built modes", () => {
+    expect(explore(1, { revealScope: "active" }).edges.filter((e) => e.kind === "dependency")).toEqual([]);
+    const atStep2 = explore(2, { revealScope: "active" });
     expect(atStep2.edges.filter((e) => e.kind === "dependency")).toMatchObject([
       { from: serverEntry, to: loader, relationship: "import" }
     ]);
-    const atStep3 = explore(3);
+    const atStep3 = explore(3, { revealScope: "active" });
     expect(atStep3.edges.filter((e) => e.kind === "dependency")).toMatchObject([
       { from: serverEntry, to: loader, relationship: "import" },
       { from: loader, to: narratorCore, relationship: "export" }
     ]);
+
+    const builtAt1 = explore(1);
+    expect(
+      builtAt1.edges.find((e) => e.kind === "dependency" && e.from === serverEntry && e.to === loader)
+    ).toMatchObject({ activeRelated: true, upcoming: true, reached: false });
   });
 
   it("supports on-demand blast overlays including nodes across hidden candidates or unseen modules", () => {
-    const baseline = explore(1);
-    const overlays = explore(1, { showBlast: true });
+    const baseline = explore(1, { revealScope: "active" });
+    const overlays = explore(1, { showBlast: true, revealScope: "active" });
     expect(overlays.nodes.find((n) => n.file === loader)).toMatchObject({
       kind: "blast",
-      affected: true
+      affected: true,
+      lane: "satellite"
     });
     expect(overlays.nodes.find((n) => n.file === narratorCore)).toMatchObject({
       kind: "blast",
-      affected: true
+      affected: true,
+      lane: "satellite"
     });
     expect(overlays.domains.map((d) => d.id)).toEqual(["apps/server", "packages/narrator"]);
-    expect(explore(1)).toEqual(baseline);
+    expect(explore(1, { revealScope: "active" })).toEqual(baseline);
+
+    const builtOverlays = explore(1, { showBlast: true });
+    expect(builtOverlays.nodes.find((n) => n.file === loader)?.affected).toBe(true);
+    expect(builtOverlays.nodes.find((n) => n.file === narratorCore)?.affected).toBe(true);
   });
 
   it("records trail step spans and summaries on exploration edges", () => {
     const res = explore(2);
-    const trail = res.edges.find((edge) => edge.kind === "trail");
+    const trail = res.edges.find((edge) => edge.kind === "trail" && edge.to === loader);
     expect(trail).toMatchObject({
       from: serverEntry,
       to: loader,
@@ -281,7 +432,9 @@ describe("exploration graph", () => {
       stepIndex: 2,
       label: "搜索线索",
       summary: "定位配置入口",
-      active: true
+      active: true,
+      reached: true,
+      upcoming: false
     });
   });
 
@@ -348,12 +501,91 @@ describe("exploration graph", () => {
       detail: "探索 index.ts 时顺带发现的候选关联文件（grep hit config），目前无直接静态依赖边"
     });
 
-    const blastRes = explore(1, { showBlast: true });
+    const blastRes = explore(1, { showBlast: true, revealScope: "active" });
     const blastEdge = blastRes.edges.find((e) => e.kind === "blast" && e.to === loader)!;
     expect(describeExplorationEdge(blastEdge, graph)).toEqual({
       badge: "改动影响 · Blast Radius",
       direction: "index.ts → loader.ts",
       detail: "修改 index.ts 时，apps/server/src/loader.ts 位于其上游依赖影响半径内，建议联动验证"
     });
+  });
+
+  it("marks pivot transitions from dossier/discardedHypothesis and formats AST symbolEdges on dependency tooltips", () => {
+    const richGraph: CodeGraph = {
+      ...graph,
+      edges: [
+        { id: "srv-load", source: serverEntry, target: loader, kind: "import", symbols: ["loadConfig"] }
+      ],
+      symbolEdges: [
+        {
+          id: "call-1",
+          sourceFile: serverEntry,
+          sourceSymbol: "bootServer",
+          targetFile: loader,
+          targetSymbol: "loadConfig",
+          kind: "call",
+          line: 14
+        }
+      ]
+    };
+
+    const pivotSession: TourSession = {
+      ...session(2),
+      dossier: {
+        source: "heuristic",
+        status: "ready",
+        skillId: "intent-dissector",
+        generatedAt: time,
+        stepCount: steps.length,
+        goal: "Trace",
+        summary: "Summary",
+        phases: [{ title: "定位入口", startStep: 0, endStep: 2, summary: "Entry" }],
+        pivots: ["Search shifted"],
+        keyFiles: [],
+        structuredPivots: [{ stepIndex: 2, summary: "Pivoted to loader" }]
+      }
+    };
+
+    const result = buildExplorationGraph(richGraph, pivotSession, { showCandidates: true });
+    const trail = result.edges.find((e) => e.kind === "trail" && e.to === loader)!;
+    expect(trail.isPivot).toBe(true);
+    expect(trail.phaseTitle).toBe("定位入口");
+    expect(describeExplorationEdge(trail, richGraph).badge).toBe("探索转折 · 第 2→3 步");
+
+    const loaderNode = result.nodes.find((n) => n.file === loader)!;
+    expect(loaderNode.hasPivot).toBe(true);
+
+    const dep = result.edges.find((e) => e.kind === "dependency")!;
+    expect(describeExplorationEdge(dep, richGraph).symbolsHint).toBe("调用/引用：bootServer→loadConfig");
+  });
+
+  it("isolates nodes and edges to the active phase when revealScope='phase'", () => {
+    const phasedSession: TourSession = {
+      ...session(2),
+      dossier: {
+        source: "heuristic",
+        status: "ready",
+        skillId: "intent-dissector",
+        generatedAt: time,
+        stepCount: steps.length,
+        goal: "Trace",
+        summary: "Summary",
+        phases: [
+          { title: "阶段 1", startStep: 0, endStep: 1, summary: "Server scan" },
+          { title: "阶段 2", startStep: 2, endStep: 3, summary: "Loader & web" }
+        ],
+        pivots: [],
+        keyFiles: []
+      }
+    };
+
+    const phase2 = buildExplorationGraph(graph, phasedSession, {
+      revealScope: "phase",
+      showCandidates: false
+    });
+    expect(phase2.nodes.map((n) => n.file)).toEqual([loader, narratorCore]);
+    expect(phase2.nodes.every((n) => n.steps.every((s) => s >= 2 && s <= 3))).toBe(true);
+    expect(phase2.edges.some((e) => e.kind === "trail" && e.from === loader && e.to === narratorCore)).toBe(true);
+    expect(phase2.edges.some((e) => e.from === serverEntry || e.to === serverEntry)).toBe(false);
   });
 });

@@ -1,13 +1,24 @@
-import { basename, isAbsolute, posix, relative, sep } from "node:path";
+import { realpath } from "node:fs/promises";
+import { basename, isAbsolute, join, posix, relative, sep } from "node:path";
 import ts from "typescript";
 import type {
   BlastRadiusResult,
   CodeEdge,
   CodeGraph,
+  CodeGraphCacheStats,
   CodeModule,
-  CodeNode
+  CodeNode,
+  SymbolInfo,
+  SymbolReferenceEdge
 } from "@thought-tour/shared";
-import { extractFileMetadata } from "./extractors.js";
+import { buildRepoBlueprint } from "./blueprint.js";
+import { extractFileMetadata, type FileMetadata } from "./extractors.js";
+import {
+  type CachedFileMetadataEntry,
+  hashContentSha256,
+  loadGraphCache,
+  writeGraphCache
+} from "./graph-cache.js";
 import { scanRepositoryFiles, type ScannedFile } from "./scanner.js";
 
 const MODULE_PALETTE = [
@@ -402,8 +413,44 @@ function layoutGraph(
   return { modules };
 }
 
-export async function scanCodeGraph(repoRoot: string): Promise<CodeGraph> {
-  const scan = await scanRepositoryFiles(repoRoot);
+export interface ScanCodeGraphOptions {
+  maxFiles?: number;
+  cache?: boolean;
+  cachePath?: string;
+}
+
+export async function scanCodeGraph(
+  repoRoot: string,
+  options: ScanCodeGraphOptions = {}
+): Promise<CodeGraph> {
+  const startedAt = performance.now();
+  const realRoot = await realpath(repoRoot);
+  const useCache = options.cache !== false;
+  const isDefaultCachePath = !options.cachePath;
+  const cachePath = options.cachePath ?? join(realRoot, ".thought-tour", "graph-cache.json");
+  const loadedCache = useCache
+    ? await loadGraphCache(cachePath, realRoot)
+    : { exists: false, entries: {} as Record<string, CachedFileMetadataEntry> };
+  const cachedEntries = loadedCache.entries;
+
+  const scan = await scanRepositoryFiles(realRoot, {
+    maxFiles: options.maxFiles,
+    canReuseFile: useCache
+      ? (relPath, language, info) => {
+          const cached = cachedEntries[relPath];
+          if (
+            cached &&
+            cached.language === language &&
+            cached.mtimeMs === info.mtimeMs &&
+            cached.size === info.size &&
+            (cached.ino === undefined || cached.ino === info.ino)
+          ) {
+            return { lineCount: cached.lineCount };
+          }
+          return null;
+        }
+      : undefined
+  });
   repoRoot = scan.repoRoot;
   const codeFiles = scan.files.filter(
     (f) => f.language !== "json" && f.language !== "markdown" && f.language !== "other"
@@ -427,13 +474,82 @@ export async function scanCodeGraph(repoRoot: string): Promise<CodeGraph> {
 
   const adjacency = new Map<string, Set<string>>();
   const edges: CodeEdge[] = [];
-  const edgeKeys = new Set<string>();
-  const metadataByFile = new Map<string, ReturnType<typeof extractFileMetadata>>();
+  const edgeByKey = new Map<string, CodeEdge>();
+  const edgeSymbolSets = new Map<string, Set<string>>();
+  const metadataByFile = new Map<string, FileMetadata>();
+  const resolvedBindingMap = new Map<
+    string,
+    Map<string, { targetFile: string; importedName: string }>
+  >();
+  const reexportLinksByFile = new Map<
+    string,
+    Array<{ targetFile: string; bindings?: NonNullable<FileMetadata["imports"][number]["bindings"]> }>
+  >();
+
+  const nextCacheEntries: Record<string, CachedFileMetadataEntry> = {};
+  let reusedFiles = 0;
+  let reparsedFiles = 0;
+  let cacheNeedsWrite = false;
 
   for (const file of targetFiles) {
     adjacency.set(file.relPath, new Set());
-    const meta = extractFileMetadata(file.relPath, file.language, file.content);
+    const cached = useCache ? cachedEntries[file.relPath] : undefined;
+    let meta: FileMetadata;
+
+    if (useCache && file.statReused && cached) {
+      meta = cached.metadata;
+      nextCacheEntries[file.relPath] = cached;
+      reusedFiles += 1;
+    } else if (useCache) {
+      const sha256 = hashContentSha256(file.content);
+      if (cached && cached.language === file.language && cached.sha256 === sha256) {
+        meta = cached.metadata;
+        nextCacheEntries[file.relPath] = {
+          mtimeMs: file.mtimeMs ?? cached.mtimeMs,
+          size: file.size ?? cached.size,
+          ...(file.ino !== undefined ? { ino: file.ino } : cached.ino !== undefined ? { ino: cached.ino } : {}),
+          sha256,
+          lineCount: file.lineCount,
+          language: file.language,
+          metadata: meta
+        };
+        reusedFiles += 1;
+        cacheNeedsWrite = true;
+      } else {
+        meta = extractFileMetadata(file.relPath, file.language, file.content);
+        nextCacheEntries[file.relPath] = {
+          mtimeMs: file.mtimeMs ?? 0,
+          size: file.size ?? Buffer.byteLength(file.content, "utf8"),
+          ...(file.ino !== undefined ? { ino: file.ino } : {}),
+          sha256,
+          lineCount: file.lineCount,
+          language: file.language,
+          metadata: meta
+        };
+        reparsedFiles += 1;
+        cacheNeedsWrite = true;
+      }
+    } else {
+      meta = extractFileMetadata(file.relPath, file.language, file.content);
+      reparsedFiles += 1;
+    }
+
     metadataByFile.set(file.relPath, meta);
+  }
+
+  let removedFiles = 0;
+  if (useCache) {
+    for (const prevPath of Object.keys(cachedEntries)) {
+      if (!(prevPath in nextCacheEntries)) {
+        removedFiles += 1;
+      }
+    }
+    if (removedFiles > 0) {
+      cacheNeedsWrite = true;
+    }
+    if (!loadedCache.exists || cacheNeedsWrite) {
+      await writeGraphCache(cachePath, repoRoot, nextCacheEntries, isDefaultCachePath);
+    }
   }
 
   for (const file of targetFiles) {
@@ -461,13 +577,134 @@ export async function scanCodeGraph(repoRoot: string): Promise<CodeGraph> {
         if (target === file.relPath) continue;
         adjacency.get(file.relPath)?.add(target);
         const key = `${file.relPath}->${target}`;
-        if (!edgeKeys.has(key)) {
-          edgeKeys.add(key);
-          edges.push({ id: key, source: file.relPath, target, kind: imp.kind });
+        if (!edgeByKey.has(key)) {
+          const edge: CodeEdge = { id: key, source: file.relPath, target, kind: imp.kind };
+          edgeByKey.set(key, edge);
+          edges.push(edge);
+        }
+        if (imp.bindings?.length) {
+          let symSet = edgeSymbolSets.get(key);
+          if (!symSet) {
+            symSet = new Set();
+            edgeSymbolSets.set(key, symSet);
+          }
+          for (const binding of imp.bindings) {
+            if (binding.importedName !== "*" && symSet.size < 8) {
+              symSet.add(binding.importedName);
+            }
+          }
+          if (imp.kind === "import" || imp.kind === "require") {
+            let localMap = resolvedBindingMap.get(file.relPath);
+            if (!localMap) {
+              localMap = new Map();
+              resolvedBindingMap.set(file.relPath, localMap);
+            }
+            for (const binding of imp.bindings) {
+              if (!localMap.has(binding.localName)) {
+                localMap.set(binding.localName, {
+                  targetFile: target,
+                  importedName: binding.importedName
+                });
+              }
+            }
+          }
+        }
+        if (imp.kind === "export") {
+          const links = reexportLinksByFile.get(file.relPath) ?? [];
+          links.push({ targetFile: target, bindings: imp.bindings });
+          reexportLinksByFile.set(file.relPath, links);
         }
       }
     }
   }
+
+  for (const [key, symSet] of edgeSymbolSets.entries()) {
+    const edge = edgeByKey.get(key);
+    if (edge && symSet.size > 0) {
+      edge.symbols = [...symSet].slice(0, 8);
+    }
+  }
+
+  const MAX_SYMBOL_EDGES = 2000;
+  const resolveDefiningTarget = (
+    startFile: string,
+    symbolName: string
+  ): { targetFile: string; targetSymbol: string } => {
+    const visited = new Set<string>();
+    const queue: Array<{ file: string; sym: string; depth: number }> = [
+      { file: startFile, sym: symbolName, depth: 0 }
+    ];
+    while (queue.length > 0) {
+      const { file: curFile, sym, depth } = queue.shift()!;
+      if (sym === "*") {
+        return { targetFile: curFile, targetSymbol: symbolName };
+      }
+      if (visited.has(curFile)) continue;
+      visited.add(curFile);
+      const meta = metadataByFile.get(curFile);
+      if (
+        meta?.symbols.some(
+          (s) => s.name === sym || s.name.startsWith(sym + ".")
+        )
+      ) {
+        return { targetFile: curFile, targetSymbol: sym };
+      }
+      if (depth >= 4) continue;
+      for (const link of reexportLinksByFile.get(curFile) ?? []) {
+        if (!link.bindings?.length) {
+          queue.push({ file: link.targetFile, sym, depth: depth + 1 });
+        } else {
+          const match = link.bindings.find((b) => b.localName === sym || b.importedName === sym);
+          if (match) {
+            queue.push({ file: link.targetFile, sym: match.importedName, depth: depth + 1 });
+          }
+        }
+      }
+    }
+    return { targetFile: startFile, targetSymbol: symbolName };
+  };
+
+  const symbolEdges: SymbolReferenceEdge[] = [];
+  const seenSymbolEdgeIds = new Set<string>();
+  for (const file of targetFiles) {
+    const meta = metadataByFile.get(file.relPath);
+    const localMap = resolvedBindingMap.get(file.relPath);
+    if (!meta?.symbolRefs?.length || !localMap) continue;
+
+    for (const ref of meta.symbolRefs) {
+      const binding = localMap.get(ref.localName);
+      if (!binding) continue;
+      const rawTargetSym =
+        binding.importedName === "*" ? ref.memberName : binding.importedName;
+      if (!rawTargetSym) continue;
+      const { targetFile, targetSymbol } = resolveDefiningTarget(
+        binding.targetFile,
+        rawTargetSym
+      );
+      if (!targetFile || targetFile === file.relPath || !fileSet.has(targetFile)) continue;
+      const id = `${file.relPath}:${ref.enclosingSymbol ?? ""}->${targetFile}:${targetSymbol}:${ref.kind}:${ref.line}`;
+      if (seenSymbolEdgeIds.has(id)) continue;
+      seenSymbolEdgeIds.add(id);
+      symbolEdges.push({
+        id,
+        sourceFile: file.relPath,
+        ...(ref.enclosingSymbol ? { sourceSymbol: ref.enclosingSymbol } : {}),
+        targetFile,
+        targetSymbol,
+        kind: ref.kind,
+        line: ref.line
+      });
+      if (symbolEdges.length >= MAX_SYMBOL_EDGES) break;
+    }
+    if (symbolEdges.length >= MAX_SYMBOL_EDGES) break;
+  }
+  symbolEdges.sort(
+    (a, b) =>
+      a.sourceFile.localeCompare(b.sourceFile) ||
+      a.line - b.line ||
+      a.targetFile.localeCompare(b.targetFile) ||
+      a.targetSymbol.localeCompare(b.targetSymbol)
+  );
 
   const inDegrees = new Map<string, number>();
   const outDegrees = new Map<string, number>();
@@ -515,17 +752,113 @@ export async function scanCodeGraph(repoRoot: string): Promise<CodeGraph> {
     .slice(0, 8)
     .map((n) => n.id);
 
+  const repoName = basename(repoRoot) || repoRoot;
+  const blueprint = buildRepoBlueprint({
+    repoName,
+    nodes,
+    edges,
+    modules,
+    symbolEdges,
+    manifests: scan.manifests,
+    readme: scan.readme
+  });
+
+  const cacheMode: CodeGraphCacheStats["mode"] = !useCache
+    ? "disabled"
+    : !loadedCache.exists
+      ? "cold"
+      : reparsedFiles === 0 && removedFiles === 0
+        ? "warm-hit"
+        : "warm-partial";
+
+  const cacheStats: CodeGraphCacheStats = {
+    mode: cacheMode,
+    totalParsedFiles: targetFiles.length,
+    reusedFiles,
+    reparsedFiles,
+    removedFiles,
+    scanDurationMs: Math.max(0, Math.round(performance.now() - startedAt))
+  };
+
   return {
     repoRoot,
-    repoName: basename(repoRoot) || repoRoot,
+    repoName,
     scannedAt: new Date().toISOString(),
     totalFiles: scan.totalFiles,
     truncated: scan.truncated,
     nodes,
     edges,
     modules,
-    entryPoints
+    entryPoints,
+    ...(symbolEdges.length ? { symbolEdges } : {}),
+    blueprint,
+    cacheStats
   };
+}
+
+export interface SymbolReferencesResult {
+  definitions: Array<{ file: string; symbol: SymbolInfo }>;
+  incoming: SymbolReferenceEdge[];
+  outgoing: SymbolReferenceEdge[];
+}
+
+export function findSymbolReferences(
+  graph: CodeGraph,
+  symbolName: string,
+  filePath?: string
+): SymbolReferencesResult {
+  const query = symbolName.trim();
+  if (!query) {
+    return { definitions: [], incoming: [], outgoing: [] };
+  }
+  const needleLower = query.toLowerCase();
+  const normalizedPrefix = filePath?.replace(/\/+$/, "");
+  const matchesPath = (candidate: string) =>
+    !normalizedPrefix ||
+    candidate === normalizedPrefix ||
+    candidate.startsWith(normalizedPrefix + "/");
+
+  const exactDefs: Array<{ file: string; symbol: SymbolInfo }> = [];
+  const ciDefs: Array<{ file: string; symbol: SymbolInfo }> = [];
+  const fuzzyDefs: Array<{ file: string; symbol: SymbolInfo }> = [];
+
+  for (const node of graph.nodes) {
+    if (!matchesPath(node.id)) continue;
+    for (const sym of node.symbols) {
+      if (sym.name === query || sym.name.endsWith("." + query)) {
+        exactDefs.push({ file: node.id, symbol: sym });
+      } else if (
+        sym.name.toLowerCase() === needleLower ||
+        sym.name.toLowerCase().endsWith("." + needleLower)
+      ) {
+        ciDefs.push({ file: node.id, symbol: sym });
+      } else if (sym.name.toLowerCase().includes(needleLower)) {
+        fuzzyDefs.push({ file: node.id, symbol: sym });
+      }
+    }
+  }
+
+  const definitions = exactDefs.length ? exactDefs : ciDefs.length ? ciDefs : fuzzyDefs;
+  const targetNames = new Set(definitions.map((d) => d.symbol.name));
+  if (targetNames.size === 0) targetNames.add(query);
+  const symbolMatchesName = (name?: string) => {
+    if (!name) return false;
+    if (targetNames.has(name) || name === query) return true;
+    const lower = name.toLowerCase();
+    return lower === needleLower || lower.endsWith("." + needleLower);
+  };
+
+  const allSymbolEdges = graph.symbolEdges ?? [];
+  const incoming = allSymbolEdges.filter(
+    (edge) =>
+      symbolMatchesName(edge.targetSymbol) && matchesPath(edge.targetFile)
+  );
+  const outgoing = allSymbolEdges.filter(
+    (edge) =>
+      symbolMatchesName(edge.sourceSymbol) && matchesPath(edge.sourceFile)
+  );
+
+  return { definitions, incoming, outgoing };
 }
 
 export function computeBlastRadius(

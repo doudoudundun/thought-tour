@@ -13,6 +13,8 @@ import {
   RefreshCw,
   Rows2,
   Send,
+  ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Square,
   Wrench,
@@ -35,6 +37,7 @@ export type ChatLayoutMode = "tabs" | "split";
 
 interface ChatPanelProps {
   open: boolean;
+  docked?: boolean;
   mode: ChatLayoutMode;
   activeTab: ChatChannel;
   focusTrigger: number;
@@ -54,6 +57,7 @@ interface ChatPanelProps {
   analyzingDossier: boolean;
   onChangeMode: (mode: ChatLayoutMode) => void;
   onChangeTab: (tab: ChatChannel) => void;
+  onDockAsPane?: () => void;
   onClose: () => void;
   onSendActor: (message: string, reset?: boolean) => Promise<void>;
   onStopActor: () => Promise<void>;
@@ -275,6 +279,7 @@ function ChatMarkdownBody({
 
 export function ChatPanel({
   open,
+  docked = false,
   mode,
   activeTab,
   focusTrigger,
@@ -293,6 +298,7 @@ export function ChatPanel({
   analyzingDossier,
   onChangeMode,
   onChangeTab,
+  onDockAsPane,
   onClose,
   onSendActor,
   onStopActor,
@@ -323,7 +329,7 @@ export function ChatPanel({
     skills.find((s) => s.id === selectedSkillId) ?? skills[0];
 
   return (
-    <aside className="chat-panel" aria-label="双模型工作台对话">
+    <aside className={`chat-panel${docked ? " is-docked" : ""}`} aria-label="双模型工作台对话">
       <div className="pane-header chat-panel-header">
         {mode === "tabs" ? (
           <div className="chat-tabs" role="tablist" aria-label="对话频道切换">
@@ -358,6 +364,17 @@ export function ChatPanel({
         )}
 
         <div className="chat-header-actions">
+          {!docked && onDockAsPane && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={onDockAsPane}
+              title="将双模型对话停靠为可拖拽分屏面板"
+            >
+              <Columns2 size={11} />
+              <span>停靠分屏</span>
+            </button>
+          )}
           <button
             type="button"
             className={`btn-icon${mode === "split" ? " active" : ""}`}
@@ -865,6 +882,40 @@ function NarratorBox({
                   {dossier.pivots.join("；")}
                 </div>
               )}
+              {dossier.subGoals && dossier.subGoals.length > 0 && (
+                <div className="chat-dossier-subgoals">
+                  <strong>子目标进度：</strong>
+                  {dossier.subGoals.map((goal) => (
+                    <button
+                      key={goal.id}
+                      type="button"
+                      className={`chat-goal-pill is-${goal.status}`}
+                      onClick={() => {
+                        if (goal.stepIndices[0] !== undefined) onSelectStep(goal.stepIndices[0]);
+                        else if (goal.files[0]) onInspectFile(goal.files[0]);
+                      }}
+                      title={goal.summary || goal.title}
+                    >
+                      {goal.title}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {dossier.hypotheses && dossier.hypotheses.length > 0 && (
+                <div className="chat-dossier-hypotheses">
+                  <strong>假设账本：</strong>
+                  {dossier.hypotheses
+                    .slice(0, 4)
+                    .map((h) => `[${h.status === "confirmed" ? "已证实" : h.status === "refuted" ? "已推翻" : "待验证"}] ${h.claim}`)
+                    .join("；")}
+                </div>
+              )}
+              {dossier.coverageGaps && dossier.coverageGaps.length > 0 && (
+                <div className="chat-dossier-gaps">
+                  <strong>未覆盖缺口：</strong>
+                  {dossier.coverageGaps.map((g) => `${g.area}（${g.reason}）`).join("；")}
+                </div>
+              )}
             </>
           ) : (
             <div className="chat-dossier-summary">正在整理历史步骤意图…</div>
@@ -901,6 +952,23 @@ function NarratorBox({
                 }${msg.status === "error" ? " is-error" : ""}`}
               >
                 <div className="chat-bubble-body">
+                  {msg.role === "assistant" && msg.toolTraces && msg.toolTraces.length > 0 && (
+                    <details className="chat-tool-traces">
+                      <summary className="chat-tool-traces-summary">
+                        <Wrench size={11} />
+                        <span>已主动取证 {msg.toolTraces.length} 次</span>
+                      </summary>
+                      <div className="chat-tool-trace-list">
+                        {msg.toolTraces.map((trace) => (
+                          <div key={trace.id} className={`chat-tool-trace-item is-${trace.status}`}>
+                            <code>{trace.toolName}</code>
+                            <span className="chat-tool-trace-desc">{trace.summary}</span>
+                            <span className="chat-tool-trace-ms input-mono">{trace.durationMs}ms</span>
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+                  )}
                   {msg.status === "pending" && !msg.content ? (
                     <span className="chat-typing">正在结合上下文与剧本拆解…</span>
                   ) : (
@@ -915,8 +983,31 @@ function NarratorBox({
                   )}
                 </div>
                 {msg.role === "assistant" &&
-                  (msg.contextStepIndex !== undefined || msg.contextFile) && (
+                  (msg.contextStepIndex !== undefined || msg.contextFile || msg.grounding) && (
                     <div className="chat-step-chips">
+                      {msg.grounding && (
+                        <span
+                          className={`chat-grounding-badge is-${msg.grounding.status}`}
+                          title={
+                            msg.grounding.status === "flagged"
+                              ? `检测到 ${msg.grounding.issues.length} 处待核验引用`
+                              : `引用核验通过 (${Math.round(msg.grounding.score * 100)}%)`
+                          }
+                        >
+                          {msg.grounding.status === "flagged" ? (
+                            <ShieldAlert size={10} />
+                          ) : (
+                            <ShieldCheck size={10} />
+                          )}
+                          <span>
+                            {msg.grounding.status === "repaired"
+                              ? "引用已修复"
+                              : msg.grounding.status === "flagged"
+                                ? `待核验 ${msg.grounding.issues.length}`
+                                : "引用已核验"}
+                          </span>
+                        </span>
+                      )}
                       {msg.contextStepIndex !== undefined && (
                         <button
                           type="button"

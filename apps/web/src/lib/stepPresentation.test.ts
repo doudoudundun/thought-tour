@@ -1,0 +1,1111 @@
+import { describe, expect, it } from "vitest";
+import type { CodeGraph, TourSession, TourStep } from "@thought-tour/shared";
+import {
+  analyzeStepContractBridge,
+  buildFallbackNextStepUsage,
+  computeImportantFileMap,
+  extractMentionedFiles,
+  extractStepEvidence,
+  extractStepPitfalls,
+  findHighlightIntervals,
+  formatScannablePoints,
+  formatStepAction,
+  getHighlightedStepFiles,
+  getNextStepDirection,
+  getPriorStepAnchor,
+  getStepFileSearchContext,
+  getUpcomingFileMap,
+  highlightQuerySegments,
+  highlightSyntaxTokens,
+  parseDependencyResult,
+  parseDiffLines,
+  parseGlobFileGroups,
+  parseSearchResultGroups,
+  pickPreferredStepFile,
+  resolveAutoToolPaneLayout,
+  tokenizeResultMentions,
+  tokenizeRichHighlights
+} from "./stepPresentation.js";
+
+function makeStep(index: number, patch: Partial<TourStep> = {}): TourStep {
+  return {
+    id: `step:${index}`,
+    index,
+    timestamp: "2026-12-05T00:00:00Z",
+    phase: "search",
+    actionKind: "glob",
+    toolName: "list_files",
+    toolArgs: {},
+    toolSummary: "List workspace files",
+    rawReasoning: "",
+    targetFiles: [],
+    blastRadiusFiles: [],
+    narrator: {
+      source: "llm",
+      status: "ready",
+      title: `步骤 ${index + 1}：探索步骤`,
+      why: "定位入口文件",
+      whatFound: "找到入口文件"
+    },
+    ...patch
+  };
+}
+
+describe("stepPresentation", () => {
+  it("formats action summaries for glob, grep, find_symbol, read, and deps steps", () => {
+    const globFiles = Array.from({ length: 51 }, (_, i) => `packages/pkg-${i % 3}/src/f${i}.ts`).join("\n");
+    expect(formatStepAction(makeStep(0, { toolOutputPreview: globFiles }))).toEqual({
+      toolLabel: "list_files",
+      targetLabel: "工作区目录",
+      statLabel: "51 个文件"
+    });
+    expect(
+      formatStepAction(
+        makeStep(0, { toolArgs: { path: "apps/server" }, toolOutputPreview: "apps/server/src/server.ts" })
+      )
+    ).toEqual({
+      toolLabel: "list_files",
+      targetLabel: "apps/server",
+      statLabel: "1 个文件"
+    });
+
+    expect(
+      formatStepAction(
+        makeStep(1, {
+          actionKind: "grep",
+          toolName: "search_code",
+          toolArgs: { query: "ThoughtTour", path: "apps" },
+          searchHits: [
+            { file: "apps/server/src/server.ts", line: 31 },
+            { file: "apps/server/src/server.ts", line: 189 },
+            { file: "apps/vscode-extension/src/extension.ts", line: 172 },
+            { file: "apps/vscode-extension/src/extension.ts", line: 244 }
+          ]
+        })
+      )
+    ).toEqual({
+      toolLabel: "search_code",
+      targetLabel: '"ThoughtTour" · apps',
+      statLabel: "4 处命中 · 2 文件"
+    });
+
+    expect(
+      formatStepAction(
+        makeStep(2, {
+          actionKind: "grep",
+          toolName: "find_symbol",
+          toolArgs: { name: "buildExplorationGraph" },
+          searchHits: []
+        })
+      )
+    ).toEqual({
+      toolLabel: "find_symbol",
+      targetLabel: '"buildExplorationGraph"',
+      statLabel: "0 处命中"
+    });
+
+    expect(
+      formatStepAction(
+        makeStep(3, {
+          phase: "read",
+          actionKind: "read",
+          toolName: "read_file",
+          primaryFile: "apps/server/src/server.ts",
+          focusRange: { startLine: 10, endLine: 50, symbolName: "startServer" }
+        })
+      )
+    ).toEqual({
+      toolLabel: "read_file",
+      targetLabel: "apps/server/src/server.ts",
+      targetFile: "apps/server/src/server.ts",
+      targetLine: 10,
+      rangeLabel: "L10–50",
+      symbolLabel: "startServer",
+      statLabel: "41 行"
+    });
+
+    expect(
+      formatStepAction(
+        makeStep(4, {
+          phase: "read",
+          actionKind: "deps",
+          toolName: "inspect_dependencies",
+          primaryFile: "apps/server/src/state.ts",
+          discoveredFiles: [
+            { file: "apps/server/src/state.ts", role: "focus" },
+            { file: "packages/shared/src/types.ts", role: "dependency", reason: "直接依赖" },
+            { file: "packages/narrator/src/index.ts", role: "dependency", reason: "直接依赖" }
+          ]
+        })
+      )
+    ).toEqual({
+      toolLabel: "inspect_dependencies",
+      targetLabel: "apps/server/src/state.ts",
+      targetFile: "apps/server/src/state.ts",
+      statLabel: "2 关联依赖"
+    });
+  });
+
+  it("extracts module-bucketed chips for large glob outputs and direct chips for small glob outputs", () => {
+    const manyFiles = [
+      ...Array.from({ length: 8 }, (_, i) => `apps/web/src/f${i}.ts`),
+      "apps/web/src/App.tsx",
+      ...Array.from({ length: 5 }, (_, i) => `packages/narrator/src/n${i}.ts`),
+      "packages/narrator/src/index.ts",
+      "apps/server/src/server.ts",
+      "apps/server/src/state.ts",
+      "packages/shared/src/types.ts",
+      "packages/code-graph/src/analyzer.ts",
+      "packages/trace-ingest/src/open-cot-runner.ts",
+      "README.md"
+    ];
+
+    const large = extractStepEvidence(
+      makeStep(0, { toolOutputPreview: manyFiles.join("\n") })
+    );
+    expect(large.rawLineCount).toBe(manyFiles.length);
+    expect(large.overflowCount).toBe(1);
+    expect(large.chips).toHaveLength(6);
+    expect(large.chips[0]).toMatchObject({
+      label: "apps/web",
+      meta: "9 文件",
+      file: "apps/web/src/App.tsx",
+      tone: "teal"
+    });
+    expect(large.chips[1]).toMatchObject({
+      label: "packages/narrator",
+      meta: "6 文件",
+      file: "packages/narrator/src/index.ts",
+      tone: "teal"
+    });
+
+    const smallFiles = [
+      "apps/server/src/server.ts",
+      "apps/server/src/state.ts",
+      "packages/shared/src/types.ts"
+    ];
+    const small = extractStepEvidence(
+      makeStep(0, { toolOutputPreview: smallFiles.join("\n") })
+    );
+    expect(small.overflowCount).toBe(0);
+    expect(small.chips.map((c) => c.file)).toEqual(smallFiles);
+    expect(small.chips[0]).toMatchObject({
+      label: "server.ts",
+      meta: "server/src",
+      tone: "teal"
+    });
+  });
+
+  it("deduplicates grep hits per file and extracts read, deps, and fallback evidence cleanly", () => {
+    const grepEvidence = extractStepEvidence(
+      makeStep(1, {
+        actionKind: "grep",
+        toolName: "search_code",
+        searchHits: [
+          { file: "apps/server/src/state.ts", line: 788, preview: "addStep(" },
+          { file: "apps/vscode-extension/src/extension.ts", line: 172, preview: "a" },
+          { file: "apps/vscode-extension/src/extension.ts", line: 244, preview: "b" },
+          { file: "apps/vscode-extension/src/extension.ts", line: 380, preview: "c" },
+          { file: "apps/web/src/hooks/useWorkbench.ts", line: 20, preview: "ws" },
+          { file: "apps/server/src/cli.ts", line: 10 },
+          { file: "packages/shared/src/types.ts", line: 1 },
+          { file: "apps/web/src/App.tsx", line: 1 }
+        ]
+      })
+    );
+    expect(grepEvidence.overflowCount).toBe(1);
+    expect(grepEvidence.chips).toHaveLength(5);
+    expect(grepEvidence.chips[0]).toMatchObject({
+      label: "extension.ts:172",
+      meta: "×3",
+      file: "apps/vscode-extension/src/extension.ts",
+      line: 172,
+      tone: "teal"
+    });
+
+    const readEvidence = extractStepEvidence(
+      makeStep(2, {
+        phase: "read",
+        actionKind: "read",
+        toolName: "read_file",
+        primaryFile: "apps/server/src/server.ts",
+        focusRange: { startLine: 250, endLine: 310, symbolName: "startServer" },
+        discoveredFiles: [
+          { file: "apps/server/src/server.ts", role: "focus" },
+          { file: "apps/server/src/state.ts", role: "dependency", reason: "状态读写" }
+        ],
+        toolOutputPreview: "250: const graph = state.graph;\n251: if (!graph) return;",
+        narrator: {
+          source: "heuristic",
+          status: "ready",
+          title: "精读 server.ts",
+          why: "",
+          whatFound: ""
+        }
+      })
+    );
+    expect(readEvidence.resultText).toContain("250: const graph = state.graph;");
+    expect(readEvidence.chips[0]).toMatchObject({
+      label: "server.ts",
+      meta: "L250–310 · startServer",
+      file: "apps/server/src/server.ts",
+      line: 250,
+      tone: "emerald"
+    });
+    expect(readEvidence.chips[1]).toMatchObject({
+      label: "state.ts",
+      meta: "状态读写",
+      tone: "neutral"
+    });
+
+    const depsEvidence = extractStepEvidence(
+      makeStep(3, {
+        phase: "read",
+        actionKind: "deps",
+        primaryFile: "apps/server/src/state.ts",
+        discoveredFiles: [
+          { file: "apps/server/src/state.ts", role: "focus" },
+          { file: "packages/shared/src/types.ts", role: "dependency", reason: "直接依赖" }
+        ]
+      })
+    );
+    expect(depsEvidence.chips).toHaveLength(1);
+    expect(depsEvidence.chips[0]).toMatchObject({
+      label: "types.ts",
+      meta: "直接依赖",
+      tone: "violet"
+    });
+  });
+
+  it("returns prior step anchor only after step 0", () => {
+    const session: TourSession = {
+      id: "s1",
+      title: "test",
+      task: "test",
+      sourceKind: "open-cot-api",
+      repoRoot: "/repo",
+      status: "completed",
+      activeStepIndex: 1,
+      liveFollow: false,
+      createdAt: "2026-12-05T00:00:00Z",
+      updatedAt: "2026-12-05T00:00:00Z",
+      steps: [
+        makeStep(0, {
+          narrator: {
+            source: "llm",
+            status: "ready",
+            title: "步骤 1：扫描仓库入口",
+            why: "先看结构",
+            whatFound: "确认存在 server.ts 与 App.tsx。"
+          }
+        }),
+        makeStep(1)
+      ]
+    };
+
+    expect(getPriorStepAnchor(null, 1)).toBeNull();
+    expect(getPriorStepAnchor(session, 0)).toBeNull();
+    expect(getPriorStepAnchor(session, 1)).toEqual({
+      stepIndex: 0,
+      title: "扫描仓库入口",
+      whatFound: "确认存在 server.ts 与 App.tsx。"
+    });
+  });
+
+  it("resolves automatic tool pane layout per actionKind and code file availability", () => {
+    expect(resolveAutoToolPaneLayout(null, false)).toBe("collapsed");
+    expect(resolveAutoToolPaneLayout(makeStep(0, { actionKind: "glob" }), false, false)).toBe("expanded");
+    expect(resolveAutoToolPaneLayout(makeStep(0, { actionKind: "glob" }), false, true)).toBe("split");
+    expect(resolveAutoToolPaneLayout(makeStep(0, { actionKind: "glob" }), true)).toBe("split");
+    expect(resolveAutoToolPaneLayout(makeStep(1, { actionKind: "grep" }), false)).toBe("split");
+    expect(resolveAutoToolPaneLayout(makeStep(2, { actionKind: "deps" }), false)).toBe("split");
+    expect(resolveAutoToolPaneLayout(makeStep(3, { actionKind: "read" }), false)).toBe("collapsed");
+    expect(
+      resolveAutoToolPaneLayout(
+        makeStep(4, { actionKind: "bash", toolOutputPreview: "diff" }),
+        false,
+        false
+      )
+    ).toBe("expanded");
+    expect(
+      resolveAutoToolPaneLayout(
+        makeStep(4, { actionKind: "bash", primaryFile: "a.ts", toolOutputPreview: "diff" }),
+        false
+      )
+    ).toBe("split");
+    expect(
+      resolveAutoToolPaneLayout(
+        makeStep(5, { actionKind: "thought", toolOutputPreview: "", assistantText: "" }),
+        false
+      )
+    ).toBe("collapsed");
+  });
+
+  it("computes next step direction and earliest upcoming file badges", () => {
+    const session: TourSession = {
+      id: "s-dir",
+      title: "dir",
+      task: "dir",
+      sourceKind: "open-cot-api",
+      repoRoot: "/repo",
+      status: "completed",
+      activeStepIndex: 0,
+      liveFollow: false,
+      createdAt: "2026-12-05T00:00:00Z",
+      updatedAt: "2026-12-05T00:00:00Z",
+      steps: [
+        makeStep(0, { actionKind: "glob" }),
+        makeStep(1, {
+          actionKind: "grep",
+          toolName: "search_code",
+          toolArgs: { query: "startServer" },
+          primaryFile: "apps/server/src/server.ts",
+          targetFiles: ["apps/server/src/server.ts", "apps/server/src/cli.ts"],
+          narrator: {
+            source: "llm",
+            status: "ready",
+            title: "步骤 2：搜索 startServer",
+            why: "承接目录结构，定位服务启动入口。",
+            whatFound: "命中两处。"
+          }
+        }),
+        makeStep(2, {
+          phase: "read",
+          actionKind: "read",
+          toolName: "read_file",
+          primaryFile: "apps/server/src/state.ts",
+          targetFiles: ["apps/server/src/state.ts", "apps/server/src/server.ts"]
+        })
+      ]
+    };
+
+    expect(getNextStepDirection(session, 2)).toBeNull();
+    expect(getNextStepDirection(session, 0)).toMatchObject({
+      stepIndex: 1,
+      title: "搜索 startServer",
+      toolLabel: "search_code",
+      reason: "承接目录结构，定位服务启动入口。"
+    });
+
+    const upcoming = getUpcomingFileMap(session, 0);
+    expect(upcoming.get("apps/server/src/server.ts")).toEqual({
+      stepIndex: 1,
+      isImmediateNext: true,
+      label: "下一步 #2"
+    });
+    expect(upcoming.get("apps/server/src/state.ts")).toEqual({
+      stepIndex: 2,
+      isImmediateNext: false,
+      label: "后续 #3"
+    });
+  });
+
+  it("parses glob groups, grouped search hits, safe highlight segments, deps, and diff lines", () => {
+    const graph: CodeGraph = {
+      repoRoot: "/repo",
+      repoName: "repo",
+      scannedAt: "2026-12-05T00:00:00Z",
+      totalFiles: 3,
+      truncated: false,
+      entryPoints: ["apps/server/src/cli.ts"],
+      modules: [],
+      edges: [],
+      nodes: [
+        {
+          id: "apps/server/src/cli.ts",
+          label: "cli.ts",
+          moduleId: "apps/server",
+          language: "typescript",
+          lineCount: 60,
+          inDegree: 0,
+          outDegree: 1,
+          pageRank: 0.5,
+          isEntryPoint: true,
+          symbols: [],
+          x: 0,
+          y: 0
+        }
+      ]
+    };
+
+    const globGroups = parseGlobFileGroups(
+      makeStep(0, {
+        toolOutputPreview: [
+          "apps/server/src/state.ts",
+          "apps/server/src/cli.ts",
+          "packages/shared/src/types.ts"
+        ].join("\n")
+      }),
+      graph
+    );
+    expect(globGroups[0].group).toBe("apps/server");
+    expect(globGroups[0].files[0]).toMatchObject({
+      path: "apps/server/src/cli.ts",
+      name: "src/cli.ts",
+      isEntry: true,
+      lineCount: 60
+    });
+
+    const parsedSearch = parseSearchResultGroups(
+      makeStep(1, {
+        actionKind: "grep",
+        toolName: "search_code",
+        toolArgs: { query: "foo(bar)[" },
+        searchHits: [],
+        toolOutputPreview: [
+          "b.ts:20: call foo(bar)[0]",
+          "a.ts:10: import FOO(BAR)[1]",
+          "b.ts:45: return foo(bar)[2]"
+        ].join("\n")
+      })
+    );
+    expect(parsedSearch.totalHits).toBe(3);
+    expect(parsedSearch.groups.map((g) => g.file)).toEqual(["b.ts", "a.ts"]);
+
+    expect(highlightQuerySegments("import FOO(BAR)[1];", "foo(bar)[")).toEqual([
+      { text: "import ", match: false },
+      { text: "FOO(BAR)[", match: true },
+      { text: "1];", match: false }
+    ]);
+    expect(highlightQuerySegments("plain text", "")).toEqual([
+      { text: "plain text", match: false }
+    ]);
+
+    const deps = parseDependencyResult(
+      makeStep(2, {
+        actionKind: "deps",
+        toolOutputPreview: [
+          "Dependencies: packages/shared/src/types.ts",
+          "Direct importers: apps/server/src/server.ts",
+          "Affected importers: none in graph"
+        ].join("\n"),
+        blastRadiusFiles: ["apps/server/src/cli.ts"]
+      })
+    );
+    expect(deps).toEqual({
+      upstream: ["packages/shared/src/types.ts"],
+      directImporters: ["apps/server/src/server.ts"],
+      affectedImporters: ["apps/server/src/cli.ts"]
+    });
+
+    const diff = parseDiffLines(
+      [
+        "diff --git a/src/a.ts b/src/a.ts",
+        "@@ -1,2 +1,2 @@",
+        "-oldLine()",
+        "+newLine()",
+        " unchanged()"
+      ].join("\n")
+    );
+    expect(diff.map((d) => [d.kind, d.file])).toEqual([
+      ["file", "src/a.ts"],
+      ["hunk", undefined],
+      ["del", undefined],
+      ["add", undefined],
+      ["context", undefined]
+    ]);
+  });
+
+  it("extracts bounded file mentions, computes importance tiers, picks preferred step files, and tokenizes result mentions", () => {
+    const candidateFiles = [
+      "apps/server/src/server.ts",
+      "apps/server/src/server.tsx",
+      "apps/server/src/cli.ts",
+      "apps/web/src/App.tsx",
+      "apps/web/src/main.tsx",
+      "packages/narrator/src/index.ts",
+      "packages/shared/src/index.ts",
+      "packages/narrator/src/helper.ts",
+      "packages/shared/src/helper.ts",
+      "apps/vscode-extension/src/extension.ts"
+    ];
+
+    const mentioned = extractMentionedFiles(
+      [
+        "确认存在 apps/server/src/server.ts、cli.ts，apps/web/src/App.tsx 和 packages/narrator 的 helper.ts。",
+        "不要误伤 index.ts。"
+      ],
+      candidateFiles
+    );
+    expect(mentioned.has("apps/server/src/server.ts")).toBe(true);
+    expect(mentioned.has("apps/server/src/server.tsx")).toBe(false);
+    expect(mentioned.has("apps/server/src/cli.ts")).toBe(true);
+    expect(mentioned.has("apps/web/src/App.tsx")).toBe(true);
+    expect(mentioned.has("packages/narrator/src/helper.ts")).toBe(true);
+    expect(mentioned.has("packages/shared/src/helper.ts")).toBe(false);
+    expect(mentioned.has("packages/narrator/src/index.ts")).toBe(false);
+
+    const graph: CodeGraph = {
+      repoRoot: "/repo",
+      repoName: "repo",
+      scannedAt: "2026-12-05T00:00:00Z",
+      totalFiles: candidateFiles.length,
+      truncated: false,
+      entryPoints: ["apps/server/src/cli.ts", "apps/web/src/main.tsx"],
+      modules: [],
+      edges: [],
+      nodes: []
+    };
+
+    const step0 = makeStep(0, {
+      actionKind: "glob",
+      primaryFile: undefined,
+      narrator: {
+        source: "llm",
+        status: "ready",
+        title: "步骤 1：扫描仓库入口",
+        why: "先确认整体文件分布",
+        whatFound: "确认存在 apps/server/src/server.ts、cli.ts，apps/web/src/App.tsx。"
+      }
+    });
+    const session: TourSession = {
+      id: "s-imp",
+      title: "imp",
+      task: "imp",
+      sourceKind: "open-cot-api",
+      repoRoot: "/repo",
+      status: "completed",
+      activeStepIndex: 0,
+      liveFollow: false,
+      createdAt: "2026-12-05T00:00:00Z",
+      updatedAt: "2026-12-05T00:00:00Z",
+      steps: [
+        step0,
+        makeStep(1, {
+          actionKind: "grep",
+          toolName: "search_code",
+          primaryFile: "apps/vscode-extension/src/extension.ts",
+          targetFiles: ["apps/vscode-extension/src/extension.ts"]
+        }),
+        makeStep(2, {
+          actionKind: "read",
+          toolName: "read_file",
+          primaryFile: "packages/narrator/src/index.ts",
+          targetFiles: ["packages/narrator/src/index.ts"]
+        })
+      ]
+    };
+
+    const map = computeImportantFileMap(session, step0, graph, candidateFiles);
+    expect(map.get("apps/vscode-extension/src/extension.ts")).toMatchObject({
+      tier: "next",
+      score: 100,
+      badge: "下一步 #2",
+      stepIndex: 1
+    });
+    expect(map.get("apps/server/src/server.ts")).toMatchObject({
+      tier: "key",
+      score: 80,
+      badge: "本步重点",
+      mentioned: true
+    });
+    expect(map.get("packages/narrator/src/index.ts")).toMatchObject({
+      tier: "upcoming",
+      score: 70,
+      badge: "后续 #3",
+      stepIndex: 2
+    });
+    expect(map.get("apps/web/src/main.tsx")).toMatchObject({
+      tier: "entry",
+      score: 30,
+      badge: "入口",
+      isEntry: true
+    });
+
+    const highlighted = getHighlightedStepFiles(session, step0, graph, candidateFiles, 4);
+    expect(highlighted.map((item) => item.file)).toEqual([
+      "apps/vscode-extension/src/extension.ts",
+      "apps/server/src/cli.ts",
+      "apps/server/src/server.ts",
+      "apps/web/src/App.tsx"
+    ]);
+
+    expect(pickPreferredStepFile(session, step0, graph, candidateFiles)).toBe(
+      "apps/server/src/cli.ts"
+    );
+    expect(
+      pickPreferredStepFile(
+        session,
+        makeStep(0, {
+          actionKind: "glob",
+          primaryFile: undefined,
+          narrator: { source: "heuristic", status: "ready", title: "扫描", why: "x", whatFound: "" }
+        }),
+        graph,
+        candidateFiles
+      )
+    ).toBe("apps/vscode-extension/src/extension.ts");
+
+    expect(
+      tokenizeResultMentions(
+        "确认存在 apps/server/src/server.ts、cli.ts 与 server.tsx 片段。",
+        candidateFiles
+      )
+    ).toEqual([
+      { text: "确认存在 " },
+      { text: "apps/server/src/server.ts", file: "apps/server/src/server.ts" },
+      { text: "、" },
+      { text: "cli.ts", file: "apps/server/src/cli.ts" },
+      { text: " 与 " },
+      { text: "server.tsx", file: "apps/server/src/server.tsx" },
+      { text: " 片段。" }
+    ]);
+  });
+
+  it("extracts per-file search context and overlays inline search highlights across syntax tokens", () => {
+    const grepStep = makeStep(1, {
+      actionKind: "grep",
+      toolName: "search_code",
+      toolArgs: { query: "ThoughtTour" },
+      searchHits: [
+        { file: "apps/server/src/server.ts", line: 189, preview: "Promise<ThoughtTourServer>" },
+        { file: "apps/server/src/server.ts", line: 31, preview: "export interface ThoughtTourServer {" },
+        { file: "apps/server/src/server.ts", line: 189, preview: "duplicate line" },
+        { file: "apps/server/src/cli.ts", line: 47, preview: "ThoughtTour is running" }
+      ]
+    });
+
+    const ctx = getStepFileSearchContext(grepStep, "apps/server/src/server.ts");
+    expect(ctx.query).toBe("ThoughtTour");
+    expect(ctx.allowWhitespaceFallback).toBe(false);
+    expect(ctx.hitLines).toEqual([31, 189]);
+    expect(ctx.hitLineSet.has(31)).toBe(true);
+    expect(ctx.hitLineSet.has(189)).toBe(true);
+    expect(ctx.totalStepHits).toBe(4);
+    expect(ctx.totalStepFiles).toBe(2);
+
+    // Fallback parsing from toolOutputPreview + pattern whitespace fallback
+    const patternStep = makeStep(2, {
+      actionKind: "grep",
+      toolName: "search_code",
+      toolArgs: { pattern: "websocket narrator" },
+      searchHits: [],
+      toolOutputPreview: "apps/server/src/server.ts:42: attach websocket and narrator\n"
+    });
+    const patCtx = getStepFileSearchContext(patternStep, "apps/server/src/server.ts");
+    expect(patCtx.allowWhitespaceFallback).toBe(true);
+    expect(patCtx.hitLines).toEqual([42]);
+
+    // Safe alternation and whitespace fallback intervals
+    expect(findHighlightIntervals("const ws = new WebSocket();", "ws|WebSocket")).toEqual([
+      { start: 6, end: 8 },
+      { start: 15, end: 24 }
+    ]);
+    expect(
+      highlightQuerySegments("attach websocket and narrator", "websocket narrator", true)
+    ).toEqual([
+      { text: "attach ", match: false },
+      { text: "websocket", match: true },
+      { text: " and ", match: false },
+      { text: "narrator", match: true }
+    ]);
+
+    // Cross-token highlight slicing preserves token kinds cleanly
+    const tokens = [
+      { kind: "kw", text: "export" },
+      { kind: "plain", text: " " },
+      { kind: "kw", text: "interface" },
+      { kind: "plain", text: " " },
+      { kind: "type", text: "ThoughtTourServer" }
+    ];
+    expect(highlightSyntaxTokens(tokens, "ThoughtTour")).toEqual([
+      { kind: "kw", text: "export", match: false },
+      { kind: "plain", text: " ", match: false },
+      { kind: "kw", text: "interface", match: false },
+      { kind: "plain", text: " ", match: false },
+      { kind: "type", text: "ThoughtTour", match: true },
+      { kind: "type", text: "Server", match: false }
+    ]);
+
+    expect(highlightSyntaxTokens(tokens, "interface Thought")).toEqual([
+      { kind: "kw", text: "export", match: false },
+      { kind: "plain", text: " ", match: false },
+      { kind: "kw", text: "interface", match: true },
+      { kind: "plain", text: " ", match: true },
+      { kind: "type", text: "Thought", match: true },
+      { kind: "type", text: "TourServer", match: false }
+    ]);
+  });
+
+  it("analyzes contract bridge symbols between consecutive steps and derives fallback handoff & pitfalls", () => {
+    const graph: CodeGraph = {
+      repoRoot: "/repo",
+      repoName: "repo",
+      scannedAt: "2026-12-05T00:00:00Z",
+      totalFiles: 2,
+      truncated: true,
+      entryPoints: ["apps/server/src/server.ts"],
+      modules: [],
+      edges: [],
+      nodes: [
+        {
+          id: "packages/shared/src/types.ts",
+          label: "types.ts",
+          moduleId: "packages/shared",
+          language: "typescript",
+          lineCount: 450,
+          inDegree: 0,
+          outDegree: 0,
+          pageRank: 0.9,
+          isEntryPoint: false,
+          x: 0,
+          y: 0,
+          symbols: [
+            { name: "LanguageKind", kind: "type", startLine: 1, endLine: 11, exported: true },
+            { name: "CodeGraph", kind: "interface", startLine: 62, endLine: 72, exported: true },
+            { name: "TourStep", kind: "interface", startLine: 136, endLine: 156, exported: true },
+            { name: "TourSession", kind: "interface", startLine: 219, endLine: 239, exported: true },
+            { name: "CodeGraphExtra", kind: "interface", startLine: 300, endLine: 310, exported: true }
+          ]
+        }
+      ]
+    };
+
+    const step2 = makeStep(2, {
+      phase: "read",
+      actionKind: "read",
+      toolName: "read_file",
+      primaryFile: "packages/shared/src/types.ts",
+      focusRange: { startLine: 1, endLine: 120, symbolName: "LanguageKind" },
+      blastRadiusFiles: Array.from({ length: 12 }, (_, i) => `f${i}.ts`),
+      narrator: {
+        source: "llm",
+        status: "ready",
+        title: "步骤 3：精读共享类型",
+        why: "核对契约",
+        whatFound: "确认 CodeGraph。"
+      }
+    });
+
+    const step3 = makeStep(3, {
+      phase: "read",
+      actionKind: "read",
+      toolName: "read_file",
+      primaryFile: "apps/server/src/server.ts",
+      focusRange: { startLine: 1, endLine: 120, symbolName: "ServerOptions" },
+      toolOutputPreview:
+        'import type { ChatMessage, CodeGraph, TourSession, TourStep } from "@thought-tour/shared";'
+    });
+
+    const session: TourSession = {
+      id: "s-bridge",
+      title: "bridge",
+      task: "bridge",
+      sourceKind: "open-cot-api",
+      repoRoot: "/repo",
+      status: "completed",
+      activeStepIndex: 2,
+      liveFollow: false,
+      createdAt: "2026-12-05T00:00:00Z",
+      updatedAt: "2026-12-05T00:00:00Z",
+      steps: [makeStep(0), makeStep(1), step2, step3]
+    };
+
+    const bridge = analyzeStepContractBridge(session, step2, graph);
+    expect(bridge).not.toBeNull();
+    expect(bridge?.nextStepIndex).toBe(3);
+    expect(bridge?.nextStepFile).toBe("apps/server/src/server.ts");
+    expect(bridge?.usedInNext.map((s) => s.name)).toEqual(["CodeGraph"]);
+    expect(bridge?.neededOutsideRange.map((s) => s.name)).toEqual(["TourStep", "TourSession"]);
+    expect(bridge?.usedInNext.some((s) => s.name === "CodeGraphExtra")).toBe(false);
+
+    const fallbackUsage = buildFallbackNextStepUsage(bridge, step2);
+    expect(fallbackUsage).toContain("CodeGraph(L62)");
+    expect(fallbackUsage).toContain("TourStep(L136)");
+    expect(fallbackUsage).toContain("server.ts");
+
+    const derivedPitfalls = extractStepPitfalls(step2, graph, bridge);
+    expect(derivedPitfalls).toHaveLength(3);
+    expect(derivedPitfalls[0]).toContain("L1–120");
+    expect(derivedPitfalls[0]).toContain("TourStep(L136)");
+    expect(derivedPitfalls[1]).toContain("12 个文件");
+    expect(derivedPitfalls[2]).toContain("截断");
+
+    const stepWithExplicitPitfalls = makeStep(2, {
+      ...step2,
+      narrator: {
+        ...step2.narrator,
+        pitfalls: ["显式坑点 A", "显式坑点 B", "显式坑点 A"]
+      }
+    });
+    expect(extractStepPitfalls(stepWithExplicitPitfalls, graph, bridge)).toEqual([
+      "显式坑点 A",
+      "显式坑点 B"
+    ]);
+  });
+
+  it("supports whole-word syntax token highlights, scannable point formatting, and rich symbol/field hover tokens", () => {
+    const lineTokens = [
+      { kind: "prop", text: "lineCount" },
+      { kind: "op", text: ":" },
+      { kind: "plain", text: " " },
+      { kind: "type", text: "number" },
+      { kind: "plain", text: " " },
+      { kind: "com", text: "// line" }
+    ];
+    expect(highlightSyntaxTokens(lineTokens, "line", false, true)).toEqual([
+      { kind: "prop", text: "lineCount", match: false },
+      { kind: "op", text: ":", match: false },
+      { kind: "plain", text: " ", match: false },
+      { kind: "type", text: "number", match: false },
+      { kind: "plain", text: " ", match: false },
+      { kind: "com", text: "// ", match: false },
+      { kind: "com", text: "line", match: true }
+    ]);
+
+    const blocks = formatScannablePoints(
+      "读完 types.ts 第 1~120 行：CodeNode 内置 x、y（坐标必填）；FocusRange 含可选 symbolName。"
+    );
+    expect(blocks).toEqual({
+      lead: "读完 types.ts 第 1~120 行",
+      points: ["CodeNode 内置 x、y（坐标必填）", "FocusRange 含可选 symbolName"]
+    });
+
+    const singleLong = formatScannablePoints(
+      "CodeNode 定义了文件节点的几何坐标、核心度评分与全量符号列表，CodeEdge 描述内部模块间的导入导出依赖流向，CodeModule 聚合包级模块边框范围并服务分块渲染，CodeGraph 汇总全图拓扑结构、入口列表与截断状态标识"
+    );
+    expect(singleLong.points.length).toBeGreaterThanOrEqual(3);
+
+    const fileLines = [
+      "export interface CodeNode {", // 1
+      "  id: string;", // 2
+      "  x: number;", // 3
+      "  y: number;", // 4
+      "}", // 5
+      "export interface FocusRange {", // 6
+      "  startLine: number;", // 7
+      "  symbolName?: string;", // 8
+      "}", // 9
+      "export interface DiscoveredFileSignal {", // 10
+      "  file: string;", // 11
+      "  line?: number;", // 12
+      "}" // 13
+    ].join("\n");
+
+    const graph: CodeGraph = {
+      repoRoot: "/repo",
+      repoName: "repo",
+      scannedAt: "2026-12-05T00:00:00Z",
+      totalFiles: 2,
+      truncated: false,
+      entryPoints: [],
+      modules: [],
+      edges: [],
+      nodes: [
+        {
+          id: "packages/shared/src/types.ts",
+          label: "types.ts",
+          moduleId: "packages/shared",
+          language: "typescript",
+          lineCount: 13,
+          inDegree: 0,
+          outDegree: 0,
+          pageRank: 0.9,
+          isEntryPoint: false,
+          x: 0,
+          y: 0,
+          symbols: [
+            { name: "CodeNode", kind: "interface", startLine: 1, endLine: 5, exported: true },
+            { name: "FocusRange", kind: "interface", startLine: 6, endLine: 9, exported: true },
+            {
+              name: "DiscoveredFileSignal",
+              kind: "interface",
+              startLine: 10,
+              endLine: 13,
+              exported: true
+            }
+          ]
+        }
+      ]
+    };
+
+    const segments = tokenizeRichHighlights(
+      "在 types.ts 中使用 HTTP 与 CodeNode.x / y，以及 FocusRange 里的 symbolName 和 DiscoveredFileSignal.line。",
+      {
+        candidateFiles: ["packages/shared/src/types.ts"],
+        targetFile: "packages/shared/src/types.ts",
+        graph,
+        fileContent: fileLines,
+        focusRange: { startLine: 1, endLine: 13 }
+      }
+    );
+
+    expect(segments.find((s) => s.text === "types.ts")).toMatchObject({
+      file: "packages/shared/src/types.ts",
+      kind: "file"
+    });
+    // HTTP is a stopword and must NOT be highlighted
+    expect(segments.find((s) => s.text === "HTTP")).toBeUndefined();
+    expect(segments.find((s) => s.text === "CodeNode.x")).toMatchObject({
+      kind: "field",
+      hoverTarget: {
+        file: "packages/shared/src/types.ts",
+        line: 3,
+        term: "x",
+        kind: "field"
+      }
+    });
+    expect(segments.find((s) => s.text === "y")).toMatchObject({
+      kind: "field",
+      hoverTarget: {
+        file: "packages/shared/src/types.ts",
+        line: 4,
+        term: "y",
+        kind: "field"
+      }
+    });
+    expect(segments.find((s) => s.text === "FocusRange")).toMatchObject({
+      kind: "symbol",
+      hoverTarget: {
+        file: "packages/shared/src/types.ts",
+        line: 6,
+        endLine: 9,
+        term: "FocusRange",
+        kind: "symbol"
+      }
+    });
+    expect(segments.find((s) => s.text === "symbolName")).toMatchObject({
+      kind: "field",
+      hoverTarget: {
+        file: "packages/shared/src/types.ts",
+        line: 8,
+        term: "symbolName",
+        kind: "field"
+      }
+    });
+    expect(segments.find((s) => s.text === "DiscoveredFileSignal.line")).toMatchObject({
+      kind: "field",
+      hoverTarget: {
+        file: "packages/shared/src/types.ts",
+        line: 12,
+        term: "line",
+        kind: "field"
+      }
+    });
+  });
+
+  it("formats structured actor tools and resolves AST symbolEdges in analyzeStepContractBridge", () => {
+    expect(
+      formatStepAction(
+        makeStep(0, {
+          phase: "search",
+          actionKind: "glob",
+          toolName: "get_repo_overview",
+          toolArgs: {},
+          toolSummary: "Inspect repository architecture overview"
+        })
+      )
+    ).toMatchObject({ toolLabel: "get_repo_overview", targetLabel: "项目架构全景" });
+
+    expect(
+      formatStepAction(
+        makeStep(1, {
+          phase: "search",
+          actionKind: "grep",
+          toolName: "find_references",
+          toolArgs: { name: "loadConfig", path: "apps/server" },
+          searchHits: [{ file: "apps/server/src/server.ts", line: 12 }]
+        })
+      )
+    ).toMatchObject({
+      toolLabel: "find_references",
+      targetLabel: '"loadConfig" · apps/server',
+      statLabel: "1 处命中 · 1 文件"
+    });
+
+    expect(
+      formatStepAction(
+        makeStep(2, {
+          phase: "read",
+          actionKind: "read",
+          toolName: "read_symbol",
+          toolArgs: { name: "loadConfig" },
+          primaryFile: "apps/server/src/loader.ts",
+          focusRange: { startLine: 5, endLine: 20 }
+        })
+      )
+    ).toMatchObject({ toolLabel: "read_symbol", symbolLabel: "loadConfig", rangeLabel: "L5–20" });
+
+    const graphWithAst: CodeGraph = {
+      repoRoot: "/repo",
+      repoName: "repo",
+      scannedAt: "2026-12-06T00:00:00Z",
+      totalFiles: 2,
+      truncated: false,
+      modules: [],
+      entryPoints: [],
+      edges: [],
+      nodes: [
+        {
+          id: "packages/shared/src/types.ts",
+          label: "types.ts",
+          moduleId: "packages/shared",
+          language: "typescript",
+          lineCount: 40,
+          inDegree: 1,
+          outDegree: 0,
+          pageRank: 1,
+          isEntryPoint: false,
+          x: 0,
+          y: 0,
+          symbols: [
+            { name: "computeGoal", kind: "function", startLine: 3, endLine: 10, exported: true },
+            { name: "ExtraType", kind: "type", startLine: 25, endLine: 30, exported: true }
+          ]
+        }
+      ],
+      symbolEdges: [
+        {
+          id: "e1",
+          sourceFile: "apps/server/src/state.ts",
+          sourceSymbol: "refreshDossier",
+          targetFile: "packages/shared/src/types.ts",
+          targetSymbol: "computeGoal",
+          kind: "call",
+          line: 90
+        },
+        {
+          id: "e2",
+          sourceFile: "apps/server/src/state.ts",
+          sourceSymbol: "refreshDossier",
+          targetFile: "packages/shared/src/types.ts",
+          targetSymbol: "ExtraType",
+          kind: "type",
+          line: 91
+        }
+      ]
+    };
+
+    const step0 = makeStep(0, {
+      phase: "read",
+      actionKind: "read",
+      primaryFile: "packages/shared/src/types.ts",
+      focusRange: { startLine: 1, endLine: 15 }
+    });
+    const step1 = makeStep(1, {
+      phase: "read",
+      actionKind: "read",
+      primaryFile: "apps/server/src/state.ts",
+      toolOutputPreview: "refreshDossier runs without mentioning names"
+    });
+    const astBridge = analyzeStepContractBridge(
+      {
+        id: "s-ast",
+        title: "ast",
+        task: "ast",
+        sourceKind: "open-cot-api",
+        repoRoot: "/repo",
+        status: "completed",
+        activeStepIndex: 0,
+        liveFollow: false,
+        createdAt: "2026-12-06T00:00:00Z",
+        updatedAt: "2026-12-06T00:00:00Z",
+        steps: [step0, step1]
+      },
+      step0,
+      graphWithAst
+    );
+    expect(astBridge?.usedInNext.map((s) => s.name)).toEqual(["computeGoal"]);
+    expect(astBridge?.neededOutsideRange.map((s) => s.name)).toEqual(["ExtraType"]);
+  });
+});
