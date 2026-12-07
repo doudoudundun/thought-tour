@@ -214,7 +214,12 @@ export function summarizeEndpoint(
   if (config.source === "acp") {
     const acp = acpAgents.find((candidate) => candidate.id === config.acpAgentId) ?? getAcpAgentSpec(config.acpAgentId);
     const acpCommand = config.acpCommand || acp?.command || "";
-    const hasExecutable = acp ? (acp.id === "custom" ? Boolean(acpCommand) : acp.available || acpAgents.length === 0) : Boolean(acpCommand);
+    const hasCustomCommand = Boolean(acpCommand && acp && acpCommand !== acp.command);
+    const hasExecutable = acp
+      ? acp.id === "custom"
+        ? Boolean(acpCommand)
+        : acp.available || hasCustomCommand || acpAgents.length === 0
+      : Boolean(acpCommand);
     const effectiveModel = config.model || (acp ? `ACP:${acp.name}` : acpCommand ? `ACP:${acpCommand}` : undefined);
     return {
       source: config.source,

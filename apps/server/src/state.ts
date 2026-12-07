@@ -36,6 +36,7 @@ import {
   getProviderRedactions,
   listWorkspaceFiles,
   probeAcpAgentModels,
+  resolveAcpPresetCommand,
   resolveProviderConnection,
   resolveProviderEndpoint,
   runAcpTextPrompt,
@@ -376,7 +377,7 @@ export class WorkbenchState {
     if (input.source === "acp") {
       await this.refreshProviders(true);
       const preset = this.acpAgents.find((item) => item.id === input.acpAgentId) ?? getAcpAgentSpec(input.acpAgentId);
-      const command = input.acpCommand?.trim() || preset?.command || "";
+      const command = resolveAcpPresetCommand(preset, input.acpCommand);
       if (!command) {
         throw new InputError("ACP command is required", 400);
       }
@@ -434,7 +435,7 @@ export class WorkbenchState {
     const configured = this.config[role];
     if (configured.source !== "acp") return null;
     const preset = this.acpAgents.find((item) => item.id === configured.acpAgentId) ?? getAcpAgentSpec(configured.acpAgentId);
-    const command = configured.acpCommand?.trim() || preset?.command || "";
+    const command = resolveAcpPresetCommand(preset, configured.acpCommand);
     if (!command) return null;
     const transport: AcpTransportKind = command === "claude-agent-acp" || command === "codex-acp"
       ? "acp-stdio"
@@ -461,7 +462,7 @@ export class WorkbenchState {
   resolveAcpOverride(override?: ActorExecutionOverride | null): EffectiveAcpEndpoint | null {
     if (!override || override.source !== "acp") return null;
     const preset = this.acpAgents.find((item) => item.id === override.acpAgentId) ?? getAcpAgentSpec(override.acpAgentId);
-    const command = override.acpCommand?.trim() || preset?.command || "";
+    const command = resolveAcpPresetCommand(preset, override.acpCommand);
     if (!command) return null;
     const transport: AcpTransportKind = command === "claude-agent-acp" || command === "codex-acp"
       ? "acp-stdio"

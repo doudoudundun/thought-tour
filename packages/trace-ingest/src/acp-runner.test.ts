@@ -2,7 +2,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { basename, delimiter, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { LlmCallTelemetry, TourStep } from "@thought-tour/shared";
-import { discoverAcpAgents } from "./acp-registry.js";
+import { discoverAcpAgents, resolveAcpPresetCommand } from "./acp-registry.js";
 import { AcpSessionPool, probeAcpAgentModels, runAcpAgentTask, runAcpTextPrompt } from "./acp-runner.js";
 
 const tempDirs: string[] = [];
@@ -185,6 +185,83 @@ describe("ACP Agent registry & runner", () => {
     expect(agents.some((a) => a.t3ProviderId === "claudeAgent")).toBe(true);
     expect(agents.some((a) => a.t3ProviderId === "codex")).toBe(true);
     expect(agents.some((a) => a.t3ProviderId === "antigravity")).toBe(true);
+  });
+
+  it("discovers T3-managed Antigravity ACP only as an optional fallback when agy is absent on PATH", async () => {
+    const root = await mkdtemp(join(import.meta.dirname, ".acp-t3-"));
+    tempDirs.push(root);
+
+    const t3Home = join(root, "t3");
+    const platformKey = `${process.platform}-${process.arch}`;
+    const releaseId = "rel-test-001";
+    const binName = process.platform === "win32" ? "antigravity.exe" : "antigravity";
+    const managedDir = join(t3Home, "tools", "antigravity-acp", platformKey, "versions", releaseId);
+    const managedBin = join(managedDir, binName);
+    const providerDir = join(t3Home, "userdata", "providers", "antigravity", "acct-1");
+    await mkdir(managedDir, { recursive: true });
+    await mkdir(join(providerDir, "antigravity-acp"), { recursive: true });
+    await writeFile(
+      join(t3Home, "tools", "antigravity-acp", platformKey, "active.json"),
+      JSON.stringify({ releaseId }),
+      "utf8"
+    );
+    await writeFile(managedBin, process.platform === "win32" ? "" : "#!/bin/sh\n", "utf8");
+    if (process.platform !== "win32") {
+      await chmod(managedBin, 0o755);
+    }
+
+    // 1. No agy on PATH + T3 binary present -> fallback activates
+    const emptyBinDir = join(root, "empty-bin");
+    await mkdir(emptyBinDir, { recursive: true });
+    const fallbackAgents = await discoverAcpAgents({
+      env: { PATH: emptyBinDir },
+      t3Home
+    });
+    const fallbackAgy = fallbackAgents.find((a) => a.id === "antigravity");
+    expect(fallbackAgy).toMatchObject({
+      available: true,
+      command: "agy",
+      resolvedCommand: managedBin,
+      args: ["acp", "--gemini-dir", providerDir, "--app-data-dir", "antigravity-acp"]
+    });
+    expect(resolveAcpPresetCommand(fallbackAgy)).toBe(managedBin);
+    expect(resolveAcpPresetCommand(fallbackAgy, "agy")).toBe(managedBin);
+    expect(resolveAcpPresetCommand(fallbackAgy, "/custom/bin/agy")).toBe("/custom/bin/agy");
+
+    // 2. Real agy on PATH + T3 binary ALSO present -> PATH agy wins
+    const pathBinDir = join(root, "path-bin");
+    await mkdir(pathBinDir, { recursive: true });
+    const agyName = process.platform === "win32" ? "agy.cmd" : "agy";
+    const pathAgy = join(pathBinDir, agyName);
+    await writeFile(pathAgy, process.platform === "win32" ? "@echo off\r\n" : "#!/bin/sh\n", "utf8");
+    if (process.platform !== "win32") {
+      await chmod(pathAgy, 0o755);
+    }
+    const pathAgents = await discoverAcpAgents({
+      env: { PATH: pathBinDir },
+      t3Home
+    });
+    const pathResolvedAgy = pathAgents.find((a) => a.id === "antigravity");
+    expect(pathResolvedAgy).toMatchObject({
+      available: true,
+      command: "agy",
+      resolvedCommand: pathAgy,
+      args: ["acp"]
+    });
+
+    // 3. Neither agy on PATH nor T3 binary exists -> unavailable with default args
+    const emptyT3 = join(root, "empty-t3");
+    await mkdir(emptyT3, { recursive: true });
+    const missingAgents = await discoverAcpAgents({
+      env: { PATH: emptyBinDir },
+      t3Home: emptyT3
+    });
+    expect(missingAgents.find((a) => a.id === "antigravity")).toMatchObject({
+      available: false,
+      command: "agy",
+      resolvedCommand: undefined,
+      args: ["acp"]
+    });
   });
 
   it("probes models and runs full ACP stdio CoT + permission + path-guarded exploration", async () => {

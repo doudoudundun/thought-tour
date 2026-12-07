@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  formatArgsText,
   formatBytes,
   formatContextWindow,
   formatHost,
   formatRelativeTime,
   normalizePath,
+  splitArgsText,
   splitCompactPath
 } from "./drawerFormat.js";
 
@@ -81,5 +83,36 @@ describe("drawerFormat", () => {
     expect(formatHost("https://api.openai.com/")).toBe("api.openai.com");
     expect(formatHost("http://localhost:4318/custom/")).toBe("localhost:4318/custom");
     expect(formatHost("not a valid url/")).toBe("not a valid url");
+  });
+
+  it("round-trips CLI args including spaces, quotes, and Windows backslash paths", () => {
+    const plain = ["--profile", "acp", "--verbose"];
+    expect(formatArgsText(plain)).toBe("--profile acp --verbose");
+    expect(splitArgsText(formatArgsText(plain))).toEqual(plain);
+
+    const macSpacePath = [
+      "acp",
+      "--gemini-dir",
+      "/Users/Alice Smith/Library/Application Support/T3/antigravity",
+      "--app-data-dir",
+      "antigravity-acp"
+    ];
+    const macFormatted = formatArgsText(macSpacePath);
+    expect(macFormatted).toBe(
+      'acp --gemini-dir "/Users/Alice Smith/Library/Application Support/T3/antigravity" --app-data-dir antigravity-acp'
+    );
+    expect(splitArgsText(macFormatted)).toEqual(macSpacePath);
+
+    const winPaths = [
+      "--dir",
+      "C:\\Program Files\\T3 Code\\antigravity\\",
+      "\\\\server\\share name\\cfg",
+      'say "hi"'
+    ];
+    expect(splitArgsText(formatArgsText(winPaths))).toEqual(winPaths);
+    expect(splitArgsText("  '--config=my file.json'  \"C:\\Users\\Bob\\dir\"  ")).toEqual([
+      "--config=my file.json",
+      "C:\\Users\\Bob\\dir"
+    ]);
   });
 });

@@ -123,3 +123,91 @@ export function formatHost(url: string): string {
     return trimmed.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
   }
 }
+
+/** Format CLI arguments into space-separated text, quoting arguments containing spaces or quotes. */
+export function formatArgsText(args: readonly string[]): string {
+  return args
+    .filter((arg) => arg.length > 0)
+    .map((arg) => {
+      if (!/[\s"']/.test(arg)) return arg;
+      const escaped = arg
+        .replace(/(\\*)"/g, '$1$1\\"')
+        .replace(/(\\+)$/, "$1$1");
+      return `"${escaped}"`;
+    })
+    .join(" ");
+}
+
+/** Split CLI argument text on whitespace while honoring quotes and preserving Windows backslashes. */
+export function splitArgsText(raw: string): string[] {
+  const result: string[] = [];
+  let current = "";
+  let quote: '"' | "'" | null = null;
+  let i = 0;
+
+  while (i < raw.length) {
+    const ch = raw[i]!;
+    if (quote === '"') {
+      if (ch === "\\") {
+        let j = i;
+        while (j < raw.length && raw[j] === "\\") j += 1;
+        const count = j - i;
+        if (raw[j] === '"') {
+          current += "\\".repeat(Math.floor(count / 2));
+          if (count % 2 === 1) {
+            current += '"';
+            i = j + 1;
+          } else {
+            i = j;
+          }
+        } else {
+          current += "\\".repeat(count);
+          i = j;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        quote = null;
+        i += 1;
+        continue;
+      }
+      current += ch;
+      i += 1;
+      continue;
+    }
+
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+        i += 1;
+        continue;
+      }
+      current += ch;
+      i += 1;
+      continue;
+    }
+
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        result.push(current);
+        current = "";
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i += 1;
+      continue;
+    }
+
+    current += ch;
+    i += 1;
+  }
+
+  if (current.length > 0) {
+    result.push(current);
+  }
+  return result;
+}

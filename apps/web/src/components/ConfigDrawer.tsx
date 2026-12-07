@@ -12,7 +12,7 @@ import type {
   RemoteModelListResponse
 } from "@thought-tour/shared";
 import type { ActorRunMode, ConfigUpdatePayload, FetchProviderModelsPayload } from "../hooks/useWorkbench.js";
-import { formatContextWindow, formatHost } from "../lib/drawerFormat.js";
+import { formatArgsText, formatContextWindow, formatHost, splitArgsText } from "../lib/drawerFormat.js";
 import { ModelPicker, type ManualProviderPreset } from "./ModelPicker.js";
 
 interface ConfigDrawerProps {
@@ -108,11 +108,6 @@ function mergeModelOptions(
   return [...map.values()];
 }
 
-function splitArgsText(raw: string): string[] {
-  const trimmed = raw.trim();
-  return trimmed ? trimmed.split(/\s+/).filter(Boolean) : [];
-}
-
 function pickDefaultAcpAgentId(acpAgents: readonly AcpAgentPreset[]): string {
   return (
     acpAgents.find((a) => a.id !== "custom" && a.available)?.id ??
@@ -185,7 +180,7 @@ export function ConfigDrawer({
     setActorProviderId(nextConfig.actor.dshProviderId ?? providers[0]?.providerId ?? "");
     setActorAcpAgentId(nextConfig.actor.acpAgentId ?? fallbackAcpId);
     setActorAcpCommand(nextConfig.actor.acpCommand ?? actorAcpPreset?.command ?? "");
-    setActorAcpArgsText((nextConfig.actor.acpArgs ?? actorAcpPreset?.args ?? []).join(" "));
+    setActorAcpArgsText(formatArgsText(nextConfig.actor.acpArgs ?? actorAcpPreset?.args ?? []));
     setActorAcpPerm(nextConfig.actor.acpPermissionMode ?? "read-only");
     setActorApiStyle(nextConfig.actor.apiStyle ?? "openai-completions");
     setActorModel(nextConfig.actor.model);
@@ -200,7 +195,7 @@ export function ConfigDrawer({
     setNarratorProviderId(nextConfig.narrator.dshProviderId ?? providers[0]?.providerId ?? "");
     setNarratorAcpAgentId(nextConfig.narrator.acpAgentId ?? fallbackAcpId);
     setNarratorAcpCommand(nextConfig.narrator.acpCommand ?? narratorAcpPreset?.command ?? "");
-    setNarratorAcpArgsText((nextConfig.narrator.acpArgs ?? narratorAcpPreset?.args ?? []).join(" "));
+    setNarratorAcpArgsText(formatArgsText(nextConfig.narrator.acpArgs ?? narratorAcpPreset?.args ?? []));
     setNarratorAcpPerm(nextConfig.narrator.acpPermissionMode ?? "read-only");
     setNarratorApiStyle(nextConfig.narrator.apiStyle ?? "openai-completions");
     setNarratorModel(nextConfig.narrator.model);
@@ -298,12 +293,12 @@ export function ConfigDrawer({
     if (role === "actor") {
       setActorAcpAgentId(agentId);
       setActorAcpCommand(preset?.command ?? "");
-      setActorAcpArgsText((preset?.args ?? []).join(" "));
+      setActorAcpArgsText(formatArgsText(preset?.args ?? []));
       setActorModel("");
     } else {
       setNarratorAcpAgentId(agentId);
       setNarratorAcpCommand(preset?.command ?? "");
-      setNarratorAcpArgsText((preset?.args ?? []).join(" "));
+      setNarratorAcpArgsText(formatArgsText(preset?.args ?? []));
       setNarratorModel("");
     }
   };
@@ -554,7 +549,7 @@ export function ConfigDrawer({
         (actorSource === "acp" &&
           (actorAcpAgentId !== (config.actor.acpAgentId ?? "") ||
             actorAcpCommand !== (config.actor.acpCommand ?? "") ||
-            actorAcpArgsText !== (config.actor.acpArgs ?? []).join(" ") ||
+            actorAcpArgsText !== formatArgsText(config.actor.acpArgs ?? []) ||
             actorAcpPerm !== (config.actor.acpPermissionMode ?? "read-only"))) ||
         (actorSource === "dsh" &&
           actorProviderId !== (config.actor.dshProviderId ?? dshProviders[0]?.providerId ?? "")) ||
@@ -570,7 +565,7 @@ export function ConfigDrawer({
         (narratorSource === "acp" &&
           (narratorAcpAgentId !== (config.narrator.acpAgentId ?? "") ||
             narratorAcpCommand !== (config.narrator.acpCommand ?? "") ||
-            narratorAcpArgsText !== (config.narrator.acpArgs ?? []).join(" ") ||
+            narratorAcpArgsText !== formatArgsText(config.narrator.acpArgs ?? []) ||
             narratorAcpPerm !== (config.narrator.acpPermissionMode ?? "read-only"))) ||
         (narratorSource === "dsh" &&
           narratorProviderId !==

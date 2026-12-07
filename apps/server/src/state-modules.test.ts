@@ -9,6 +9,7 @@ import {
   buildSessionOtelTrace,
   estimateCallCostUsd,
   validateOtelTracePayload,
+  type AcpAgentPreset,
   type ChatMessage,
   type CodeGraph,
   type DualModelConfig,
@@ -1000,5 +1001,52 @@ rl.on("close", () => process.exit(0));
     await state.listSavedSessions();
     expect((await stat(join(customHome, "sessions"))).isDirectory()).toBe(true);
     await state.close();
+  });
+
+  it("marks unavailable ACP presets as ready when a custom acpCommand override is configured", () => {
+    const unavailablePreset: AcpAgentPreset = {
+      id: "antigravity",
+      name: "Antigravity (agy)",
+      vendor: "Google",
+      description: "Antigravity",
+      command: "agy",
+      args: ["acp"],
+      available: false,
+      transport: "acp-stdio",
+      supportsCot: true
+    };
+    const withDefaultCmd = summarizeEndpoint(
+      {
+        source: "acp",
+        acpAgentId: "antigravity",
+        acpCommand: "agy",
+        acpArgs: ["acp"],
+        acpPermissionMode: "read-only",
+        apiKey: "",
+        baseUrl: "",
+        model: ""
+      },
+      [],
+      [unavailablePreset]
+    );
+    expect(withDefaultCmd.hasApiKey).toBe(false);
+    expect(withDefaultCmd.maskedApiKey).toBe("");
+
+    const withCustomCmd = summarizeEndpoint(
+      {
+        source: "acp",
+        acpAgentId: "antigravity",
+        acpCommand: "/opt/custom/agy",
+        acpArgs: ["acp"],
+        acpPermissionMode: "read-only",
+        apiKey: "",
+        baseUrl: "",
+        model: ""
+      },
+      [],
+      [unavailablePreset]
+    );
+    expect(withCustomCmd.hasApiKey).toBe(true);
+    expect(withCustomCmd.maskedApiKey).toBe("CLI Ready");
   });
 });

@@ -21,7 +21,7 @@ import type {
   ProviderSourceKind,
   ReasoningEffort
 } from "@thought-tour/shared";
-import { formatContextWindow, formatHost } from "../lib/drawerFormat.js";
+import { formatArgsText, formatContextWindow, formatHost } from "../lib/drawerFormat.js";
 
 export interface ManualProviderPreset {
   id: string;
@@ -228,10 +228,13 @@ export function ModelPicker({
 
   // Active summary calculation
   const acpEffectiveCommand = acpCommand.trim() || activeAgent?.command || "";
+  const acpHasCustomCommand = Boolean(
+    acpCommand.trim() && activeAgent && acpCommand.trim() !== activeAgent.command
+  );
   const acpReady =
     activeAgent?.id === "custom"
       ? Boolean(acpEffectiveCommand)
-      : Boolean(activeAgent?.available || acpEffectiveCommand && acpAgents.length === 0);
+      : Boolean(activeAgent?.available || acpHasCustomCommand || (acpEffectiveCommand && acpAgents.length === 0));
   const apiReady = Boolean(activeProvider?.hasCredential);
   const manualReady = Boolean(
     baseUrl.trim() && model.trim() && (apiKey.trim() || savedSummary?.hasApiKey)
@@ -275,7 +278,9 @@ export function ModelPicker({
               <span className={`status-dot ${currentReady ? "is-ok" : "is-warn"}`} aria-hidden="true" />
               {source === "acp"
                 ? currentReady
-                  ? "CLI 就绪"
+                  ? !activeAgent?.available && acpHasCustomCommand
+                    ? "已覆盖命令"
+                    : "CLI 就绪"
                   : "未检测到 CLI"
                 : currentReady
                   ? "凭证就绪"
@@ -370,7 +375,7 @@ export function ModelPicker({
                 className={`mp-chip${acpFilter === "all" ? " active" : ""}`}
                 onClick={() => setAcpFilter("all")}
               >
-                全部 ({acpAgents.length})
+                全部 ({totalNamedAcpCount})
               </button>
               <button
                 type="button"
@@ -407,7 +412,7 @@ export function ModelPicker({
                     </span>
                     <span className={`status-dot ${agent.available ? "is-ok" : "is-dim"}`} title={agent.available ? "本机已检测到可执行文件" : "未在 PATH 检测到"} />
                   </div>
-                  <div className="mp-agent-meta input-mono">
+                  <div className="mp-agent-meta input-mono" title={cmdLine || "自定义 stdio JSON-RPC"}>
                     {cmdLine || "自定义 stdio JSON-RPC"}
                   </div>
                   <div className="mp-agent-tags">
@@ -536,7 +541,7 @@ export function ModelPicker({
                         className="input input-mono"
                         value={acpArgsText}
                         onChange={(e) => onChangeAcpArgsText(e.target.value)}
-                        placeholder={activeAgent.args.join(" ") || "例如 --profile acp"}
+                        placeholder={formatArgsText(activeAgent.args) || "例如 --profile acp"}
                       />
                     </div>
                   </div>

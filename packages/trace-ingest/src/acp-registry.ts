@@ -1,6 +1,7 @@
 import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { constants } from "node:fs";
-import { access, readFile, stat } from "node:fs/promises";
+import { access, readdir, readFile, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import type { AcpAgentPreset, AcpTransportKind } from "@thought-tour/shared";
 
@@ -180,12 +181,21 @@ const ACP_AGENT_SPECS: readonly AcpAgentSpec[] = [
   }
 ];
 
-function presetFromSpec(spec: AcpAgentSpec, resolvedCommand?: string, available = false, matchedCommand?: string): AcpAgentPreset {
-  const effectiveArgs = matchedCommand === "claude-agent-acp"
-    ? []
-    : matchedCommand === "codex-acp"
+function presetFromSpec(
+  spec: AcpAgentSpec,
+  resolvedCommand?: string,
+  available = false,
+  matchedCommand?: string,
+  argsOverride?: readonly string[],
+  cotNoteOverride?: string
+): AcpAgentPreset {
+  const effectiveArgs = argsOverride !== undefined
+    ? [...argsOverride]
+    : matchedCommand === "claude-agent-acp"
       ? []
-      : [...spec.args];
+      : matchedCommand === "codex-acp"
+        ? []
+        : [...spec.args];
   const effectiveTransport: AcpTransportKind = matchedCommand === "claude-agent-acp" || matchedCommand === "codex-acp"
     ? "acp-stdio"
     : spec.transport;
@@ -201,7 +211,7 @@ function presetFromSpec(spec: AcpAgentSpec, resolvedCommand?: string, available 
     transport: effectiveTransport,
     t3ProviderId: spec.t3ProviderId,
     supportsCot: spec.supportsCot,
-    cotNote: spec.cotNote
+    cotNote: cotNoteOverride ?? spec.cotNote
   };
 }
 
@@ -209,6 +219,18 @@ export function getAcpAgentSpec(id?: string): AcpAgentPreset | undefined {
   if (!id) return undefined;
   const spec = ACP_AGENT_SPECS.find((item) => item.id === id);
   return spec ? presetFromSpec(spec) : undefined;
+}
+
+export function resolveAcpPresetCommand(
+  preset: Pick<AcpAgentPreset, "command" | "resolvedCommand"> | undefined,
+  configuredCommand?: string
+): string {
+  const raw = configuredCommand?.trim() || preset?.command || "";
+  if (!raw) return "";
+  if (preset?.resolvedCommand && raw === preset.command) {
+    return preset.resolvedCommand;
+  }
+  return raw;
 }
 
 async function isRunnableFile(filePath: string): Promise<boolean> {
@@ -273,9 +295,104 @@ export async function resolveCommandOnPath(command: string, env?: NodeJS.Process
   return undefined;
 }
 
+function resolveT3Home(env?: NodeJS.ProcessEnv, t3HomeOverride?: string): string | undefined {
+  if (t3HomeOverride !== undefined) {
+    return t3HomeOverride.trim() || undefined;
+  }
+  const effectiveEnv = env ?? process.env;
+  if (effectiveEnv.THOUGHT_TOUR_T3_HOME !== undefined) {
+    return effectiveEnv.THOUGHT_TOUR_T3_HOME.trim() || undefined;
+  }
+  if (effectiveEnv.T3_HOME !== undefined) {
+    return effectiveEnv.T3_HOME.trim() || undefined;
+  }
+  return join(effectiveEnv.HOME || effectiveEnv.USERPROFILE || homedir(), ".t3");
+}
+
+async function resolveT3ManagedAntigravity(
+  env?: NodeJS.ProcessEnv,
+  t3HomeOverride?: string
+): Promise<{ resolvedCommand: string; args: string[]; cotNote: string } | undefined> {
+  try {
+    const t3Home = resolveT3Home(env, t3HomeOverride);
+    if (!t3Home) return undefined;
+
+    const platformKey = `${process.platform}-${process.arch}`;
+    const binName = process.platform === "win32" ? "antigravity.exe" : "antigravity";
+    const toolBase = join(t3Home, "tools", "antigravity-acp", platformKey);
+    const versionsDir = join(toolBase, "versions");
+
+    let binaryPath: string | undefined;
+    const activeRaw = await readFile(join(toolBase, "active.json"), "utf8").catch(() => "");
+    if (activeRaw) {
+      try {
+        const parsed = JSON.parse(activeRaw) as { releaseId?: unknown };
+        const releaseId = typeof parsed?.releaseId === "string" ? parsed.releaseId.trim() : "";
+        if (releaseId && releaseId !== "." && releaseId !== ".." && !/[\\/]/.test(releaseId)) {
+          const candidate = join(versionsDir, releaseId, binName);
+          if (await isRunnableFile(candidate)) {
+            binaryPath = candidate;
+          }
+        }
+      } catch {
+        // Ignore malformed active.json and scan versions/ instead.
+      }
+    }
+
+    if (!binaryPath) {
+      const entries = await readdir(versionsDir, { withFileTypes: true }).catch(() => []);
+      const runnables: Array<{ path: string; mtimeMs: number }> = [];
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const candidate = join(versionsDir, entry.name, binName);
+        if (!(await isRunnableFile(candidate))) continue;
+        const info = await stat(candidate).catch(() => undefined);
+        runnables.push({ path: candidate, mtimeMs: info?.mtimeMs ?? 0 });
+      }
+      runnables.sort((a, b) => b.mtimeMs - a.mtimeMs);
+      binaryPath = runnables[0]?.path;
+    }
+
+    if (!binaryPath) return undefined;
+
+    const providersBase = join(t3Home, "userdata", "providers", "antigravity");
+    const providerEntries = await readdir(providersBase, { withFileTypes: true }).catch(() => []);
+    const providerCandidates: Array<{ dir: string; hasAcpDir: boolean; mtimeMs: number }> = [];
+    for (const entry of providerEntries) {
+      if (!entry.isDirectory()) continue;
+      const dir = join(providersBase, entry.name);
+      const acpStat = await stat(join(dir, "antigravity-acp")).catch(() => undefined);
+      const configStat = await stat(join(dir, "config")).catch(() => undefined);
+      const hasAcpDir = Boolean(acpStat?.isDirectory());
+      const hasConfigDir = Boolean(configStat?.isDirectory());
+      if (!hasAcpDir && !hasConfigDir) continue;
+      const dirStat = hasAcpDir ? acpStat : await stat(dir).catch(() => undefined);
+      providerCandidates.push({
+        dir,
+        hasAcpDir,
+        mtimeMs: dirStat?.mtimeMs ?? 0
+      });
+    }
+    providerCandidates.sort((a, b) => Number(b.hasAcpDir) - Number(a.hasAcpDir) || b.mtimeMs - a.mtimeMs);
+    const providerDir = providerCandidates[0]?.dir;
+    const args = providerDir
+      ? ["acp", "--gemini-dir", providerDir, "--app-data-dir", "antigravity-acp"]
+      : ["acp"];
+
+    return {
+      resolvedCommand: binaryPath,
+      args,
+      cotNote: "T3 Code 托管 antigravity acp 通道（可选回退；若 PATH 已安装 agy 将优先使用 agy）"
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 export async function discoverAcpAgents(options?: {
   env?: NodeJS.ProcessEnv;
   skipCommandCheck?: boolean;
+  t3Home?: string;
 }): Promise<AcpAgentPreset[]> {
   const results = await Promise.all(
     ACP_AGENT_SPECS.map(async (spec) => {
@@ -290,6 +407,12 @@ export async function discoverAcpAgents(options?: {
         const resolved = await resolveCommandOnPath(candidate, options?.env);
         if (resolved) {
           return presetFromSpec(spec, resolved, true, candidate);
+        }
+      }
+      if (spec.id === "antigravity") {
+        const managed = await resolveT3ManagedAntigravity(options?.env, options?.t3Home);
+        if (managed) {
+          return presetFromSpec(spec, managed.resolvedCommand, true, undefined, managed.args, managed.cotNote);
         }
       }
       return presetFromSpec(spec, undefined, false);
