@@ -77,7 +77,7 @@ ThoughtTour 将大模型一次代码任务中的「思考 → 搜索 → 阅读 
 
 ## VS Code 原生分屏与伴生联动
 
-ThoughtTour 独立扩展（[apps/vscode-extension](/Users/chengzi/Code/GitHub/thought-tour/apps/vscode-extension)）支持两种协作形态，并完全独立于外部宿主运行：
+ThoughtTour 独立扩展（[apps/vscode-extension](../apps/vscode-extension)）支持两种协作形态，并完全独立于外部宿主运行：
 
 1. **原生分屏工作台 (`ThoughtTour: 打开右侧导读工作台`)**
    - 扩展自动探测并按需随当前工作区拉起本地服务（`127.0.0.1:4318`），在编辑器右侧（`ViewColumn.Beside`）嵌入 `?embed=vscode&theme=<dark|light>` 模式，隐藏 Web 自带代码框，直接把 VS Code 原生左侧编辑器作为左栏！
@@ -116,7 +116,7 @@ ThoughtTour 独立扩展（[apps/vscode-extension](/Users/chengzi/Code/GitHub/th
    - `CodeViewer` 对超过 400 行的源码启用定高（`22px`）虚拟滚动与分词 LRU 缓存（24 份），新增顶栏 **符号大纲（`符号 (N)`）** 快跳下拉，并对齐 VS Code 端提供 **Web 划词浮钮「问拆解助手」**。
 4. **自动导览播放与会话历史持久化 / 导出**
    - `GuideDock` 新增 `▶ / ⏸` 自动播放与速度切换（`2s / 3.5s / 5s`、`Space` 快捷键），顶部进度条同步匀速扫光进度，并在任何手动步进/弹窗或到达末步时自动暂停；
-   - 后端通过 [session-history.ts](/Users/chengzi/Code/GitHub/thought-tour/apps/server/src/session-history.ts) 自动脱敏保存最近 30 条非空会话至 `~/.thought-tour/sessions`（`0600` 权限），暴露 `GET /api/sessions`、`POST /api/sessions/:id/load`、`DELETE /api/sessions/:id`；前端「历史导览与 DSH 会话」抽屉提供 **已保存导览** 回放/删除与一键 **导出 Markdown（`.md`）**。
+   - 后端通过 [session-history.ts](../apps/server/src/session-history.ts) 自动脱敏保存最近 30 条非空会话至 `~/.thought-tour/sessions`（`0600` 权限），暴露 `GET /api/sessions`、`POST /api/sessions/:id/load`、`DELETE /api/sessions/:id`；前端「历史导览与 DSH 会话」抽屉提供 **已保存导览** 回放/删除与一键 **导出 Markdown（`.md`）**。
 5. **图谱解析加深与探索工具增强**
    - `packages/code-graph/src/analyzer.ts` 读取最近外层 `tsconfig.json` / `jsconfig.json` 的 `baseUrl` 与 `paths` 通配符别名并解析跨文件导入；
    - `open-cot-runner.ts` / `repository-tools.ts` 新增符号定位 `find_symbol` 与严格校验参数并过滤敏感路径的只读 `git_diff` 工具；`packages/narrator/src/skills.ts` 支持 `<repoRoot>/.thought-tour/skills/*.md` 仓库级剧本热重载覆盖。
