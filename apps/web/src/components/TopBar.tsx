@@ -2,7 +2,10 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ChevronDown,
   Compass,
+  FileUp,
   FolderGit2,
+  FolderOpen,
+  FolderTree,
   History,
   LayoutGrid,
   MessageSquare,
@@ -17,6 +20,7 @@ import {
   X
 } from "lucide-react";
 import type { ChatChannel, ClientsStatus, CodeGraph, TourSession } from "@thought-tour/shared";
+import type { PickRepoResult } from "../hooks/useWorkbench.js";
 import {
   WORKBENCH_PANE_LABELS,
   type CustomLayoutPreset,
@@ -30,6 +34,7 @@ interface TopBarProps {
   session: TourSession | null;
   clients: ClientsStatus;
   scanning: boolean;
+  pickingRepo?: boolean;
   runningTask: boolean;
   chatOpen: boolean;
   intentOpen?: boolean;
@@ -49,14 +54,34 @@ interface TopBarProps {
   onApplyCustomPreset?: (preset: CustomLayoutPreset) => void;
   onDeleteCustomPreset?: (id: string) => void;
   onToggleTheme: () => void;
+  onPickRepo?: (initialDir?: string) => Promise<PickRepoResult>;
+  onOpenFolderBrowser?: (initialDir?: string, notice?: string) => void;
   onScanRepo: (repoRoot: string) => Promise<void>;
   onSendActor: (task: string) => Promise<void>;
   onSendNarrator: (question: string) => Promise<void>;
   onStopTask: () => Promise<void>;
   onToggleIntent?: () => void;
   onToggleChat: () => void;
+  onOpenHandoffDrawer?: () => void;
   onOpenDshDrawer: () => void;
   onOpenConfigDrawer: () => void;
+}
+
+function IconTooltip({
+  title,
+  desc,
+  align = "center"
+}: {
+  title: string;
+  desc?: string;
+  align?: "center" | "right";
+}) {
+  return (
+    <span className={`icon-tooltip is-${align}`} role="tooltip">
+      <strong>{title}</strong>
+      {desc && <small>{desc}</small>}
+    </span>
+  );
 }
 
 export function TopBar({
@@ -65,6 +90,7 @@ export function TopBar({
   session,
   clients,
   scanning,
+  pickingRepo = false,
   runningTask,
   chatOpen,
   intentOpen = false,
@@ -84,12 +110,15 @@ export function TopBar({
   onApplyCustomPreset,
   onDeleteCustomPreset,
   onToggleTheme,
+  onPickRepo,
+  onOpenFolderBrowser,
   onScanRepo,
   onSendActor,
   onSendNarrator,
   onStopTask,
   onToggleIntent,
   onToggleChat,
+  onOpenHandoffDrawer,
   onOpenDshDrawer,
   onOpenConfigDrawer
 }: TopBarProps) {
@@ -111,7 +140,7 @@ export function TopBar({
   }, [graph?.repoRoot]);
 
   useEffect(() => {
-    if (!repoOpen) return;
+    if (!repoOpen || pickingRepo) return;
     function onPointerDown(e: MouseEvent) {
       if (!repoWrapRef.current?.contains(e.target as Node)) {
         setRepoOpen(false);
@@ -130,7 +159,7 @@ export function TopBar({
       window.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [repoOpen]);
+  }, [repoOpen, pickingRepo]);
 
   useEffect(() => {
     if (!layoutOpen) return;
@@ -154,10 +183,26 @@ export function TopBar({
     };
   }, [layoutOpen]);
 
+  const handleBrowseRepo = async () => {
+    if (!onPickRepo || scanning || pickingRepo) return;
+    const initialDir = repoInput.trim() || graph?.repoRoot;
+    const picked = await onPickRepo(initialDir);
+    if (picked.path) {
+      setRepoInput(picked.path);
+      setRepoOpen(false);
+      await onScanRepo(picked.path);
+      return;
+    }
+    if (picked.fallbackRequired && onOpenFolderBrowser) {
+      setRepoOpen(false);
+      onOpenFolderBrowser(initialDir, picked.reason);
+    }
+  };
+
   const handleScanSubmit = (e: FormEvent) => {
     e.preventDefault();
     const trimmed = repoInput.trim();
-    if (!trimmed || scanning) return;
+    if (!trimmed || scanning || pickingRepo) return;
     void onScanRepo(trimmed);
     setRepoOpen(false);
   };
@@ -199,35 +244,72 @@ export function TopBar({
             title={graph ? `${graph.repoRoot}（点击切换代码库）` : "选择本地代码库"}
           >
             <FolderGit2 size={14} />
-            <span className="repo-name-text">{graph?.repoName ?? "选择代码库"}</span>
+            <span className="repo-name-text">{scanning ? "扫描中…" : (graph?.repoName ?? "选择代码库")}</span>
             <ChevronDown size={13} />
           </button>
 
           {repoOpen && (
             <div className="repo-popover" role="dialog" aria-label="切换本地代码库">
+              {(onPickRepo || onOpenFolderBrowser) && (
+                <div className="repo-popover-actions">
+                  {onPickRepo && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm repo-browse-btn"
+                      onClick={() => void handleBrowseRepo()}
+                      disabled={scanning || pickingRepo}
+                    >
+                      <FolderOpen size={14} />
+                      {pickingRepo ? "请在系统窗口中选择文件夹…" : "选择本地文件夹…"}
+                    </button>
+                  )}
+                  {onOpenFolderBrowser && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        setRepoOpen(false);
+                        onOpenFolderBrowser(repoInput.trim() || graph?.repoRoot);
+                      }}
+                      disabled={scanning || pickingRepo}
+                      title="打开应用内置本地目录浏览窗口"
+                    >
+                      <FolderTree size={13} />
+                      浏览目录
+                    </button>
+                  )}
+                </div>
+              )}
+              <div className="repo-popover-label">或手动输入路径</div>
               <form className="repo-popover-form" onSubmit={handleScanSubmit}>
                 <input
                   className="input input-mono"
                   value={repoInput}
                   onChange={(e) => setRepoInput(e.target.value)}
-                  placeholder="输入本地代码库绝对路径…"
+                  placeholder="输入本地代码库路径…"
                   autoFocus
+                  disabled={pickingRepo}
                   aria-label="代码库路径"
                 />
                 <button
                   type="submit"
-                  className="btn btn-primary btn-sm"
-                  disabled={scanning || !repoInput.trim()}
+                  className="btn btn-sm"
+                  disabled={scanning || pickingRepo || !repoInput.trim()}
                 >
                   <FolderGit2 size={13} />
                   {scanning ? "扫描…" : "扫描"}
                 </button>
               </form>
               {graph && (
-                <div className="repo-popover-meta">
-                  {workspaceFileCount ?? graph.nodes.length} 工作区文件 · {graph.nodes.length} 代码图节点 ·{" "}
-                  {graph.edges.length} 依赖边
-                </div>
+                <>
+                  <div className="repo-popover-path" title={graph.repoRoot}>
+                    {graph.repoRoot}
+                  </div>
+                  <div className="repo-popover-meta">
+                    {workspaceFileCount ?? graph.nodes.length} 工作区文件 · {graph.nodes.length} 代码图节点 ·{" "}
+                    {graph.edges.length} 依赖边
+                  </div>
+                </>
               )}
             </div>
           )}
@@ -301,12 +383,17 @@ export function TopBar({
       <div className="topbar-actions">
         {!isVsCodeEmbed && clients.vscode > 0 && (
           <span
-            className="vscode-dot-badge"
-            title={`VS Code 已联动 (${clients.vscode})`}
+            className="vscode-dot-badge has-tooltip"
+            tabIndex={0}
             role="status"
             aria-label={`VS Code 已联动 (${clients.vscode})`}
           >
             <span className="emerald-dot" />
+            <IconTooltip
+              title="VS Code 已联动"
+              desc={`当前已连接 ${clients.vscode} 个 VS Code 窗口`}
+              align="center"
+            />
           </span>
         )}
         {session && session.steps.length > 0 && onToggleIntent && (() => {
@@ -320,48 +407,56 @@ export function TopBar({
           );
           const curPhase = phases[curIdx >= 0 ? curIdx : 0];
           const label = phases.length > 0 ? `阶段 ${displayIdx}/${phases.length}` : "意图";
-          const title = phases.length > 0
-            ? `阶段 ${displayIdx}/${phases.length}${curPhase?.title ? ` · ${curPhase.title}` : ""}（查看阶段与意图总览）`
+          const desc = phases.length > 0
+            ? `阶段 ${displayIdx}/${phases.length}${curPhase?.title ? ` · ${curPhase.title}` : ""}，查看阶段拆分与意图`
             : "查看阶段拆分、假设账本与覆盖缺口";
           return (
             <button
               type="button"
-              className={`topbar-intent-btn${intentOpen ? " active" : ""}`}
+              className={`topbar-intent-btn has-tooltip${intentOpen ? " active" : ""}`}
               onClick={onToggleIntent}
-              title={title}
               aria-label="展开或收起阶段与意图总览"
               aria-pressed={intentOpen}
             >
               <Compass size={13} />
               <span className="topbar-intent-label">{label}</span>
               {hasAlerts && <span className="topbar-alert-dot" aria-hidden="true" />}
+              <IconTooltip title="阶段与意图总览" desc={desc} align="center" />
             </button>
           );
         })()}
         <button
           type="button"
-          className={`btn-icon chat-toggle-btn${chatOpen ? " active" : ""}`}
+          className={`btn-icon chat-toggle-btn has-tooltip${chatOpen ? " active" : ""}`}
           onClick={onToggleChat}
-          title="展开或收起双模型聊天面板"
-          aria-label="展开或收起对话面板"
+          aria-label="展开或收起双模型聊天面板"
           aria-pressed={chatOpen}
         >
           <MessageSquare size={15} />
           {hasChatActivity && !chatOpen && <i className="chat-unread-dot" />}
+          <IconTooltip
+            title="双模型对话"
+            desc="展开或收起干活模型与拆解对话面板"
+            align="center"
+          />
         </button>
         {presets.length > 0 && (
           <div className="layout-popover-wrap" ref={layoutWrapRef}>
             <button
               type="button"
               ref={layoutTrigger}
-              className={`btn-icon${layoutOpen ? " active" : ""}`}
+              className={`btn-icon has-tooltip${layoutOpen ? " active is-tooltip-suppressed" : ""}`}
               onClick={() => setLayoutOpen((v) => !v)}
-              title="布局预设与模块化分屏"
-              aria-label="布局与模块"
+              aria-label="工作台布局与模块"
               aria-expanded={layoutOpen}
               aria-haspopup="dialog"
             >
               <LayoutGrid size={15} />
+              <IconTooltip
+                title="工作台布局"
+                desc="切换分屏预设、显示或隐藏模块"
+                align="center"
+              />
             </button>
             {layoutOpen && (
               <div className="layout-popover" role="dialog" aria-label="模块化工作台布局设置">
@@ -511,33 +606,60 @@ export function TopBar({
             )}
           </div>
         )}
+        {onOpenHandoffDrawer && (
+          <button
+            type="button"
+            className="btn-icon has-tooltip"
+            onClick={onOpenHandoffDrawer}
+            aria-label="外部对话任务交接"
+          >
+            <FileUp size={15} />
+            <IconTooltip
+              title="外部对话任务交接"
+              desc="导入历史对话文件，整理任务交给 Kimi / Agent"
+              align="right"
+            />
+          </button>
+        )}
         <button
           type="button"
-          className="btn-icon"
+          className="btn-icon has-tooltip"
           onClick={onOpenDshDrawer}
-          title="历史导览与 Agent 对话导入"
-          aria-label="历史导览与 Agent 对话导入"
+          aria-label="历史与日志导入"
         >
           <History size={15} />
+          <IconTooltip
+            title="历史与日志导入"
+            desc="查看已保存导览或导入本地 Agent 日志"
+            align="right"
+          />
         </button>
         <button
           type="button"
-          className="btn-icon"
+          className="btn-icon has-tooltip"
           onClick={onOpenConfigDrawer}
-          title="模型与设置"
-          aria-label="模型与设置"
+          aria-label="模型与通道配置"
         >
           <SlidersHorizontal size={15} />
+          <IconTooltip
+            title="模型与通道配置"
+            desc="配置 ACP Agent、API 通道与解说模型"
+            align="right"
+          />
         </button>
         {!isVsCodeEmbed && (
           <button
             type="button"
-            className="btn-icon"
+            className="btn-icon has-tooltip"
             onClick={onToggleTheme}
-            title="切换深/浅色主题"
-            aria-label="切换深浅主题"
+            aria-label="切换深/浅色主题"
           >
             {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
+            <IconTooltip
+              title="切换深/浅色主题"
+              desc={theme === "dark" ? "当前为深色模式，点击切换浅色" : "当前为浅色模式，点击切换深色"}
+              align="right"
+            />
           </button>
         )}
       </div>

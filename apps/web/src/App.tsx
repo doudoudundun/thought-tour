@@ -1,10 +1,11 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
 import type { ChatChannel, SessionPhase } from "@thought-tour/shared";
-import { useWorkbench } from "./hooks/useWorkbench.js";
+import { useWorkbench, type ActorRunMode } from "./hooks/useWorkbench.js";
 import { TopBar } from "./components/TopBar.js";
 import { CodeGraphView } from "./components/CodeGraphView.js";
 import { ForkSessionModal } from "./components/ForkSessionModal.js";
+import { FolderBrowserModal } from "./components/FolderBrowserModal.js";
 import { GuideDock, type GuidePopover } from "./components/GuideDock.js";
 import type { FileDiscoveryState } from "./components/CodeViewer.js";
 import type { ChatLayoutMode } from "./components/ChatPanel.js";
@@ -53,7 +54,7 @@ export function App() {
 
   const wb = useWorkbench();
   const [theme, setTheme] = useState<"dark" | "light">(embedParams.initialTheme);
-  const [runMode, setRunMode] = useState<"auto" | "open-cot-api" | "local-guided">("auto");
+  const [runMode, setRunMode] = useState<ActorRunMode>("auto");
   const [actorMaxSteps, setActorMaxSteps] = useState<number>(loadActorMaxSteps);
   const [guidePopover, setGuidePopover] = useState<GuidePopover>("none");
   const [pinBlast, setPinBlast] = useState(false);
@@ -66,6 +67,7 @@ export function App() {
   const [hoverTarget, setHoverTarget] = useState<CodeHoverTarget | null>(null);
   const [pinnedTarget, setPinnedTarget] = useState<CodeHoverTarget | null>(null);
   const [forkDraft, setForkDraft] = useState<{ stepIndex: number; defaultGuidance?: string } | null>(null);
+  const [folderBrowser, setFolderBrowser] = useState<{ initialDir?: string; notice?: string } | null>(null);
   const codePaneRef = useRef<HTMLDivElement | null>(null);
   const onPaneDockedRef = useRef<(pane: WorkbenchPaneId) => void>(() => {});
 
@@ -518,9 +520,11 @@ export function App() {
                   inspectedLine={wb.inspectedLine}
                   knownFiles={knownFiles}
                   hasGraph={!!wb.graph}
-                  actorModelName={wb.config?.actor.model}
+                  actorModelName={wb.config?.actor.effectiveModel || wb.config?.actor.model}
                   narratorModelName={
-                    wb.config?.narrator.enabled ? wb.config.narrator.model : "即时规则解说"
+                    wb.config?.narrator.enabled
+                      ? wb.config.narrator.effectiveModel || wb.config.narrator.model
+                      : "即时规则解说"
                   }
                   skills={wb.skills}
                   runningTask={wb.runningTask}
@@ -540,6 +544,7 @@ export function App() {
                   onSelectStep={(idx) => void wb.selectStep(idx)}
                   onInspectFile={handleInspectFile}
                   onResetSession={wb.clearSession}
+                  onOpenHandoffDrawer={() => overlays.openDrawer("handoff")}
                 />
               </Suspense>
             )
@@ -620,6 +625,7 @@ export function App() {
         session={wb.session}
         clients={wb.clients}
         scanning={wb.scanning}
+        pickingRepo={wb.pickingRepo}
         runningTask={wb.runningTask}
         chatOpen={chatDocked || overlays.activeDrawer === "chat"}
         intentOpen={intentDocked || overlays.activeDrawer === "intent"}
@@ -639,12 +645,15 @@ export function App() {
         onApplyCustomPreset={layoutCtrl.handleApplyCustomPreset}
         onDeleteCustomPreset={layoutCtrl.handleDeleteCustomPreset}
         onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+        onPickRepo={wb.pickRepo}
+        onOpenFolderBrowser={(initialDir, notice) => setFolderBrowser({ initialDir, notice })}
         onScanRepo={wb.scanRepo}
         onSendActor={handleSendActorFromOutside}
         onSendNarrator={(q) => handleSendNarrator(q)}
         onStopTask={wb.stopTask}
         onToggleIntent={handleToggleIntent}
         onToggleChat={handleToggleChat}
+        onOpenHandoffDrawer={() => overlays.openDrawer("handoff")}
         onOpenDshDrawer={() => overlays.openDrawer("dsh")}
         onOpenConfigDrawer={() => overlays.openDrawer("config")}
       />
@@ -697,6 +706,8 @@ export function App() {
         onAnalyzeStage={handleAnalyzeStage}
         onForkStep={handleOpenForkModal}
         onDockFromDrawer={handleDockFromDrawer}
+        onOpenHandoffDrawer={() => overlays.openDrawer("handoff")}
+        onAfterHandoff={() => openChat("actor")}
         onClose={overlays.closeDrawer}
       />
 
@@ -706,7 +717,7 @@ export function App() {
           session={wb.session}
           initialStepIndex={forkDraft.stepIndex}
           defaultGuidance={forkDraft.defaultGuidance}
-          actorModel={wb.config?.actor.model}
+          actorModel={wb.config?.actor.effectiveModel || wb.config?.actor.model}
           defaultRunMode={runMode}
           defaultMaxSteps={actorMaxSteps}
           forking={wb.forking}
@@ -718,6 +729,21 @@ export function App() {
             } catch {
               // Error toast handled in useWorkbench
             }
+          }}
+        />
+      )}
+
+      {folderBrowser && (
+        <FolderBrowserModal
+          open
+          initialDir={folderBrowser.initialDir}
+          notice={folderBrowser.notice}
+          scanning={wb.scanning}
+          onBrowse={wb.browseDirectory}
+          onClose={() => setFolderBrowser(null)}
+          onSelect={async (path) => {
+            await wb.scanRepo(path);
+            setFolderBrowser(null);
           }}
         />
       )}
