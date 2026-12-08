@@ -1249,4 +1249,130 @@ rl.on("close", () => process.exit(0));
       await srv.close();
     }
   });
+
+  it("extracts bridgeClues + parallel turn flags in buildNarratorInput and normalizes stale noise primaryFile + shifted step numbers on loadSavedSession", async () => {
+    const dir = await mkdtemp(join(import.meta.dirname, ".state-bridge-normalize-"));
+    tempRoots.push(dir);
+    const repo = join(dir, "repo");
+    const sessionsDir = join(dir, "sessions");
+    await mkdir(join(repo, "traceperf"), { recursive: true });
+    await mkdir(join(repo, "tests"), { recursive: true });
+    await mkdir(sessionsDir, { recursive: true });
+    await writeFile(
+      join(repo, "traceperf.py"),
+      "def cmd_skill(args):\n    from traceperf.orchestrator import Orchestrator, BatchOrchestrator\n    return Orchestrator()\n",
+      "utf8"
+    );
+    const orchLines = ["class Orchestrator:", "    pass", ...Array.from({ length: 320 }, (_, i) => `# line ${i}`)];
+    await writeFile(join(repo, "traceperf", "orchestrator.py"), orchLines.join("\n"), "utf8");
+    await writeFile(
+      join(repo, "tests", "test_orchestrator.py"),
+      "class TestOrchestratorA:\n    pass\nclass TestOrchestratorB:\n    pass\n",
+      "utf8"
+    );
+
+    const sharedReasoning = "Let me do parallel calls: read root traceperf.py and find Orchestrator class definition.";
+    const sessionId = "bridge-norm-1";
+    const savedSession: TourSession = {
+      id: sessionId,
+      title: "Bridge norm",
+      task: "Analyze pipeline",
+      sourceKind: "open-cot-api",
+      repoRoot: repo,
+      status: "completed",
+      activeStepIndex: 0,
+      liveFollow: false,
+      createdAt: "2026-12-08T00:00:00.000Z",
+      updatedAt: "2026-12-08T00:00:00.000Z",
+      steps: [
+        {
+          id: "step:0",
+          index: 0,
+          timestamp: "2026-12-08T00:00:00.000Z",
+          phase: "read",
+          actionKind: "read",
+          toolName: "read_file",
+          toolArgs: { path: "traceperf.py", limit: 120 },
+          toolSummary: "Read traceperf.py",
+          toolOutputPreview: "1: def cmd_skill(args):\n2:     from traceperf.orchestrator import Orchestrator, BatchOrchestrator\n3:     return Orchestrator()",
+          rawReasoning: sharedReasoning,
+          targetFiles: ["traceperf.py"],
+          primaryFile: "traceperf.py",
+          focusRange: { startLine: 1, endLine: 3, symbolName: "cmd_skill" },
+          blastRadiusFiles: [],
+          narrator: {
+            source: "llm",
+            status: "ready",
+            title: "Stale read",
+            why: "old",
+            whatFound: "old",
+            nextStepUsage: "引出 #4（tests/test_orchestrator.py）检索定义",
+            discardedHypothesis: "已排除“需提交代码修复或改动方案”的假设，确认本阶段聚焦只读梳理。"
+          }
+        },
+        {
+          id: "step:1",
+          index: 1,
+          timestamp: "2026-12-08T00:00:01.000Z",
+          phase: "search",
+          actionKind: "grep",
+          toolName: "find_symbol",
+          toolArgs: { name: "Orchestrator" },
+          toolSummary: "Find symbol Orchestrator",
+          toolOutputPreview: "traceperf/orchestrator.py:1-2 [class] Orchestrator\ntests/test_orchestrator.py:1-2 [class] TestOrchestratorA",
+          rawReasoning: sharedReasoning,
+          targetFiles: ["tests/test_orchestrator.py", "traceperf/orchestrator.py"],
+          primaryFile: "tests/test_orchestrator.py",
+          focusRange: { startLine: 1, endLine: 1 },
+          searchHits: [
+            { file: "traceperf/orchestrator.py", line: 1, preview: "1-2 [class] Orchestrator" },
+            { file: "tests/test_orchestrator.py", line: 1, preview: "1-2 [class] TestOrchestratorA" }
+          ],
+          blastRadiusFiles: [],
+          narrator: {
+            source: "llm",
+            status: "ready",
+            title: "Stale find",
+            why: "old",
+            whatFound: "old",
+            nextStepUsage: "引出 #9 traceperf/orchestrator.py；片段外符号 sleep"
+          }
+        }
+      ]
+    };
+    await writeFile(join(sessionsDir, `${sessionId}.json`), JSON.stringify(savedSession, null, 2), "utf8");
+
+    const srv = await startServer({
+      port: 0,
+      repoRoot: repo,
+      configPath: join(dir, "config.json"),
+      dshHome: join(dir, "dsh"),
+      sessionsDir
+    });
+    try {
+      const loadRes = await fetch(`${srv.url}/api/sessions/${sessionId}/load`, { method: "POST" });
+      expect(loadRes.status).toBe(200);
+      const loaded = (await loadRes.json()) as { session: TourSession; graph: CodeGraph | null };
+      // Step #2's primaryFile was normalized from tests/test_orchestrator.py -> traceperf/orchestrator.py
+      expect(loaded.session.steps[1].primaryFile).toBe("traceperf/orchestrator.py");
+      // Both stale LLM notes (wrong #4/#9, noise primaryFile, meta discardedHypothesis) were refreshed
+      expect(loaded.session.steps[0].narrator.source).toBe("heuristic");
+      expect(loaded.session.steps[1].narrator.source).toBe("heuristic");
+      expect(loaded.session.steps[0].narrator.nextStepUsage).toContain("L2: from traceperf.orchestrator import Orchestrator");
+      expect(loaded.session.steps[0].narrator.nextStepUsage).toContain("#2");
+      expect(loaded.session.steps[0].narrator.nextStepUsage).toContain("并行");
+
+      const built = buildNarratorInput({
+        session: loaded.session,
+        step: loaded.session.steps[0],
+        graph: loaded.graph,
+        language: "zh"
+      });
+      expect(built.nextStepContext?.isParallelWithCurrent).toBe(true);
+      expect(built.nextStepContext?.targetFileLineCount).toBeGreaterThan(300);
+      expect(built.nextStepContext?.bridgeClues?.[0]).toContain("L2: from traceperf.orchestrator import Orchestrator");
+    } finally {
+      await srv.close();
+    }
+  });
 });

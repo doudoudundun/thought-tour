@@ -812,7 +812,8 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           ...(prunedImport.removedCount > 0
             ? {
                 filteredNoiseCount: prunedImport.removedCount,
-                filteredNoiseBreakdown: prunedImport.removedByReason
+                filteredNoiseBreakdown: prunedImport.removedByReason,
+                filteredNoiseSteps: prunedImport.removedSteps
               }
             : {})
         }, prunedImport.steps, userPrompts);
@@ -844,7 +845,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
                 for (const item of added) {
                   const noise = classifyStepNoise(item, rollingHistory);
                   if (noise) {
-                    state.recordFilteredNoise(session, noise.reason);
+                    state.recordFilteredNoise(session, item, noise);
                     continue;
                   }
                   rollingHistory.push(item);
@@ -901,7 +902,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           if (controller.signal.aborted || state.session !== session) return;
           const noise = classifyStepNoise(step, session.steps);
           if (noise) {
-            state.recordFilteredNoise(session, noise.reason);
+            state.recordFilteredNoise(session, step, noise);
             return;
           }
           turnSteps.push(step);
@@ -1325,6 +1326,13 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       if (state.session !== session) throw new InputError("Session changed during analysis", 409);
       return json(200, { dossier: session.dossier ?? null, activeSkillId: session.activeSkillId });
     }
+    if (method === "POST" && path === "/api/dossier/refresh") {
+      await Promise.all([state.refreshProviders(true), state.refreshSkills()]);
+      const session = state.session;
+      if (!session) throw new InputError("No active session", 404);
+      state.refreshDossier(session, { force: true });
+      return json(200, { dossier: session.dossier ?? null });
+    }
     if (method === "POST" && path === "/api/chat/narrator") {
       const body = await readJson(req, CHAT_BODY_LIMIT);
       await Promise.all([state.refreshProviders(true), state.refreshSkills()]);
@@ -1365,7 +1373,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       });
       const pending = state.appendChatMessage(session, { ...messageContext, channel: "narrator", role: "assistant", content: "", status: "pending" });
       const [config, currentFile] = await Promise.all([
-        state.narratorConfig(session),
+        state.narratorConfig(session, undefined, "chat"),
         contextPath
           ? narratorFile(
               graph.repoRoot,
@@ -1437,6 +1445,57 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       } finally {
         workspaceBusy = false;
       }
+    }
+    if (method === "POST" && path === "/api/steps/narrate-batch") {
+      const body = await readJson(req);
+      await state.refreshProviders(true);
+      const session = state.session;
+      if (!session) throw new InputError("No active session", 404);
+      const indices: number[] = [];
+      if (body.stepIndices !== undefined) {
+        if (!Array.isArray(body.stepIndices)) throw new InputError("Invalid stepIndices");
+        body.stepIndices.forEach((value, position) => {
+          indices.push(optionalInteger(value, `stepIndices[${position}]`, 0)!);
+        });
+      }
+      const startStep = optionalInteger(body.startStep, "startStep", 0);
+      const endStep = optionalInteger(body.endStep, "endStep", 0);
+      if (startStep !== undefined && endStep !== undefined && endStep < startStep) {
+        throw new InputError("endStep must be greater than or equal to startStep");
+      }
+      if (startStep !== undefined || endStep !== undefined) {
+        const start = startStep ?? 0;
+        const end = Math.min(endStep ?? session.steps.length - 1, session.steps.length - 1);
+        for (let index = start; index <= end; index++) indices.push(index);
+      }
+      if (optionalBoolean(body.allMissing, "allMissing")) {
+        for (const step of session.steps) {
+          if (step.narrator.source === "heuristic") indices.push(step.index);
+        }
+      }
+      const queued = state.queueNarrationBatch(session, indices);
+      return json(200, { queued, totalQueued: queued.length });
+    }
+    const noteStep = /^\/api\/steps\/(\d+)\/notes$/.exec(path);
+    if (method === "POST" && noteStep) {
+      const body = await readJson(req);
+      const session = state.session;
+      if (!session) throw new InputError("Step not found", 404);
+      const stepIndex = Number(noteStep[1]);
+      const { note, pinnedNotes } = state.pinStepNote(session, stepIndex, body as {
+        content: string;
+        question?: string;
+        sourceMessageId?: string;
+      });
+      return json(200, { stepIndex, note, pinnedNotes });
+    }
+    const note = /^\/api\/steps\/(\d+)\/notes\/([^/]+)$/.exec(path);
+    if (method === "DELETE" && note) {
+      const session = state.session;
+      if (!session) throw new InputError("Step not found", 404);
+      const stepIndex = Number(note[1]);
+      const pinnedNotes = state.unpinStepNote(session, stepIndex, note[2]);
+      return json(200, { stepIndex, pinnedNotes });
     }
     const step = /^\/api\/steps\/(\d+)\/(select|narrate)$/.exec(path);
     if (method === "POST" && step) {

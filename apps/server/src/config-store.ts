@@ -187,6 +187,16 @@ export function updateEndpoint(
   };
 }
 
+function updateStepEffort(previous: ReasoningEffort | undefined, patch: Data): ReasoningEffort | undefined {
+  const value = patch.stepReasoningEffort;
+  if (value === undefined) return previous;
+  if (value === "" || value === null) return undefined;
+  if (typeof value !== "string" || !EFFORTS.has(value as ReasoningEffort)) {
+    throw new InputError("Invalid step reasoning effort");
+  }
+  return value as ReasoningEffort;
+}
+
 export function updateConfig(
   previous: DualModelConfig,
   raw: unknown,
@@ -200,9 +210,15 @@ export function updateConfig(
   if (typeof enabled !== "boolean" || (language !== "zh" && language !== "en")) {
     throw new InputError("Invalid narrator settings");
   }
+  const stepReasoningEffort = updateStepEffort(previous.narrator.stepReasoningEffort, narratorPatch);
   return {
     actor: updateEndpoint(previous.actor, patch.actor, providers, acpAgents),
-    narrator: { ...updateEndpoint(previous.narrator, narratorPatch, providers, acpAgents), enabled, language }
+    narrator: {
+      ...updateEndpoint(previous.narrator, narratorPatch, providers, acpAgents),
+      enabled,
+      language,
+      ...(stepReasoningEffort ? { stepReasoningEffort } : {})
+    }
   };
 }
 
@@ -309,12 +325,14 @@ export async function loadPersistedConfig(
       return updateEndpoint(existing, value, providers, acpAgents);
     };
     const narrator = dataObject(stored.narrator);
+    const stepReasoningEffort = updateStepEffort(initial.narrator.stepReasoningEffort, narrator);
     return {
       actor: restore("actor"),
       narrator: {
         ...restore("narrator"),
         enabled: typeof narrator.enabled === "boolean" ? narrator.enabled : initial.narrator.enabled,
-        language: narrator.language === "zh" || narrator.language === "en" ? narrator.language : initial.narrator.language
+        language: narrator.language === "zh" || narrator.language === "en" ? narrator.language : initial.narrator.language,
+        ...(stepReasoningEffort ? { stepReasoningEffort } : {})
       }
     };
   } catch {

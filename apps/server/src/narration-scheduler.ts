@@ -1,9 +1,12 @@
 import { basename } from "node:path";
 import {
+  cleanReasoningText,
+  isMetaOnlyDiscardedHypothesis,
   stripInternalToolNotices,
   type NarratorInput,
   type NarratorNextStepContext,
   type NarratorPriorStepContext,
+  type NarratorRelatedSymbolDef,
   type NarratorSymbolRef
 } from "@thought-tour/narrator";
 import type { CodeGraph, FocusRange, RepoMemoryEntry, SymbolInfo, TourSession, TourStep } from "@thought-tour/shared";
@@ -28,6 +31,121 @@ function pickPreferredStepFileForLink(step: TourStep): string | undefined {
   return step.primaryFile;
 }
 
+const GENERIC_FILE_STEMS = new Set([
+  "index", "__init__", "main", "app", "server", "client", "utils", "util",
+  "helpers", "helper", "types", "type", "common", "base", "core", "mod", "lib"
+]);
+
+function stringArgFromRecord(args: Record<string, unknown> | undefined, ...keys: string[]): string | undefined {
+  if (!args) return undefined;
+  for (const key of keys) {
+    const value = args[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return undefined;
+}
+
+function areParallelTurnSteps(a?: TourStep, b?: TourStep): boolean {
+  if (!a || !b) return false;
+  const ra = (a.rawReasoning ?? "").replace(/\s+/g, " ").trim();
+  const rb = (b.rawReasoning ?? "").replace(/\s+/g, " ").trim();
+  return ra.length >= 20 && ra === rb;
+}
+
+/**
+ * Deterministically extract concrete code/hit lines from `step` that point directly to `next`,
+ * giving both heuristic and LLM narrators hard evidence for how `step` guides into `next`.
+ */
+function extractBridgeClues(
+  step: TourStep,
+  next: TourStep,
+  preferredNextFile?: string
+): string[] {
+  const clues: string[] = [];
+  const nextQuery = stringArgFromRecord(next.toolArgs, "name", "symbol", "pattern", "query");
+  const nextPathArg = stringArgFromRecord(next.toolArgs, "path", "module");
+  const nextSym = next.focusRange?.symbolName;
+  const cleanPreview = stripInternalToolNotices(step.toolOutputPreview);
+
+  if (step.actionKind === "read" && cleanPreview) {
+    const terms: string[] = [];
+    const addTerm = (term?: string) => {
+      if (!term) return;
+      const clean = term.trim();
+      if (clean.length < 3 || terms.includes(clean)) return;
+      terms.push(clean);
+    };
+    addTerm(nextQuery);
+    addTerm(nextSym);
+    if (preferredNextFile && preferredNextFile !== step.primaryFile) {
+      const base = basename(preferredNextFile);
+      const stem = base.replace(/\.[^.]+$/, "");
+      const dotted = preferredNextFile.replace(/\.[^.]+$/, "").replace(/\//g, ".");
+      if (dotted.includes(".")) addTerm(dotted);
+      addTerm(base);
+      if (!GENERIC_FILE_STEMS.has(stem.toLowerCase())) addTerm(stem);
+    }
+    if (terms.length > 0) {
+      const scored: Array<{ score: number; text: string; lineOrder: number }> = [];
+      const lines = cleanPreview.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const raw = lines[i].trim();
+        if (!raw || /^\/\/\s*Symbol:/i.test(raw)) continue;
+        const lineMatch = /^(\d+):\s?(.*)$/.exec(raw);
+        const lineNo = lineMatch ? Number(lineMatch[1]) : undefined;
+        const code = (lineMatch ? lineMatch[2] : raw).trim();
+        if (!code || code.length < 4) continue;
+        const matched = terms.some((t) =>
+          t.includes(".") || t.includes("/") ? code.includes(t) : containsIdentifier(code, t)
+        );
+        if (!matched) continue;
+        const isComment = code.startsWith("#") || code.startsWith("//") || code.startsWith("*") || code.startsWith('"""');
+        const isImportOrDispatch =
+          /\b(?:import|from|require|return|new|await)\b|\([A-Za-z0-9_*,=\s]*\)/.test(code);
+        const score = (isComment ? 1 : 4) + (isImportOrDispatch ? 3 : 0);
+        const clipped = code.length > 120 ? `${code.slice(0, 117)}...` : code;
+        scored.push({
+          score,
+          text: lineNo !== undefined ? `L${lineNo}: ${clipped}` : clipped,
+          lineOrder: i
+        });
+      }
+      scored.sort((a, b) => b.score - a.score || a.lineOrder - b.lineOrder);
+      for (const item of scored.slice(0, 3)) {
+        if (!clues.includes(item.text)) clues.push(item.text);
+      }
+    }
+  } else if (step.actionKind === "grep") {
+    const hits = step.searchHits ?? [];
+    if (hits.length > 0) {
+      const coreHits = hits.filter((h) => h.file && !NOISE_FILE_RE.test(h.file));
+      const noiseHits = hits.filter((h) => h.file && NOISE_FILE_RE.test(h.file));
+      const matchingNext = coreHits.filter(
+        (h) =>
+          (preferredNextFile && h.file === preferredNextFile) ||
+          (nextPathArg && (h.file === nextPathArg || h.file.startsWith(`${nextPathArg.replace(/\/$/, "")}/`))) ||
+          (nextQuery && h.preview && containsIdentifier(h.preview, nextQuery))
+      );
+      const highlightHits = (matchingNext.length > 0 ? matchingNext : coreHits).slice(0, 2);
+      for (const h of highlightHits) {
+        const previewPart = h.preview ? ` (${h.preview.slice(0, 72)})` : "";
+        clues.push(`${h.file}:${h.line}${previewPart}`);
+      }
+      if (noiseHits.length > 0 && coreHits.length > 0) {
+        clues.push(`排噪排除 ${noiseHits.length} 处外围/测试命中`);
+      }
+    }
+  } else if (step.actionKind === "glob" && cleanPreview) {
+    if (preferredNextFile && cleanPreview.includes(preferredNextFile)) {
+      clues.push(`目录扫描发现目标 ${preferredNextFile}`);
+    } else if (nextPathArg && cleanPreview.includes(nextPathArg)) {
+      clues.push(`概览/目录结果锁定后续展开范围 ${nextPathArg}`);
+    }
+  }
+
+  return clues.slice(0, 3);
+}
+
 function containsIdentifier(text: string, name: string): boolean {
   if (name.length < 2) return false;
   const isIdentChar = /[A-Za-z0-9_$]/;
@@ -45,6 +163,76 @@ function overlapsRange(symbol: SymbolInfo, range: FocusRange): boolean {
 
 function narratorSymbolRef({ name, kind, startLine, endLine, exported }: SymbolInfo): NarratorSymbolRef {
   return { name, kind, startLine, endLine, exported };
+}
+
+/**
+ * Look up definitions in CodeGraph for project-specific classes/helpers referenced in the active step's
+ * code excerpt so the Narrator LLM can ground brief inline explanations (e.g. `EventBus`, `AdbRunner`).
+ */
+function extractRelatedSymbolDefs(
+  step: TourStep,
+  graph: CodeGraph | null
+): NarratorRelatedSymbolDef[] | undefined {
+  if (!graph || !step.toolOutputPreview?.trim()) return undefined;
+  if (step.actionKind !== "read" && step.actionKind !== "deps" && step.actionKind !== "edit") {
+    return undefined;
+  }
+  const cleanPreview = stripInternalToolNotices(step.toolOutputPreview);
+  if (!cleanPreview) return undefined;
+
+  // Collect candidate project-specific identifiers referenced in the excerpt (PascalCase or snake_case >= 4 chars).
+  const referenced = new Set<string>();
+  const localDefNames = new Set<string>(
+    (step.primaryFile
+      ? graph.nodes.find((n) => n.id === step.primaryFile)?.symbols.map((s) => s.name)
+      : undefined) ?? []
+  );
+  for (const match of cleanPreview.matchAll(/\b([A-Z][A-Za-z0-9_]{2,48}|[a-z][a-z0-9]*_[a-z0-9_]{2,44})\b/g)) {
+    const token = match[1];
+    if (localDefNames.has(token) || GENERIC_OUTSIDE_SYMBOLS.has(token)) continue;
+    referenced.add(token);
+  }
+  if (referenced.size === 0) return undefined;
+
+  // Prioritize direct upstream imported files of `step.primaryFile`, then other non-noise core files.
+  const upstreamFiles = new Set<string>();
+  if (step.primaryFile) {
+    for (const edge of graph.edges) {
+      if (edge.source === step.primaryFile) upstreamFiles.add(edge.target);
+    }
+  }
+
+  const bestByName = new Map<string, { score: number; def: NarratorRelatedSymbolDef }>();
+  for (const graphNode of graph.nodes) {
+    if (graphNode.id === step.primaryFile) continue;
+    const isNoise = NOISE_FILE_RE.test(graphNode.id);
+    if (isNoise) continue;
+    const isUpstream = upstreamFiles.has(graphNode.id);
+    for (const sym of graphNode.symbols) {
+      if (!referenced.has(sym.name)) continue;
+      const kindBonus = sym.kind === "class" || sym.kind === "interface" ? 4 : sym.exported ? 2 : 0;
+      const score = (isUpstream ? 10 : 0) + kindBonus;
+      const existing = bestByName.get(sym.name);
+      if (!existing || score > existing.score) {
+        bestByName.set(sym.name, {
+          score,
+          def: {
+            name: sym.name,
+            kind: sym.kind,
+            file: graphNode.id,
+            startLine: sym.startLine,
+            ...(sym.signature ? { signature: sym.signature.slice(0, 120) } : {})
+          }
+        });
+      }
+    }
+  }
+
+  const out = [...bestByName.values()]
+    .sort((a, b) => b.score - a.score || a.def.name.localeCompare(b.def.name))
+    .slice(0, 12)
+    .map((entry) => entry.def);
+  return out.length ? out : undefined;
 }
 
 export interface BuildNarratorInputParams {
@@ -84,14 +272,14 @@ export function buildNarratorInput({
   const next = session.steps[step.index + 1];
   let nextStepContext: NarratorNextStepContext | undefined;
   if (next) {
+    const preferredNextFile = pickPreferredStepFileForLink(next);
+    const isParallelNext = areParallelTurnSteps(step, next);
     const haystack = [
       next.toolOutputPreview,
       next.toolSummary,
       next.toolArgs ? JSON.stringify(next.toolArgs) : "",
       ...(next.searchHits ?? []).map((hit) => hit.preview ?? ""),
-      next.rawReasoning,
-      next.narrator.why,
-      next.narrator.whatFound
+      isParallelNext ? "" : cleanReasoningText(next.rawReasoning, 500) ?? ""
     ]
       .filter(Boolean)
       .join("\n");
@@ -102,25 +290,25 @@ export function buildNarratorInput({
     const usedSymbolsFromCurrentRange: NarratorSymbolRef[] = [];
     const referencedSymbolsOutsideRange: NarratorSymbolRef[] = [];
     const seenSymKeys = new Set<string>();
-    const pushSymRef = (symbol: SymbolInfo, fromAstEdge = false) => {
+    const pushSymRef = (symbol: SymbolInfo, _fromAstEdge = false) => {
       const key = `${symbol.name}:${symbol.startLine}`;
       if (seenSymKeys.has(key)) return;
       const inRange = !focusRange || overlapsRange(symbol, focusRange);
-      if (!inRange && !fromAstEdge && GENERIC_OUTSIDE_SYMBOLS.has(symbol.name)) return;
+      if (!inRange && GENERIC_OUTSIDE_SYMBOLS.has(symbol.name)) return;
       seenSymKeys.add(key);
       const refs = inRange ? usedSymbolsFromCurrentRange : referencedSymbolsOutsideRange;
       refs.push(narratorSymbolRef(symbol));
     };
-    if (step.actionKind === "read") {
+    if (step.actionKind === "read" && next.actionKind !== "glob") {
       for (const symbol of matched) pushSymRef(symbol);
     }
 
     let symbolCallEdges: string[] | undefined;
-    if (step.primaryFile && next.primaryFile && graph?.symbolEdges?.length) {
+    if (step.primaryFile && preferredNextFile && graph?.symbolEdges?.length) {
       const astEdges = graph.symbolEdges.filter(
         (edge) =>
-          (edge.sourceFile === next.primaryFile && edge.targetFile === step.primaryFile) ||
-          (edge.sourceFile === step.primaryFile && edge.targetFile === next.primaryFile)
+          (edge.sourceFile === preferredNextFile && edge.targetFile === step.primaryFile) ||
+          (edge.sourceFile === step.primaryFile && edge.targetFile === preferredNextFile)
       );
       if (astEdges.length) {
         symbolCallEdges = astEdges
@@ -129,7 +317,7 @@ export function buildNarratorInput({
             (edge) =>
               `${edge.sourceSymbol || basename(edge.sourceFile)} -[${edge.kind}]-> ${edge.targetSymbol} (L${edge.line})`
           );
-        if (step.actionKind === "read") {
+        if (step.actionKind === "read" && next.actionKind !== "glob") {
           for (const edge of astEdges) {
             if (edge.targetFile !== step.primaryFile) continue;
             const targetSym = node?.symbols.find((s) => s.name === edge.targetSymbol);
@@ -139,16 +327,27 @@ export function buildNarratorInput({
       }
     }
 
+    const nextNode = preferredNextFile
+      ? graph?.nodes.find((entry) => entry.id === preferredNextFile)
+      : undefined;
+    const bridgeClues = extractBridgeClues(step, next, preferredNextFile);
+    const nextReasoningHint = !isParallelNext ? cleanReasoningText(next.rawReasoning, 240) : undefined;
+
     nextStepContext = {
       stepIndex: next.index,
       actionKind: next.actionKind,
       toolName: next.toolName,
+      ...(next.toolArgs ? { toolArgs: next.toolArgs } : {}),
       toolSummary: next.toolSummary,
-      primaryFile: pickPreferredStepFileForLink(next),
+      primaryFile: preferredNextFile,
       focusRange: next.focusRange,
       usedSymbolsFromCurrentRange,
       referencedSymbolsOutsideRange,
       ...(symbolCallEdges?.length ? { symbolCallEdges } : {}),
+      ...(bridgeClues.length ? { bridgeClues } : {}),
+      ...(isParallelNext ? { isParallelWithCurrent: true } : {}),
+      ...(nextReasoningHint ? { nextReasoningHint } : {}),
+      ...(nextNode?.lineCount ? { targetFileLineCount: nextNode.lineCount } : {}),
       previewExcerpt: next.toolOutputPreview?.slice(0, 900)
     };
   }
@@ -193,6 +392,12 @@ export function buildNarratorInput({
           .map((sym) => sym.name)
       : undefined;
 
+    const prevDiscarded =
+      prev.narrator.discardedHypothesis && !isMetaOnlyDiscardedHypothesis(prev.narrator.discardedHypothesis)
+        ? prev.narrator.discardedHypothesis.trim().slice(0, 160)
+        : undefined;
+    const isParallelPrev = areParallelTurnSteps(prev, step);
+
     priorStep = {
       stepIndex: prev.index,
       actionKind: prev.actionKind,
@@ -203,9 +408,13 @@ export function buildNarratorInput({
       focusRange: prev.focusRange,
       ...(prevTopFiles.length ? { topFiles: prevTopFiles } : {}),
       ...(prevTopSymbols?.length ? { topSymbols: prevTopSymbols } : {}),
-      whatFound: stripInternalToolNotices(prev.narrator.whatFound).slice(0, 180) || undefined
+      whatFound: stripInternalToolNotices(prev.narrator.whatFound).slice(0, 180) || undefined,
+      ...(prevDiscarded ? { discardedHypothesis: prevDiscarded } : {}),
+      ...(isParallelPrev ? { isParallelWithCurrent: true } : {})
     };
   }
+
+  const relatedSymbolDefs = extractRelatedSymbolDefs(step, graph);
 
   return {
     ...step,
@@ -214,6 +423,8 @@ export function buildNarratorInput({
     graph,
     language,
     definedSymbols,
+    ...(relatedSymbolDefs?.length ? { relatedSymbolDefs } : {}),
+    ...(node?.lineCount ? { primaryFileLineCount: node.lineCount } : {}),
     ...(priorStep ? { priorStep } : {}),
     nextStepContext,
     ...(matchingMemories?.length ? { repoMemories: matchingMemories } : {}),
@@ -226,8 +437,12 @@ export function buildNarratorInput({
         .replace(/\s+/g, " ")
         .trim()
         .slice(0, 180);
+      const discarded =
+        entry.narrator.discardedHypothesis && !isMetaOnlyDiscardedHypothesis(entry.narrator.discardedHypothesis)
+          ? entry.narrator.discardedHypothesis.replace(/\s+/g, " ").trim().slice(0, 110)
+          : "";
       const target = entry.primaryFile ? ` (${entry.primaryFile})` : "";
-      return `#${entry.index + 1} ${entry.toolSummary}${target}${found ? ` => 得到：${found}` : ""}`;
+      return `#${entry.index + 1} ${entry.toolSummary}${target}${found ? ` => 得到：${found}` : ""}${discarded ? ` | 排除：${discarded}` : ""}`;
     }),
     skillInstructions,
     dossier: session.dossier && {
