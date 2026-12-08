@@ -711,7 +711,17 @@ export class WorkbenchState {
       session.liveFollow = false;
       session.activeSkillId ||= DEFAULT_DISSECTION_SKILL_ID;
       const selected = Number.isFinite(session.activeStepIndex) ? Math.trunc(session.activeStepIndex) : 0;
-      const pruned = pruneNoiseSteps(session.steps);
+      const turnBoundaryIndices = new Set<number>();
+      for (const msg of session.actorMessages ?? []) {
+        const from = msg.stepRange?.from;
+        if (typeof from === "number" && Number.isSafeInteger(from) && from > 0) {
+          turnBoundaryIndices.add(from);
+        }
+      }
+      const pruned = pruneNoiseSteps(
+        session.steps,
+        turnBoundaryIndices.size ? { turnBoundaryIndices } : undefined
+      );
       let sessionMutated = false;
       if (pruned.removedCount > 0) {
         session.steps = pruned.steps;
@@ -726,6 +736,23 @@ export class WorkbenchState {
         }
         session.filteredNoiseBreakdown = breakdown;
         this.appendFilteredNoise(session, pruned.removedSteps);
+        for (const msg of session.actorMessages ?? []) {
+          if (!msg.stepRange) continue;
+          const { from, to } = msg.stepRange;
+          let mappedFrom: number | undefined;
+          let mappedTo: number | undefined;
+          for (let newIdx = 0; newIdx < pruned.keptOriginalIndices.length; newIdx++) {
+            const origIdx = pruned.keptOriginalIndices[newIdx];
+            if (origIdx >= from && origIdx <= to) {
+              if (mappedFrom === undefined) mappedFrom = newIdx;
+              mappedTo = newIdx;
+            }
+          }
+          msg.stepRange =
+            mappedFrom !== undefined && mappedTo !== undefined
+              ? { from: mappedFrom, to: mappedTo }
+              : undefined;
+        }
         const mapped =
           selected >= 0 && selected < pruned.indexMap.length ? pruned.indexMap[selected] : selected;
         session.activeStepIndex = session.steps.length
@@ -1203,8 +1230,8 @@ export class WorkbenchState {
     this.scheduleSessionSave();
   }
 
-  addStep(session: TourSession, input: TourStep, publish = true): void {
-    if (this.session !== session) return;
+  addStep(session: TourSession, input: TourStep, publish = true): TourStep | undefined {
+    if (this.session !== session) return undefined;
     const step = { ...input, index: session.steps.length };
     if (input.narrator?.source === "llm" && input.narrator.status === "ready") {
       step.narrator = structuredClone(input.narrator);
@@ -1227,6 +1254,7 @@ export class WorkbenchState {
         void this.analyzeSession(session).catch(() => undefined);
       }
     }
+    return step;
   }
 
   addStepsBatch(session: TourSession, inputs: readonly TourStep[]): void {

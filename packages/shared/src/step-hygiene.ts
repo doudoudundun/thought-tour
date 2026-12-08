@@ -5,6 +5,11 @@ export interface StepNoiseClassification {
   detail: string;
 }
 
+export interface PruneNoiseStepsOptions {
+  /** 0-based original step indices where a new user/actor follow-up turn begins. */
+  turnBoundaryIndices?: ReadonlySet<number>;
+}
+
 export interface PruneNoiseStepsResult {
   steps: TourStep[];
   removedCount: number;
@@ -13,6 +18,8 @@ export interface PruneNoiseStepsResult {
   removedSteps: FilteredNoiseStepRecord[];
   /** Maps original 0-based step index -> kept 0-based index (or nearest kept index). */
   indexMap: number[];
+  /** For each kept step index `k`, stores its original 0-based index in the input array. */
+  keptOriginalIndices: number[];
 }
 
 export function toFilteredNoiseRecord(
@@ -152,6 +159,11 @@ class StepHygieneTracker {
   resetReadHistory(): void {
     this.seenToolCalls.clear();
     this.readCoverage.clear();
+  }
+
+  resetTurnHistory(): void {
+    this.resetReadHistory();
+    this.lastThoughtSignature = "";
   }
 
   observeKept(step: TourStep): void {
@@ -309,7 +321,10 @@ export function classifyStepNoise(
  * Filters spinning duplicates, hallucinated path/symbol errors, and empty meta-thoughts from a step timeline,
  * preserving all legitimate exploration and wrong-answer elimination steps, and re-indexing kept steps cleanly.
  */
-export function pruneNoiseSteps(steps: readonly TourStep[]): PruneNoiseStepsResult {
+export function pruneNoiseSteps(
+  steps: readonly TourStep[],
+  options?: PruneNoiseStepsOptions
+): PruneNoiseStepsResult {
   const tracker = new StepHygieneTracker();
   const kept: TourStep[] = [];
   const removedByReason: Record<StepNoiseReason, number> = {
@@ -321,6 +336,9 @@ export function pruneNoiseSteps(steps: readonly TourStep[]): PruneNoiseStepsResu
   const keptOriginalIndices: number[] = [];
 
   for (let i = 0; i < steps.length; i++) {
+    if (i > 0 && options?.turnBoundaryIndices?.has(i)) {
+      tracker.resetTurnHistory();
+    }
     const step = steps[i];
     const noise = tracker.classify(step);
     if (noise) {
@@ -364,6 +382,7 @@ export function pruneNoiseSteps(steps: readonly TourStep[]): PruneNoiseStepsResu
     removedCount: steps.length - kept.length,
     removedByReason,
     removedSteps,
-    indexMap
+    indexMap,
+    keptOriginalIndices
   };
 }

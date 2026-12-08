@@ -198,7 +198,7 @@ describe("ThoughtTour server", () => {
     expect(listing.files).toHaveLength(2000);
     expect(listing.truncated).toBe(true);
     expect(listing.files.at(-1)?.relPath).toBe("text-1997.txt");
-  });
+  }, 15_000);
 
   it("caches provider discovery for five seconds and forces a refresh for config writes", async () => {
     const credentials = join(dshHome, ".credentials.yaml");

@@ -900,13 +900,13 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         ...(params.forkGuidance !== undefined ? { forkGuidance: params.forkGuidance } : {}),
         onStep: (step: TourStep) => {
           if (controller.signal.aborted || state.session !== session) return;
-          const noise = classifyStepNoise(step, session.steps);
+          const noise = classifyStepNoise(step, turnSteps);
           if (noise) {
             state.recordFilteredNoise(session, step, noise);
             return;
           }
-          turnSteps.push(step);
-          state.addStep(session, step);
+          const stored = state.addStep(session, step);
+          if (stored) turnSteps.push(stored);
         }
       };
       const run = acpEndpoint

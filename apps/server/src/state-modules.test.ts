@@ -1375,4 +1375,166 @@ rl.on("close", () => process.exit(0));
       await srv.close();
     }
   });
+
+  it("preserves follow-up turn steps across actorMessages boundaries and remaps stepRange on loadSavedSession", async () => {
+    const dir = await mkdtemp(join(import.meta.dirname, ".state-turn-prune-"));
+    tempRoots.push(dir);
+    const repo = join(dir, "repo");
+    const sessionsDir = join(dir, "sessions");
+    await mkdir(join(repo, "src"), { recursive: true });
+    await mkdir(sessionsDir, { recursive: true });
+    await writeFile(join(repo, "src", "entry.ts"), "export function boot() {\n  return 1;\n}\n", "utf8");
+
+    const sessionId = "turn-boundary-load-1";
+    const savedSession: TourSession = {
+      id: sessionId,
+      title: "Multi-turn session",
+      task: "Inspect boot",
+      sourceKind: "local-guided",
+      repoRoot: repo,
+      status: "completed",
+      activeStepIndex: 4,
+      liveFollow: false,
+      createdAt: "2026-12-08T00:00:00.000Z",
+      updatedAt: "2026-12-08T00:00:05.000Z",
+      steps: [
+        // Turn 1: 0 (read_file), 1 (within-turn duplicate read_file -> PRUNED), 2 (search_code)
+        makeStep({
+          id: "step:0",
+          index: 0,
+          toolName: "read_file",
+          toolArgs: { path: "src/entry.ts", startLine: 1, limit: 20 },
+          toolSummary: "Read src/entry.ts",
+          toolOutputPreview: "1: export function boot() {",
+          primaryFile: "src/entry.ts",
+          targetFiles: ["src/entry.ts"],
+          focusRange: { startLine: 1, endLine: 20 }
+        }),
+        makeStep({
+          id: "step:1",
+          index: 1,
+          toolName: "read_file",
+          toolArgs: { path: "src/entry.ts", startLine: 1, limit: 20 },
+          toolSummary: "Duplicate read src/entry.ts",
+          toolOutputPreview: "1: export function boot() {",
+          primaryFile: "src/entry.ts",
+          targetFiles: ["src/entry.ts"],
+          focusRange: { startLine: 1, endLine: 20 }
+        }),
+        makeStep({
+          id: "step:2",
+          index: 2,
+          phase: "search",
+          actionKind: "grep",
+          toolName: "search_code",
+          toolArgs: { pattern: "boot" },
+          toolSummary: "Search boot",
+          toolOutputPreview: "src/entry.ts:1: export function boot() {",
+          primaryFile: "src/entry.ts",
+          targetFiles: ["src/entry.ts"]
+        }),
+        // Turn 2 starts at original index 3: repeated read_file matching Turn 1's step:0 -> KEPT across boundary;
+        // step:4 duplicate within Turn 2 -> PRUNED; step:5 different tool -> KEPT
+        makeStep({
+          id: "step:3",
+          index: 3,
+          toolName: "read_file",
+          toolArgs: { path: "src/entry.ts", startLine: 1, limit: 20 },
+          toolSummary: "Follow-up read src/entry.ts",
+          toolOutputPreview: "1: export function boot() {",
+          primaryFile: "src/entry.ts",
+          targetFiles: ["src/entry.ts"],
+          focusRange: { startLine: 1, endLine: 20 }
+        }),
+        makeStep({
+          id: "step:4",
+          index: 4,
+          toolName: "read_file",
+          toolArgs: { path: "src/entry.ts", startLine: 1, limit: 20 },
+          toolSummary: "Turn 2 duplicate read",
+          toolOutputPreview: "1: export function boot() {",
+          primaryFile: "src/entry.ts",
+          targetFiles: ["src/entry.ts"],
+          focusRange: { startLine: 1, endLine: 20 }
+        }),
+        makeStep({
+          id: "step:5",
+          index: 5,
+          phase: "search",
+          actionKind: "glob",
+          toolName: "list_files",
+          toolArgs: {},
+          toolSummary: "List files in follow-up",
+          toolOutputPreview: "src/entry.ts",
+          primaryFile: undefined,
+          targetFiles: []
+        })
+      ],
+      actorMessages: [
+        {
+          id: "u1",
+          channel: "actor",
+          role: "user",
+          content: "Inspect boot",
+          timestamp: "2026-12-08T00:00:00.000Z"
+        },
+        {
+          id: "a1",
+          channel: "actor",
+          role: "assistant",
+          content: "Turn 1 summary",
+          status: "ready",
+          stepRange: { from: 0, to: 2 },
+          timestamp: "2026-12-08T00:00:02.000Z"
+        },
+        {
+          id: "u2",
+          channel: "actor",
+          role: "user",
+          content: "Follow up",
+          timestamp: "2026-12-08T00:00:03.000Z"
+        },
+        {
+          id: "a2",
+          channel: "actor",
+          role: "assistant",
+          content: "Turn 2 summary",
+          status: "ready",
+          stepRange: { from: 3, to: 5 },
+          timestamp: "2026-12-08T00:00:05.000Z"
+        }
+      ]
+    };
+    await writeFile(join(sessionsDir, `${sessionId}.json`), JSON.stringify(savedSession, null, 2), "utf8");
+
+    const srv = await startServer({
+      port: 0,
+      repoRoot: repo,
+      configPath: join(dir, "config.json"),
+      dshHome: join(dir, "dsh"),
+      sessionsDir
+    });
+    try {
+      const loadRes = await fetch(`${srv.url}/api/sessions/${sessionId}/load`, { method: "POST" });
+      expect(loadRes.status).toBe(200);
+      const loaded = (await loadRes.json()) as { session: TourSession };
+      expect(loaded.session.filteredNoiseCount).toBe(2);
+      expect(loaded.session.steps.map(({ id, index }) => [id, index])).toEqual([
+        ["step:0", 0],
+        ["step:2", 1],
+        ["step:3", 2],
+        ["step:5", 3]
+      ]);
+      expect(loaded.session.actorMessages).toMatchObject([
+        { id: "u1" },
+        { id: "a1", stepRange: { from: 0, to: 1 } },
+        { id: "u2" },
+        { id: "a2", stepRange: { from: 2, to: 3 } }
+      ]);
+      // Active index 4 (pruned) snaps cleanly forward to kept index 3 ("step:5")
+      expect(loaded.session.activeStepIndex).toBe(3);
+    } finally {
+      await srv.close();
+    }
+  });
 });

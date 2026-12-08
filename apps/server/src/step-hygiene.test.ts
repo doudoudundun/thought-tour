@@ -165,4 +165,83 @@ describe("step-hygiene: pruneNoiseSteps and classifyStepNoise", () => {
     expect(classifyStepNoise(s1, [s0])).toBeNull();
     expect(pruneNoiseSteps([s0, s1]).removedCount).toBe(0);
   });
+
+  it("resets read/tool history at turnBoundaryIndices while still pruning within-turn noise and reporting keptOriginalIndices", () => {
+    const steps: TourStep[] = [
+      // Turn 1 (0..1): valid list_files + read_file
+      makeStep(0, {
+        phase: "search",
+        actionKind: "glob",
+        toolName: "list_files",
+        toolArgs: {},
+        primaryFile: undefined,
+        targetFiles: [],
+        focusRange: undefined,
+        toolOutputPreview: "src/app.ts"
+      }),
+      makeStep(1, {
+        toolName: "read_file",
+        toolArgs: { path: "src/app.ts", startLine: 1, limit: 50 },
+        primaryFile: "src/app.ts",
+        focusRange: { startLine: 1, endLine: 50 },
+        toolOutputPreview: "1: export function main() {}"
+      }),
+      // Turn 2 starts at index 2: legitimate follow-up list_files & read_file matching Turn 1 -> KEPT
+      makeStep(2, {
+        phase: "search",
+        actionKind: "glob",
+        toolName: "list_files",
+        toolArgs: {},
+        primaryFile: undefined,
+        targetFiles: [],
+        focusRange: undefined,
+        toolOutputPreview: "src/app.ts"
+      }),
+      makeStep(3, {
+        toolName: "read_file",
+        toolArgs: { path: "src/app.ts", startLine: 1, limit: 50 },
+        primaryFile: "src/app.ts",
+        focusRange: { startLine: 1, endLine: 50 },
+        toolOutputPreview: "1: export function main() {}"
+      }),
+      // Turn 2 duplicate read within the same turn -> REMOVED
+      makeStep(4, {
+        toolName: "read_file",
+        toolArgs: { path: "src/app.ts", startLine: 1, limit: 50 },
+        primaryFile: "src/app.ts",
+        focusRange: { startLine: 1, endLine: 50 },
+        toolOutputPreview: "1: export function main() {}"
+      }),
+      // Turn 2 Loop Guard repeat -> REMOVED
+      makeStep(5, {
+        toolName: "search_code",
+        actionKind: "grep",
+        phase: "search",
+        toolArgs: { pattern: "main" },
+        primaryFile: undefined,
+        targetFiles: [],
+        focusRange: undefined,
+        toolOutputPreview: "[Loop Guard: cached identical search_code call #2]\nsrc/app.ts:1: main"
+      }),
+      // Turn 2 hallucinated path error -> REMOVED
+      makeStep(6, {
+        toolName: "read_file",
+        toolArgs: { path: "src/missing.ts" },
+        primaryFile: "src/missing.ts",
+        focusRange: undefined,
+        toolOutputPreview: "Error: ENOENT: no such file or directory, open 'src/missing.ts'"
+      })
+    ];
+
+    const result = pruneNoiseSteps(steps, { turnBoundaryIndices: new Set([2]) });
+    expect(result.removedCount).toBe(3);
+    expect(result.removedByReason).toEqual({
+      "loop-repeat": 2,
+      hallucination: 1,
+      "empty-spin": 0
+    });
+    expect(result.steps.map((s) => s.id)).toEqual(["step:0", "step:1", "step:2", "step:3"]);
+    expect(result.steps.map((s) => s.index)).toEqual([0, 1, 2, 3]);
+    expect(result.keptOriginalIndices).toEqual([0, 1, 2, 3]);
+  });
 });
