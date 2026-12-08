@@ -16,6 +16,8 @@ export {
   stripThinkBlocks,
   type NarratorCustomTransport,
   type NarratorLlmConfig,
+  type NarratorMessage,
+  type NarratorMessageContent,
   type NarratorRequestMeta,
   type NarratorToolSpec
 } from "./model.js";

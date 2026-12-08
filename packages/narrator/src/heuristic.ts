@@ -4,7 +4,6 @@ import type {
   DiscoveredFileSignal,
   FocusRange,
   NarratorNote,
-  SessionDossier,
   SearchHit,
   StepActionKind,
   StepPhase,
@@ -17,6 +16,19 @@ export interface NarratorSymbolRef {
   startLine: number;
   endLine: number;
   exported: boolean;
+}
+
+export interface NarratorPriorStepContext {
+  stepIndex: number;
+  actionKind: StepActionKind;
+  toolName?: string;
+  toolArgs?: Record<string, unknown>;
+  toolSummary: string;
+  primaryFile?: string;
+  focusRange?: FocusRange;
+  topFiles?: string[];
+  topSymbols?: string[];
+  whatFound?: string;
 }
 
 export interface NarratorNextStepContext {
@@ -64,6 +76,7 @@ export interface NarratorInput {
   discoveredFiles?: DiscoveredFileSignal[];
   transitionLabel?: string;
   graph?: CodeGraph | null;
+  priorStep?: NarratorPriorStepContext;
   priorStepSummaries?: string[];
   skillInstructions?: string;
   dossier?: NarratorDossierContext;
@@ -73,32 +86,108 @@ export interface NarratorInput {
   repoMemories?: string[];
 }
 
-function splitSentences(text: string): string[] {
+const LOOP_GUARD_RE = /\[Loop Guard:[^\]]*\]\s*/g;
+const CHECKPOINT_RE = /\[Working Memory Checkpoint[^\]]*\]\s*/g;
+const BUDGET_NOTICE_RE = /\[Budget Notice:[^\]]*\]\s*/g;
+
+const META_REASONING_RE =
+  /(?:working memory checkpoint|the task is vague|system-style instruction|user'?s message is|user'?s prompt is|do not repeat this exact query|loop guard|read-only tools|cached identical|avoid repeating errors|folded \d+ earlier items)/i;
+
+const GENERIC_EN_FILLER_RE =
+  /^(?:let me|let's|i'?ll|first,?\s*let me|now let'?s|next,?\s*let me)\s+(?:look at|check|see|inspect|read|explore|understand|get|list)\s+(?:the\s+)?(?:repo(?:sitory)?\s+overview|core\s+modules?\s+list|modules?|files?|code|structure|directory|this|it)\b[^a-z0-9_/.-]*$/i;
+
+const NOISE_PATH_RE =
+  /(?:^|\/)(?:tests?|__tests__|spec|specs|runs|scripts|fixtures|examples|artifacts|mocks?|bench|benchmarks|tmp|temp|build|dist|out|cache)\/|^(?:tests?|runs|tmp|temp)\/|(?:^|\/)(?:test_[^/]+|[^/]+(?:_test|\.test|\.spec)\.[^/]+)$/i;
+
+const CODE_CALL_STOPWORDS = new Set([
+  "if", "else", "elif", "for", "while", "return", "def", "class", "import", "from", "as",
+  "try", "except", "finally", "with", "yield", "raise", "pass", "break", "continue", "lambda",
+  "None", "True", "False", "self", "cls", "super", "print", "len", "str", "int", "float",
+  "dict", "list", "set", "tuple", "bool", "range", "enumerate", "isinstance", "getattr",
+  "setattr", "hasattr", "open", "type", "object", "Exception", "ValueError", "TypeError",
+  "KeyError", "RuntimeError", "Path", "Optional", "List", "Dict", "Tuple", "Any", "Union",
+  "function", "const", "let", "var", "export", "default", "async", "await", "new", "this",
+  "throw", "catch", "switch", "case", "typeof", "instanceof", "interface", "enum", "public",
+  "private", "protected", "readonly", "string", "number", "boolean", "void", "null", "undefined",
+  "Promise", "Array", "Record", "Map", "Set", "Error", "JSON", "Math", "Object", "String", "Number",
+  "get", "put", "pop", "add", "run", "keys", "items", "values", "append", "extend", "update",
+  "format", "join", "split", "strip", "replace", "read", "write", "close", "sleep", "clear", "copy"
+]);
+
+/** Remove internal runtime notices (Loop Guard / Budget Notice / Checkpoint tags) from text shown to users. */
+export function stripInternalToolNotices(text?: string): string {
+  if (!text) return "";
   return text
+    .replace(LOOP_GUARD_RE, "")
+    .replace(CHECKPOINT_RE, "")
+    .replace(BUDGET_NOTICE_RE, "")
+    .replace(/^\s*\n+/g, "")
+    .trim();
+}
+
+function basename(path?: string): string {
+  if (!path) return "";
+  const clean = path.replace(/\\/g, "/");
+  const idx = clean.lastIndexOf("/");
+  return idx >= 0 ? clean.slice(idx + 1) : clean;
+}
+
+function stringArg(args: Record<string, unknown> | undefined, ...keys: string[]): string | undefined {
+  if (!args) return undefined;
+  for (const key of keys) {
+    const val = args[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return undefined;
+}
+
+function isNoisePath(path: string): boolean {
+  return NOISE_PATH_RE.test(path.replace(/\\/g, "/"));
+}
+
+function hasChineseText(text: string): boolean {
+  return /[\u4e00-\u9fff].*[\u4e00-\u9fff]/.test(text);
+}
+
+function clip(text: string, maxLen: number): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1)}…`;
+}
+
+function splitSentences(text: string): string[] {
+  return stripInternalToolNotices(text)
     .replace(/\r/g, "")
     .split(/(?<=[。！？.!?\n])\s*/u)
     .map((s) => s.trim())
     .filter((s) => s.length >= 6);
 }
 
-function extractIntentSnippet(rawReasoning: string): string | null {
-  const sentences = splitSentences(rawReasoning);
+function extractIntentSnippet(rawReasoning: string, language?: "zh" | "en"): string | null {
+  const sentences = splitSentences(rawReasoning).filter(
+    (s) => !META_REASONING_RE.test(s) && !GENERIC_EN_FILLER_RE.test(s)
+  );
   if (sentences.length === 0) return null;
 
+  const candidates = language === "en" ? sentences : sentences.filter((s) => hasChineseText(s));
+  if (candidates.length === 0) return null;
+
   const intentCue =
-    /(?:^|\s)(?:为了|先|需要|想要|检查|查找|定位|确认|看看|理解|验证|排查|梳理|let me|let's|first|we need|i need|to understand|check|find|inspect|look at|verify|trace)/i;
-  const hit = sentences.find((s) => intentCue.test(s));
-  const chosen = hit ?? sentences[0];
-  return chosen.length > 180 ? `${chosen.slice(0, 177)}...` : chosen;
+    /(?:^|\s)(?:为了|先|需要|想要|检查|查找|定位|确认|看看|理解|验证|排查|梳理|顺着|接下来|所以|因为|let me|let's|first|we need|i need|to understand|check|find|inspect|look at|verify|trace)/i;
+  const hit = candidates.find((s) => intentCue.test(s));
+  const chosen = hit ?? candidates[0];
+  return chosen.length > 160 ? `${chosen.slice(0, 157)}...` : chosen;
 }
 
 export function extractPivotOrDiscarded(rawReasoning: string): string | undefined {
-  const sentences = splitSentences(rawReasoning);
+  const sentences = splitSentences(rawReasoning).filter(
+    (s) => !META_REASONING_RE.test(s) && !GENERIC_EN_FILLER_RE.test(s)
+  );
   const pivotCue =
     /(?:但是|不过|换个思路|排除|不是这里|不对|其实|实际上|wait|actually|instead|however|not here|wrong|pivot|rather than)/i;
   const hit = sentences.find((s) => pivotCue.test(s));
   if (!hit) return undefined;
-  return hit.length > 160 ? `${hit.slice(0, 157)}...` : hit;
+  return hit.length > 150 ? `${hit.slice(0, 147)}...` : hit;
 }
 
 function summarizeFileContext(
@@ -134,16 +223,155 @@ function summarizeFileContext(
   };
 }
 
-/** Summarize multiline directory scan output into module counts and sample entry files. */
-function summarizeGlobOutput(toolOutputPreview?: string): string | undefined {
-  if (!toolOutputPreview?.trim()) return undefined;
-  const files = toolOutputPreview
+function symbolKindLabel(kind?: SymbolKind): string {
+  switch (kind) {
+    case "class":
+      return "类";
+    case "interface":
+      return "接口";
+    case "type":
+      return "类型";
+    case "function":
+      return "函数";
+    case "method":
+      return "方法";
+    case "const":
+      return "常量";
+    default:
+      return "符号";
+  }
+}
+
+function describePriorLead(priorStep?: NarratorPriorStepContext): string | undefined {
+  if (!priorStep) return undefined;
+  const prevNo = `#${priorStep.stepIndex + 1}`;
+  const tool = priorStep.toolName;
+  const query = stringArg(priorStep.toolArgs, "name", "symbol", "pattern", "query");
+  const dir = stringArg(priorStep.toolArgs, "path", "module");
+
+  if (tool === "get_repo_overview") {
+    return dir ? `${prevNo} 盘点了模块「${dir}」的结构` : `${prevNo} 盘点了项目模块全景`;
+  }
+  if (tool === "list_files" || priorStep.actionKind === "glob") {
+    return dir ? `${prevNo} 展开 ${dir}/ 目录定位到候选源码` : `${prevNo} 扫描目录定位了入口范围`;
+  }
+  if (tool === "pack_context") {
+    const top = priorStep.topFiles?.find((f) => !isNoisePath(f)) ?? priorStep.topFiles?.[0];
+    return top
+      ? `${prevNo} 图排序筛出了主干文件 ${basename(top)}`
+      : `${prevNo} 按语义与依赖图召回了候选文件`;
+  }
+  if (priorStep.actionKind === "grep") {
+    const coreFile = priorStep.topFiles?.find((f) => !isNoisePath(f)) ?? priorStep.primaryFile;
+    if (query && coreFile) return `${prevNo} 搜「${clip(query, 28)}」锁定到 ${basename(coreFile)}`;
+    if (query) return `${prevNo} 搜索了「${clip(query, 28)}」`;
+    return `${prevNo} 检索到关键调用线索`;
+  }
+  if (priorStep.actionKind === "read" && priorStep.primaryFile) {
+    const sym = priorStep.focusRange?.symbolName ?? priorStep.topSymbols?.[0];
+    return sym
+      ? `${prevNo} 读 ${basename(priorStep.primaryFile)} 时看到 ${sym}`
+      : `${prevNo} 读完 ${basename(priorStep.primaryFile)} 获取了局部上下文`;
+  }
+  if (priorStep.actionKind === "deps" && priorStep.primaryFile) {
+    return `${prevNo} 核对了 ${basename(priorStep.primaryFile)} 的上下游依赖`;
+  }
+  return undefined;
+}
+
+/** Summarize `get_repo_overview` structured output instead of treating prose lines as file paths. */
+function summarizeRepoOverview(
+  cleanPreview: string,
+  mod: string | undefined,
+  nextStepContext?: NarratorNextStepContext
+): { titleSuffix: string; whatFound: string } {
+  const repoMatch = /^Repository:\s*([^\s(]+)\s*\((\d+)\s+indexed files,\s*(\d+)\s+modules?\)/im.exec(cleanPreview);
+  const overviewMatch = /^Overview:\s*(.+)$/im.exec(cleanPreview);
+
+  const modules: Array<{ name: string; count: number; desc?: string }> = [];
+  const modLineRe = /^\s*-\s+([^\s(:]+)\s+\((\d+)\s+files?\)(?::\s*(.+))?$/gm;
+  for (const m of cleanPreview.matchAll(modLineRe)) {
+    modules.push({
+      name: m[1].trim(),
+      count: Number(m[2]),
+      desc: m[3]?.trim()
+    });
+  }
+
+  const points: string[] = [];
+  if (mod) {
+    const fileLines = cleanPreview
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => /^[A-Za-z0-9_./-]+\.[A-Za-z0-9]+/.test(l))
+      .slice(0, 4);
+    points.push(`聚焦模块「${mod}」的局部文件与导出符号分布`);
+    if (fileLines.length) {
+      points.push(`包含核心文件 ${fileLines.map((l) => l.split(/\s+/)[0]).join("、")}`);
+    }
+    return {
+      titleSuffix: `盘点模块「${mod}」文件与接口结构`,
+      whatFound: points.join("；")
+    };
+  }
+
+  if (repoMatch) {
+    points.push(`项目 ${repoMatch[1]} 共索引 ${repoMatch[2]} 个文件、${repoMatch[3]} 个模块`);
+  }
+  if (overviewMatch) {
+    const firstClause = overviewMatch[1].split(/[。！？]/u)[0]?.trim() || overviewMatch[1];
+    points.push(`核心定位：${clip(firstClause, 68)}`);
+  }
+  if (modules.length > 0) {
+    const coreMods = modules
+      .filter((m) => !isNoisePath(`${m.name}/`))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+    const shown = (coreMods.length ? coreMods : [...modules].sort((a, b) => b.count - a.count))
+      .slice(0, 4)
+      .map((m) => `${m.name} (${m.count} 文件)`)
+      .join("、");
+    points.push(`核心模块分布：${shown}`);
+  }
+  if (nextStepContext?.primaryFile) {
+    points.push(`据此下一步 #${nextStepContext.stepIndex + 1} 聚焦 ${nextStepContext.primaryFile}`);
+  } else if (nextStepContext?.toolName === "list_files") {
+    points.push(`据此下一步 #${nextStepContext.stepIndex + 1} 展开核心源码目录排查入口`);
+  }
+
+  const titleSuffix = repoMatch
+    ? `盘点 ${repoMatch[1]} 模块全景（${repoMatch[3]} 个模块）`
+    : "盘点项目模块全景与核心入口";
+
+  return {
+    titleSuffix,
+    whatFound: points.length ? points.join("；") : "获取了仓库分层与核心模块全景。"
+  };
+}
+
+/** Summarize multiline directory scan output (`list_files`) into module counts and entry focus. */
+function summarizeGlobOutput(
+  cleanPreview?: string,
+  nextStepContext?: NarratorNextStepContext
+): string | undefined {
+  if (!cleanPreview?.trim()) return undefined;
+  const files = cleanPreview
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line.length > 0 && line !== "No files in the scanned graph");
   if (files.length === 0) return undefined;
+
+  const entryLike = files.filter((file) =>
+    /(?:^|\/)(?:main|index|app|server|cli|orchestrator|runner|entry|pipeline|extension|types)\.[^/]+$/i.test(file)
+  );
+  const nextFocus =
+    nextStepContext?.primaryFile && files.some((f) => f === nextStepContext.primaryFile)
+      ? `；从中锁定 ${nextStepContext.primaryFile} 作为下一步精读目标`
+      : entryLike.length > 0
+        ? `；核心入口候选为 ${entryLike.slice(0, 3).map(basename).join("、")}`
+        : "";
+
   if (files.length <= 6) {
-    return `共扫描到 ${files.length} 个文件（${files.join("、")}）。`;
+    return `共扫描到 ${files.length} 个文件（${files.join("、")}）${nextFocus}。`;
   }
   const counts = new Map<string, number>();
   for (const file of files) {
@@ -161,26 +389,343 @@ function summarizeGlobOutput(toolOutputPreview?: string): string | undefined {
     .slice(0, 4)
     .map(([group, count]) => `${group} (${count})`)
     .join("、");
-  const samples = files.slice(0, 3).join("、");
-  return `共扫描到 ${files.length} 个文件，分布在 ${topGroups}${ranked.length > 4 ? " 等目录" : ""}（含 ${samples} 等）。`;
+  const samples = (entryLike.length ? entryLike : files).slice(0, 3).join("、");
+  return `共扫描到 ${files.length} 个文件，分布在 ${topGroups}${ranked.length > 4 ? " 等目录" : ""}（含 ${samples} 等）${nextFocus}。`;
+}
+
+/** Summarize `pack_context` PPR-ranked context pack with explicit signal-vs-noise filtering. */
+function summarizePackContext(
+  cleanPreview: string,
+  query: string | undefined,
+  searchHits: SearchHit[] | undefined,
+  nextStepContext?: NarratorNextStepContext
+): { titleSuffix: string; whatFound: string } {
+  const rankedFiles: string[] = [];
+  const rankedSymbols: string[] = [];
+
+  for (const m of cleanPreview.matchAll(/^##\s+([^\s[]+)\s*(?:\[[^\]]+\])?\s*\(([^)]*)\)/gm)) {
+    const file = m[1].trim();
+    if (file && !rankedFiles.includes(file)) rankedFiles.push(file);
+  }
+  for (const m of cleanPreview.matchAll(/^\s*-\s+L\d+(?:-\d+)?\s+\[(?:class|function|method|interface|type)\]\s+(?:export\s+)?(?:class|def|function|interface)?\s*([A-Za-z_][A-Za-z0-9_.]*)/gm)) {
+    const sym = m[1].trim();
+    if (sym && sym !== "export" && !rankedSymbols.includes(sym) && rankedSymbols.length < 4) {
+      rankedSymbols.push(sym);
+    }
+  }
+  if (rankedFiles.length === 0 && searchHits?.length) {
+    for (const hit of searchHits) {
+      if (hit.file && !rankedFiles.includes(hit.file)) rankedFiles.push(hit.file);
+    }
+  }
+
+  const coreFiles = rankedFiles.filter((f) => !isNoisePath(f));
+  const noiseFiles = rankedFiles.filter((f) => isNoisePath(f));
+  const shortQuery = query ? clip(query, 34) : "核心语义线索";
+  const points: string[] = [];
+
+  if (rankedFiles.length > 0) {
+    const coreSample = (coreFiles.length ? coreFiles : rankedFiles).slice(0, 3).join("、");
+    points.push(`围绕「${shortQuery}」按依赖图排序召回 ${rankedFiles.length} 个候选文件，主干集中在 ${coreSample}`);
+  } else {
+    points.push(`围绕「${shortQuery}」完成了依赖图上下文排序`);
+  }
+
+  if (rankedSymbols.length > 0) {
+    points.push(`提取到关键符号骨架：${rankedSymbols.join("、")}`);
+  }
+  if (coreFiles.length > 0 && noiseFiles.length > 0) {
+    points.push(
+      `识别并排除了 ${noiseFiles.length} 个外围测试/历史脚本（如 ${basename(noiseFiles[0])}），主干模块更符合当前意图`
+    );
+  }
+  if (nextStepContext?.primaryFile) {
+    points.push(`下一步 #${nextStepContext.stepIndex + 1} 转入精读 ${nextStepContext.primaryFile}`);
+  }
+
+  return {
+    titleSuffix: coreFiles.length
+      ? `语义图排序锁定 ${basename(coreFiles[0])} 等 ${coreFiles.length} 个主干文件`
+      : `语义图排序检索「${clip(shortQuery, 20)}」`,
+    whatFound: points.join("；")
+  };
+}
+
+/** Summarize `find_symbol` / `find_references` / `search_code` hits with core-vs-test causal filtering. */
+function summarizeSearchHits(
+  toolName: string | undefined,
+  query: string | undefined,
+  searchHits: SearchHit[] | undefined,
+  cleanPreview: string,
+  nextStepContext?: NarratorNextStepContext
+): { titleSuffix: string; whatFound: string } {
+  const hits: Array<{ file: string; line?: number; preview?: string }> = [];
+  if (searchHits?.length) {
+    for (const h of searchHits) {
+      if (h.file) hits.push({ file: h.file, line: h.line, preview: h.preview });
+    }
+  } else if (cleanPreview) {
+    for (const line of cleanPreview.split(/\r?\n/)) {
+      const m = /^([A-Za-z0-9_@./-]+\.[A-Za-z0-9]+):(\d+)(?:-\d+)?\s*(.*)$/.exec(line.trim());
+      if (m) hits.push({ file: m[1], line: Number(m[2]), preview: m[3]?.trim() });
+    }
+  }
+
+  const fmt = (h: { file: string; line?: number }) => `${h.file}${h.line ? `:${h.line}` : ""}`;
+  const coreHits = hits.filter((h) => !isNoisePath(h.file));
+  const noiseHits = hits.filter((h) => isNoisePath(h.file));
+  const queryTag = query ? `「${clip(query, 28)}」` : "关键符号";
+
+  let titleSuffix: string;
+  if (toolName === "find_symbol") {
+    titleSuffix = coreHits[0]
+      ? `搜符号${queryTag}锁定 ${basename(coreHits[0].file)}:${coreHits[0].line ?? ""}`.replace(/:$/, "")
+      : `搜索符号${queryTag}定位核心定义`;
+  } else if (toolName === "find_references") {
+    titleSuffix = `追踪${queryTag}的 ${hits.length || ""} 处调用点`.replace(/\s+/g, " ").trim();
+  } else {
+    titleSuffix = query ? `搜索${queryTag}定位关联实现` : "全库检索关键符号与调用点";
+  }
+
+  if (hits.length === 0) {
+    return {
+      titleSuffix,
+      whatFound: query
+        ? `搜索${queryTag}未直接命中匹配，需换关键词或改从入口文件追踪。`
+        : clip(cleanPreview, 160) || "本次搜索未命中直接结果。"
+    };
+  }
+
+  const points: string[] = [];
+  if (coreHits.length > 0 && noiseHits.length > 0) {
+    const coreSample = coreHits.slice(0, 3).map(fmt).join("、");
+    const noiseSample = noiseHits.slice(0, 2).map(fmt).join("、");
+    points.push(`搜索${queryTag}在 ${hits.length} 处位置发现匹配：主干代码在 ${coreSample}`);
+    points.push(
+      `另有 ${noiseHits.length} 处属于测试/历史脚本（如 ${noiseSample}），排除外围干扰后，${fmt(coreHits[0])} 更符合追踪核心实现的意图`
+    );
+  } else {
+    const sample = hits.slice(0, 3).map(fmt).join("、");
+    points.push(`搜索${queryTag}在 ${hits.length} 处位置发现匹配（如 ${sample}）`);
+    if (coreHits.length > 1) {
+      const uniqueFiles = [...new Set(coreHits.map((h) => basename(h.file)))];
+      if (uniqueFiles.length > 1) {
+        points.push(`跨 ${uniqueFiles.length} 个源码文件分布，优先从 ${fmt(coreHits[0])} 核对主干定义`);
+      }
+    }
+  }
+
+  if (nextStepContext?.primaryFile && hits.some((h) => h.file === nextStepContext.primaryFile)) {
+    points.push(`下一步 #${nextStepContext.stepIndex + 1} 直接切入 ${nextStepContext.primaryFile} 细看实现`);
+  }
+
+  return { titleSuffix, whatFound: points.join("；") };
+}
+
+/** Extract concise docstring / symbol / call-flow summary from a local code excerpt without raw shebang dumps. */
+function extractCodeExcerptInsights(
+  cleanPreview: string,
+  definedSymbols: readonly NarratorSymbolRef[] | undefined,
+  graph: CodeGraph | null | undefined
+): {
+  symbols: Array<{ name: string; kind?: SymbolKind; line?: number }>;
+  docstring?: string;
+  keyCalls: string[];
+  meaningfulLine?: string;
+} {
+  const rawLines = cleanPreview.split(/\r?\n/);
+  const strippedLines: Array<{ lineNo?: number; text: string }> = [];
+  for (const raw of rawLines) {
+    const trimmed = raw.trim();
+    if (!trimmed || /^\/\/\s*Symbol:/i.test(trimmed)) continue;
+    const m = /^(\d+):\s?(.*)$/.exec(trimmed);
+    if (m) {
+      strippedLines.push({ lineNo: Number(m[1]), text: m[2] });
+    } else {
+      strippedLines.push({ text: raw });
+    }
+  }
+
+  const symbols: Array<{ name: string; kind?: SymbolKind; line?: number }> = [];
+  const seenSyms = new Set<string>();
+  const addSym = (name: string, kind?: SymbolKind, line?: number) => {
+    if (!name || seenSyms.has(name)) return;
+    seenSyms.add(name);
+    symbols.push({ name, kind, line });
+  };
+
+  for (const sym of definedSymbols ?? []) {
+    addSym(sym.name, sym.kind, sym.startLine);
+  }
+
+  if (symbols.length < 4) {
+    const declRe =
+      /^(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:(class|interface|type|enum|function|def|func|struct)\s+)([A-Za-z_][A-Za-z0-9_]*)/;
+    for (const item of strippedLines) {
+      const m = declRe.exec(item.text.trim());
+      if (!m) continue;
+      const kw = m[1];
+      const name = m[2];
+      if (name.startsWith("__") && name.endsWith("__") && name !== "__init__") continue;
+      const kind: SymbolKind | undefined =
+        kw === "class" || kw === "struct"
+          ? "class"
+          : kw === "interface"
+            ? "interface"
+            : kw === "type" || kw === "enum"
+              ? "type"
+              : kw === "def" || kw === "function" || kw === "func"
+                  ? "function"
+                  : undefined;
+      addSym(name, kind, item.lineNo);
+      if (symbols.length >= 5) break;
+    }
+  }
+
+  // Extract first concise docstring line (Python """...""" or JSDoc /** ... */)
+  let docstring: string | undefined;
+  const joinedCode = strippedLines.map((l) => l.text).join("\n");
+  const pyDoc = /(?:"""|''')([\s\S]{3,320}?)(?:"""|''')/.exec(joinedCode);
+  if (pyDoc) {
+    const firstLine = pyDoc[1]
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => l.length >= 3 && !/^(?:用法|usage|example|args|returns|param)[:：]?$/i.test(l));
+    if (firstLine) docstring = clip(firstLine.replace(/[。.]$/, ""), 64);
+  }
+  if (!docstring) {
+    const jsDoc = /\/\*\*([\s\S]{3,320}?)\*\//.exec(joinedCode);
+    if (jsDoc) {
+      const firstLine = jsDoc[1]
+        .split(/\r?\n/)
+        .map((l) => l.replace(/^\s*\*?\s*/, "").trim())
+        .find((l) => l.length >= 3 && !l.startsWith("@"));
+      if (firstLine) docstring = clip(firstLine.replace(/[。.]$/, ""), 64);
+    }
+  }
+
+  // Detect key local function/class calls or cross-module symbol references inside the read snippet
+  const knownGraphSymbols = new Set<string>();
+  for (const node of graph?.nodes ?? []) {
+    for (const s of node.symbols) {
+      if (s.name.length >= 3) knownGraphSymbols.add(s.name);
+    }
+  }
+
+  const keyCalls: string[] = [];
+  const seenCalls = new Set<string>(seenSyms);
+  const callRe = /\b([A-Za-z_][A-Za-z0-9_]{2,40})\s*\(/g;
+  for (const item of strippedLines) {
+    const line = item.text.trim();
+    if (!line || line.startsWith("#") || line.startsWith("//") || line.startsWith("*")) continue;
+    for (const m of line.matchAll(callRe)) {
+      const ident = m[1];
+      if (CODE_CALL_STOPWORDS.has(ident) || seenCalls.has(ident)) continue;
+      const isStrong =
+        knownGraphSymbols.has(ident) ||
+        /^[A-Z][A-Za-z0-9_]{2,}$/.test(ident) ||
+        /^[a-z]+_[a-z][a-z0-9_]*$/.test(ident);
+      if (!isStrong) continue;
+      seenCalls.add(ident);
+      keyCalls.push(ident);
+      if (keyCalls.length >= 4) break;
+    }
+    if (keyCalls.length >= 4) break;
+  }
+
+  // Fallback meaningful non-boilerplate line (skip shebang, encoding, pure imports, CLI usage banners)
+  const meaningfulLine = strippedLines
+    .map((l) => l.text.trim())
+    .find(
+      (line) =>
+        line.length >= 12 &&
+        !line.startsWith("#!") &&
+        !/^#.*coding[:=]/i.test(line) &&
+        !/^(?:import\s|from\s+\S+\s+import\s|package\s|using\s|#include\s)/.test(line) &&
+        !/^(?:"""|'''|\/\*|\*\/|\*|用法|python\s+\S+)/i.test(line)
+    );
+
+  return { symbols, docstring, keyCalls, meaningfulLine };
+}
+
+function summarizeReadCode(
+  primaryFile: string | undefined,
+  focusRange: FocusRange | undefined,
+  definedSymbols: readonly NarratorSymbolRef[] | undefined,
+  cleanPreview: string,
+  graph: CodeGraph | null | undefined,
+  nextStepContext?: NarratorNextStepContext
+): { titleSuffix: string; whatFound: string } {
+  const fileLabel = primaryFile ? basename(primaryFile) : "目标文件";
+  const rangeText = focusRange ? `L${focusRange.startLine}–${focusRange.endLine}` : "当前片段";
+  const insights = extractCodeExcerptInsights(cleanPreview, definedSymbols, graph);
+  const topSym = focusRange?.symbolName || insights.symbols[0]?.name;
+  const topSymKind = insights.symbols.find((s) => s.name === topSym)?.kind ?? insights.symbols[0]?.kind;
+
+  const titleSuffix = topSym
+    ? `读 ${fileLabel}：核对 ${topSym} 实现（${rangeText}）`
+    : primaryFile
+      ? `读 ${primaryFile}（${rangeText}）`
+      : "精读局部源码实现";
+
+  const points: string[] = [];
+  if (insights.symbols.length > 0) {
+    const symList = insights.symbols
+      .slice(0, 4)
+      .map((s) => `${s.name}${s.line ? ` (L${s.line})` : ""}`)
+      .join("、");
+    points.push(`在 ${fileLabel}（${rangeText}）定位到核心${symbolKindLabel(topSymKind)} ${symList}`);
+  } else if (focusRange?.symbolName) {
+    points.push(`聚焦 ${fileLabel} 的 ${focusRange.symbolName}（${rangeText}）局部实现`);
+  } else {
+    points.push(`读入 ${fileLabel}（${rangeText}）局部实现`);
+  }
+
+  if (insights.docstring) {
+    points.push(`核心职责：${insights.docstring}`);
+  }
+  if (insights.keyCalls.length > 0) {
+    points.push(`内部关键调用/协作对象包括 ${insights.keyCalls.join("、")}`);
+  } else if (!insights.docstring && insights.meaningfulLine) {
+    points.push(`关键实现逻辑：${clip(insights.meaningfulLine, 88)}`);
+  }
+
+  if (nextStepContext?.primaryFile && nextStepContext.primaryFile !== primaryFile) {
+    const used = nextStepContext.usedSymbolsFromCurrentRange.slice(0, 2).map((s) => s.name).join("、");
+    points.push(
+      used
+        ? `其中的 ${used} 直接衔接下一步 #${nextStepContext.stepIndex + 1}（${basename(nextStepContext.primaryFile)}）`
+        : `该段线索直接引出下一步 #${nextStepContext.stepIndex + 1}（${basename(nextStepContext.primaryFile)}）`
+    );
+  }
+
+  return { titleSuffix, whatFound: points.join("；") };
 }
 
 export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNote {
   const {
     stepIndex,
     actionKind,
+    toolName,
+    toolArgs,
     toolSummary,
     toolOutputPreview,
     rawReasoning,
     primaryFile,
     focusRange,
     searchHits,
-    graph
+    graph,
+    priorStep,
+    definedSymbols,
+    nextStepContext,
+    language
   } = input;
 
-  const intentFromCot = extractIntentSnippet(rawReasoning);
+  const cleanPreview = stripInternalToolNotices(toolOutputPreview);
+  const intentFromCot = extractIntentSnippet(rawReasoning, language);
   const discardedHypothesis = extractPivotOrDiscarded(rawReasoning);
   const fileCtx = summarizeFileContext(graph, primaryFile);
+  const priorLead = describePriorLead(priorStep);
   const stepNo = stepIndex + 1;
   const isContinuation = stepIndex > 0;
 
@@ -194,49 +739,76 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
 
   switch (actionKind) {
     case "glob": {
-      transitionLabel = "定位入口";
-      title = `步骤 ${stepNo}：扫描目录定位入口结构`;
-      why =
-        intentFromCot ??
-        (isContinuation
-          ? "承接上一步线索，进一步扫描局部目录边界并定位入口文件。"
-          : "在阅读具体实现之前，先从目录与入口文件建立项目全局地图，避免直接扎进细节分支迷路。");
-      whatFound = summarizeGlobOutput(toolOutputPreview) ?? toolSummary;
-      focusHint = primaryFile
-        ? `在右侧探索图中从候选文件 ${primaryFile} 开始追踪。`
-        : "在左侧代码视图的文件列表中查看入口文件与核心目录。";
-      socraticQuestion = "如果现在要加一个功能，你觉得请求或命令会从哪个文件进入？";
-      socraticHint = `在左侧代码视图查看入口文件（${graph?.entryPoints.slice(0, 3).join("、") || primaryFile || "主入口"}），留意它如何把输入传给其他模块。`;
+      if (toolName === "get_repo_overview") {
+        const mod = stringArg(toolArgs, "module");
+        transitionLabel = mod ? "模块概览" : "全景概览";
+        const overview = summarizeRepoOverview(cleanPreview, mod, nextStepContext);
+        title = `步骤 ${stepNo}：${overview.titleSuffix}`;
+        why =
+          intentFromCot ??
+          (mod
+            ? `承接上一步线索${priorLead ? `（${priorLead}）` : ""}，下钻模块「${mod}」查看内部文件与核心接口。`
+            : isContinuation
+              ? `承接上一步线索${priorLead ? `（${priorLead}）` : ""}，对照项目模块全景确认主干边界与入口位置。`
+              : "先获取项目模块全景，快速识别主干目录与核心入口，避免盲目扎进边缘文件。");
+        whatFound = overview.whatFound;
+        focusHint = primaryFile
+          ? `在右侧探索图中从核心模块入口 ${primaryFile} 开始追踪。`
+          : "在左侧代码视图结合核心模块划分定位主入口文件。";
+        socraticQuestion = "从模块分布看，核心业务主干与外围脚本/测试是如何切分的？";
+        socraticHint = `先从核心目录或入口文件（${graph?.entryPoints.slice(0, 3).join("、") || "主入口"}）切入，避开 runs/tests 等外围噪音。`;
+      } else {
+        const dir = stringArg(toolArgs, "path");
+        transitionLabel = "定位入口";
+        title = dir
+          ? `步骤 ${stepNo}：展开 ${dir}/ 目录锁定核心源码`
+          : `步骤 ${stepNo}：扫描目录定位入口结构`;
+        why =
+          intentFromCot ??
+          (isContinuation
+            ? `承接上一步线索${priorLead ? `（${priorLead}）` : ""}，展开${dir ? `「${dir}/」` : "局部"}目录筛出核心源码文件与入口。`
+            : `先扫描${dir ? `「${dir}/」` : "工作区"}目录结构，识别主干源码与入口文件，再定向精读实现。`);
+        whatFound = summarizeGlobOutput(cleanPreview, nextStepContext) ?? toolSummary;
+        focusHint = primaryFile
+          ? `在右侧探索图中从候选文件 ${primaryFile} 开始追踪。`
+          : "在左侧代码视图的文件列表中查看入口文件与核心目录。";
+        socraticQuestion = "如果现在要加一个功能，你觉得请求或命令会从哪个文件进入？";
+        socraticHint = `在左侧代码视图查看入口文件（${graph?.entryPoints.slice(0, 3).join("、") || primaryFile || "主入口"}），留意它如何把输入传给其他模块。`;
+      }
       break;
     }
 
     case "grep": {
-      transitionLabel = "搜索线索";
-      const pattern =
-        typeof input.toolArgs?.pattern === "string"
-          ? input.toolArgs.pattern
-          : typeof input.toolArgs?.query === "string" ? input.toolArgs.query : undefined;
-      title = pattern
-        ? `步骤 ${stepNo}：全库搜索「${pattern}」定位关联点`
-        : `步骤 ${stepNo}：全库检索关键符号与调用点`;
-      why =
-        intentFromCot ??
-        (isContinuation
-          ? `承接上一步结果，检索${pattern ? `「${pattern}」` : "关键符号"}定位关联调用点。`
-          : `通过关键标识符${pattern ? `「${pattern}」` : ""}快速跨模块定位所有声明与引用位置，缩小阅读范围。`);
-      const hitCount = searchHits?.length ?? 0;
-      whatFound =
-        hitCount > 0
-          ? `在 ${hitCount} 处位置发现匹配（如 ${searchHits!
-              .slice(0, 3)
-              .map((h) => `${h.file}${h.line ? `:${h.line}` : ""}`)
-              .join("、")}）。`
-          : toolOutputPreview?.slice(0, 180) || toolSummary;
+      transitionLabel = toolName === "pack_context" ? "语义排序" : "搜索线索";
+      const query = stringArg(toolArgs, "name", "symbol", "pattern", "query");
+
+      if (toolName === "pack_context") {
+        const packed = summarizePackContext(cleanPreview, query, searchHits, nextStepContext);
+        title = `步骤 ${stepNo}：${packed.titleSuffix}`;
+        why =
+          intentFromCot ??
+          (isContinuation
+            ? `承接上一步线索${priorLead ? `（${priorLead}）` : ""}，围绕${query ? `「${clip(query, 28)}」` : "核心主题"}按依赖图排序召回最相关的局部源码与符号骨架。`
+            : `先按${query ? `「${clip(query, 28)}」` : "任务关键词"}结合依赖图排序定位高相关主干文件，过滤掉外围噪音。`);
+        whatFound = packed.whatFound;
+      } else {
+        const searched = summarizeSearchHits(toolName, query, searchHits, cleanPreview, nextStepContext);
+        title = `步骤 ${stepNo}：${searched.titleSuffix}`;
+        why =
+          intentFromCot ??
+          (isContinuation
+            ? `承接上一步线索${priorLead ? `（${priorLead}）` : ""}，搜索${query ? `「${clip(query, 28)}」` : "关键符号"}以定位主干实现与真实调用点。`
+            : `通过搜索${query ? `「${clip(query, 28)}」` : "关键标识符"}跨模块定位声明与引用，筛出最符合意图的核心实现。`);
+        whatFound = searched.whatFound;
+      }
+
       focusHint = primaryFile
         ? `右侧探索图展示优先候选。在左侧代码视图查看 ${primaryFile}${focusRange ? ` 第 ${focusRange.startLine} 行附近` : ""}。`
-        : "本次搜索没有定位到候选文件，可以换一个具体符号继续检索。";
-      socraticQuestion = "搜索命中多个文件时，你会先点开定义处还是调用方？为什么？";
-      socraticHint = "先看核心被依赖文件（PageRank 较高节点）理解契约，再沿调用链看外层封装更不容易迷失。";
+        : "本次搜索没有定位到候选文件，建议换更贴近实现的关键词继续排查。";
+      socraticQuestion = query
+        ? `搜索「${clip(query, 24)}」的命中中，哪一处是真正的主干定义，哪些只是测试或外围调用？`
+        : "从搜索结果中，你怎么判断哪一个匹配最贴近主干实现？";
+      socraticHint = "优先看核心源码包下的类/函数定义，排除 tests/ 与历史脚本中的包装调用。";
       break;
     }
 
@@ -244,42 +816,45 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
       transitionLabel = "精读实现";
       const rangeText = focusRange
         ? `第 ${focusRange.startLine}–${focusRange.endLine} 行`
-        : "核心片段";
-      title = primaryFile
-        ? `步骤 ${stepNo}：精读 ${primaryFile}（${rangeText}）`
-        : `步骤 ${stepNo}：深入阅读核心代码实现`;
+        : "核心实现";
+      const readSummary = summarizeReadCode(
+        primaryFile,
+        focusRange,
+        definedSymbols,
+        cleanPreview,
+        graph,
+        nextStepContext
+      );
+      title = `步骤 ${stepNo}：${readSummary.titleSuffix}`;
       why =
         intentFromCot ??
         (isContinuation
-          ? `承接上一步线索，精读 ${primaryFile ?? "目标文件"}（${rangeText}）核对具体实现。`
-          : `已经定位到关键文件 ${primaryFile ?? ""}，这一步需要核对它的接口定义、状态流转与外部依赖边界。`);
-      whatFound =
-        toolOutputPreview?.trim()
-          ? `读入并提取上下文：${toolOutputPreview.replace(/\s+/g, " ").slice(0, 180)}`
-          : `已读取 ${primaryFile ?? "目标文件"} 的 ${rangeText}。`;
+          ? `承接上一步线索${priorLead ? `（${priorLead}）` : ""}，打开 ${primaryFile ?? "目标文件"}${focusRange?.symbolName ? ` 的 ${focusRange.symbolName}` : ""}（${rangeText}），核对其核心接口与具体实现。`
+          : `已经定位到关键文件 ${primaryFile ?? ""}，打开${rangeText}核对它的核心接口定义与内部实现逻辑。`);
+      whatFound = readSummary.whatFound;
       focusHint = focusRange
         ? `在左侧代码视图阅读 ${rangeText}${focusRange.symbolName ? `（符号 ${focusRange.symbolName}）` : ""}。`
-        : `重点关注该文件中的导出函数与对外调用关系。`;
+        : "重点关注该文件中的核心接口定义与内部调用链。";
       socraticQuestion =
         fileCtx.downstreamCount > 0
-          ? `如果修改 ${primaryFile} 的返回值结构，${fileCtx.downstreamCount} 个下游文件会受到什么影响？`
-          : `这段逻辑在当前模块中承担的是「数据获取」「业务编排」还是「状态输出」职责？`;
+          ? `这段局部实现被 ${fileCtx.downstreamCount} 个下游文件依赖，它的核心输入输出契约是什么？`
+          : "这段局部逻辑在当前模块中承担的是「入口解析」「流程编排」还是「底层执行」职责？";
       socraticHint =
         fileCtx.downstreamCount > 0
-          ? "可以先检查它的导出函数签名与调用方入参假设，确保向后兼容或同步修改全部下游调用点。"
-          : "观察它的 import（上游依赖）与 export（对外契约）即可快速判断层级定位。";
+          ? "留意它的导出函数/类签名及被调用方式，理解上下游如何通过该接口协作。"
+          : "对照它导入的上游模块与调用的核心对象即可快速判断它在流程中的位置。";
       break;
     }
 
     case "deps": {
       transitionLabel = "追踪依赖";
-      title = `步骤 ${stepNo}：追踪${primaryFile ? ` ${primaryFile} 的` : ""}直接依赖`;
+      title = `步骤 ${stepNo}：追踪${primaryFile ? ` ${basename(primaryFile)} 的` : ""}上下游依赖`;
       why =
         intentFromCot ??
         (isContinuation
-          ? `承接上一步结果，核对${primaryFile ? ` ${primaryFile} 的` : "当前文件的"}上下游依赖与波及面。`
-          : "核对当前文件依赖哪些模块，以及哪些调用方会受到改动影响。");
-      whatFound = toolOutputPreview?.slice(0, 180) || toolSummary;
+          ? `承接上一步线索${priorLead ? `（${priorLead}）` : ""}，核对${primaryFile ? ` ${primaryFile} 的` : "当前文件的"}上下游调用关系与依赖边界。`
+          : "核对当前文件依赖哪些上游模块，以及被哪些下游调用方消费。");
+      whatFound = clip(cleanPreview, 180) || toolSummary;
       focusHint = primaryFile ? "在右侧探索图查看当前文件和这一步发现的直接依赖线索。" : undefined;
       break;
     }
@@ -293,13 +868,13 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
       why =
         intentFromCot ??
         (isContinuation
-          ? `承接前面确认的契约边界，推进 ${primaryFile ?? "目标文件"} 的改动方案。`
+          ? `承接前面确认的局部接口与调用关系，推进 ${primaryFile ?? "目标文件"} 的改动方案。`
           : `在确认调用链和契约边界后，在 ${primaryFile ?? "目标文件"} 落地改动，优先保证依赖方不出现契约断裂。`);
-      whatFound = toolOutputPreview?.slice(0, 180) || toolSummary;
+      whatFound = clip(cleanPreview, 180) || toolSummary;
       focusHint = focusRange
         ? `聚焦变更区间第 ${focusRange.startLine}–${focusRange.endLine} 行，确认与上游/下游接口一致。`
         : "确认变更后是否需要同步更新上游测试或下游调用方。";
-      socraticQuestion = `完成这处改动后，你最应该先验证哪条调用链来确认没有引发回归？`;
+      socraticQuestion = "完成这处改动后，你最应该先验证哪条调用链来确认没有引发回归？";
       socraticHint =
         fileCtx.downstreamCount > 0
           ? `优先核对 ${fileCtx.downstreamCount} 个下游引用者的行为。`
@@ -313,9 +888,9 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
       why =
         intentFromCot ??
         (isContinuation
-          ? "承接上一步发现，执行命令直接验证状态或差异。"
+          ? `承接上一步发现${priorLead ? `（${priorLead}）` : ""}，执行命令直接验证局部行为或运行状态。`
           : "通过构建、测试或运行探针命令验证前面的推断，避免仅靠静态阅读产生认知偏差。");
-      whatFound = toolOutputPreview?.slice(0, 180) || toolSummary;
+      whatFound = clip(cleanPreview, 180) || toolSummary;
       focusHint = "结合命令输出确认前面阅读路径上的假设是否成立。";
       socraticQuestion = "如果这条命令报错，我们应该回退到前几步的哪个节点重新检查？";
       socraticHint = "顺着报错堆栈的文件路径，在左侧代码视图回看对应行。";
@@ -323,22 +898,26 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
     }
 
     default: {
-      if (input.toolName?.toLowerCase() === "propose_edit") transitionLabel = "拟定改动";
-      title = `步骤 ${stepNo}：推理分析与路线规划`;
+      if (toolName?.toLowerCase() === "propose_edit") transitionLabel = "拟定改动";
+      else if (actionKind === "summary") transitionLabel = "收敛总结";
+      title =
+        actionKind === "summary"
+          ? `步骤 ${stepNo}：汇总核心调用链与模块职责`
+          : `步骤 ${stepNo}：推理分析与路线规划`;
       why =
         intentFromCot ??
-        (isContinuation
-          ? "基于上一步拿到的结果收敛判断，规划下一步或总结结论。"
-          : "模型正在整合前面收集的证据，决定下一步该沿着哪条依赖边继续深入或收敛结论。");
-      whatFound =
-        input.assistantText?.slice(0, 180) ||
-        toolOutputPreview?.slice(0, 180) ||
-        toolSummary;
+        (actionKind === "summary"
+          ? "前面已完成核心入口、主干编排与关键子模块的局部核对，这一步把零散证据收束成完整架构结论。"
+          : isContinuation
+            ? `基于上一步拿到的结果${priorLead ? `（${priorLead}）` : ""}收敛判断，决定下一步深入哪个局部。`
+            : "模型正在整合前面收集的证据，决定下一步该沿着哪条依赖边继续深入或收敛结论。");
+      const summaryText = stripInternalToolNotices(input.assistantText || cleanPreview);
+      whatFound = clip(summaryText, 180) || toolSummary;
       focusHint = primaryFile
         ? `在左侧代码视图查看 ${primaryFile}，对照右侧探索图回顾之前的线索。`
-        : "在右侧探索图回顾已经发现的线索，判断下一步要核对哪个文件。";
-      socraticQuestion = "基于目前收集到的证据，你预测模型下一步会查看哪个模块？";
-      socraticHint = "可以点击「下一步 →」对照你的直觉和模型真实搜索路线的差异。";
+        : "在右侧探索图回顾已经发现的线索，对照最终结论核对关键入口文件。";
+      socraticQuestion = "基于目前收集到的证据，你能串起从入口到核心输出的主调用链吗？";
+      socraticHint = "可以结合右侧探索图的主干节点回顾每一步的因果承接。";
       break;
     }
   }
@@ -350,30 +929,30 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
     const formatSymbols = (symbols: NarratorSymbolRef[], limit: number) =>
       symbols.slice(0, limit).map((symbol) => `${symbol.name} (L${symbol.startLine})`).join("、");
     const nextLabel = `#${next.stepIndex + 1}（${next.primaryFile || next.toolSummary}）`;
-    const used = formatSymbols(next.usedSymbolsFromCurrentRange, 6);
-    const outside = formatSymbols(next.referencedSymbolsOutsideRange, 6);
+    const used = actionKind === "read" ? formatSymbols(next.usedSymbolsFromCurrentRange, 6) : "";
+    const outside = actionKind === "read" ? formatSymbols(next.referencedSymbolsOutsideRange, 6) : "";
     if (used) {
       nextStepUsage = `${nextLabel} 用到了本步片段中的 ${used}。`;
       if (outside) nextStepUsage += `这一步还引入或引用了同一文件当前片段之外的 ${outside}。`;
     } else if (outside) {
       nextStepUsage = `${nextLabel} 尚未直接使用本步片段中的符号，已引入或引用同一文件当前片段之外的 ${outside}。`;
     } else if (next.primaryFile) {
-      nextStepUsage = `承接本步，#${next.stepIndex + 1} 转到 ${next.primaryFile}（${next.toolName || next.actionKind}）。`;
+      nextStepUsage = `顺着本步线索，#${next.stepIndex + 1} 转到 ${next.primaryFile}（${next.toolName || next.actionKind}）继续核对局部实现。`;
     }
-    if (outside && focusRange) {
-      pitfalls.push(`本步只查看了 L${focusRange.startLine}–${focusRange.endLine}，#${next.stepIndex + 1} 已引用同一文件尚未读到的 ${formatSymbols(next.referencedSymbolsOutsideRange, 4)}。`);
+    if (actionKind === "read" && outside && focusRange) {
+      pitfalls.push(
+        `本步只查看了 L${focusRange.startLine}–${focusRange.endLine}，#${next.stepIndex + 1} 已引用同一文件尚未读到的 ${formatSymbols(next.referencedSymbolsOutsideRange, 4)}。`
+      );
     }
   }
-  const lineCount = graph?.nodes.find((node) => node.id === primaryFile)?.lineCount;
-  if (fileCtx.downstreamCount >= 10) {
-    pitfalls.push(`修改字段名、可选性或语义会影响 ${fileCtx.downstreamCount} 个下游文件，需同步核对契约定义和所有调用方。`);
-  } else if (actionKind === "read" && focusRange && input.definedSymbols?.length
-    && (focusRange.startLine > 1 || (lineCount ?? 0) > focusRange.endLine)) {
-    pitfalls.push(`本步只检查了第 ${focusRange.startLine}–${focusRange.endLine} 行，下结论前需核对该范围之外的定义。`);
-  }
-  if (graph?.truncated) pitfalls.push("静态工作区依赖图已截断，下游影响文件数可能不完整。");
-  if ((actionKind === "edit" || actionKind === "write") && fileCtx.downstreamCount > 0) {
-    pitfalls.push(`定稿前核对直接调用方与相关测试，当前依赖图中共有 ${fileCtx.downstreamCount} 个下游文件。`);
+
+  // Only emit downstream blast-radius pitfalls on actual edit/write/propose_edit steps, never as generic noise on scans/reads.
+  const isMutationStep =
+    actionKind === "edit" || actionKind === "write" || toolName?.toLowerCase() === "propose_edit";
+  if (isMutationStep && fileCtx.downstreamCount > 0) {
+    pitfalls.push(
+      `定稿前核对直接调用方与相关测试，当前依赖图中共有 ${fileCtx.downstreamCount} 个下游文件依赖 ${basename(primaryFile) || "该文件"}。`
+    );
   }
 
   return {

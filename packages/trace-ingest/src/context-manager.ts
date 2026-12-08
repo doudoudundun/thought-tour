@@ -44,9 +44,17 @@ function stringValue(value: unknown): string {
   return "";
 }
 
+const BASE64_IMAGE_URL_RE = /data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=\s]+/g;
+const IMAGE_PLACEHOLDER = "[image]".padEnd(1500, "_");
+
+/** Masks inline base64 image payloads so budget and token estimates do not overcount image bytes. */
+export function maskBase64Images(serialized: string): string {
+  return serialized.replace(BASE64_IMAGE_URL_RE, IMAGE_PLACEHOLDER);
+}
+
 /** Counts serialized JSON characters across message entries for budget checks. */
 export function estimateMessageChars(messages: readonly Data[]): number {
-  return JSON.stringify(messages).length;
+  return maskBase64Images(JSON.stringify(messages)).length;
 }
 
 function isToolOutputItem(item: Data | undefined, responsesApi: boolean): boolean {
@@ -101,6 +109,10 @@ export function buildWorkingMemoryCheckpoint(
   if (facts.toolErrors.length) {
     sections.push("Avoid repeating errors:", ...facts.toolErrors.slice(-4).map((e) => `- ${e}`));
   }
+
+  sections.push(
+    "Note: This checkpoint only summarizes earlier tool turns. Continue fulfilling the original user task above without repeating already-read ranges."
+  );
 
   const content = sections.join("\n").slice(0, 2_800);
   if (responsesApi) {
@@ -202,21 +214,42 @@ export class PrefixStableContextManager {
   prepareMessages(rawHistory: readonly Data[], responsesApi: boolean): Data[] {
     if (!rawHistory.length) return [];
 
-    // Preserve leading system instruction intact across all epochs.
-    const anchorStart = !responsesApi && rawHistory[0]?.role === "system" ? 1 : 0;
-    if (this.compactedUntilIndex < anchorStart) {
-      this.compactedUntilIndex = anchorStart;
+    // Preserve leading system instruction and the original user task message intact across all epochs
+    // so KV-cache prefixes stay stable and compaction never drops the user's goal.
+    const systemAnchorCount = !responsesApi && rawHistory[0]?.role === "system" ? 1 : 0;
+    let firstTurnIndex = systemAnchorCount;
+    while (firstTurnIndex < rawHistory.length && rawHistory[firstTurnIndex]?.role === "user") {
+      firstTurnIndex++;
+    }
+    const taskMessageIndex = firstTurnIndex > systemAnchorCount ? firstTurnIndex - 1 : -1;
+    const preserveTaskMessage =
+      taskMessageIndex >= 0 &&
+      estimateMessageChars([rawHistory[taskMessageIndex]]) <= Math.floor(this.hardBudgetChars * 0.35);
+
+    const anchorIndices: number[] = [];
+    for (let i = 0; i < systemAnchorCount; i++) anchorIndices.push(i);
+    if (preserveTaskMessage) anchorIndices.push(taskMessageIndex);
+    const anchorSet = new Set(anchorIndices);
+
+    const initialCompactionFloor =
+      preserveTaskMessage && taskMessageIndex === systemAnchorCount
+        ? systemAnchorCount + 1
+        : systemAnchorCount;
+    if (this.compactedUntilIndex < initialCompactionFloor) {
+      this.compactedUntilIndex = initialCompactionFloor;
     }
 
     const buildView = () => {
+      if (!this.checkpointMessage) {
+        return rawHistory.map((item) => ({ ...item }));
+      }
       const view: Data[] = [];
-      for (let i = 0; i < anchorStart; i++) {
-        view.push({ ...rawHistory[i] });
+      for (const idx of anchorIndices) {
+        view.push({ ...rawHistory[idx] });
       }
-      if (this.checkpointMessage) {
-        view.push({ ...this.checkpointMessage });
-      }
+      view.push({ ...this.checkpointMessage });
       for (let i = this.compactedUntilIndex; i < rawHistory.length; i++) {
+        if (anchorSet.has(i)) continue;
         view.push({ ...rawHistory[i] });
       }
       return view;
@@ -247,7 +280,9 @@ export class PrefixStableContextManager {
       }
 
       if (cutIndex > this.compactedUntilIndex) {
-        const foldedSlice = rawHistory.slice(this.compactedUntilIndex, cutIndex);
+        const foldedSlice = rawHistory
+          .slice(this.compactedUntilIndex, cutIndex)
+          .filter((_, offset) => !anchorSet.has(this.compactedUntilIndex + offset));
         this.epochCount += 1;
         this.checkpointMessage = buildWorkingMemoryCheckpoint(
           this.facts,

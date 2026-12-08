@@ -501,6 +501,24 @@ export type TourSessionStatus =
 
 export type ChatChannel = "actor" | "narrator";
 
+export type ChatAttachmentKind = "image" | "file";
+export type ChatAttachmentSource = "upload" | "paste" | "drop" | "workspace" | "left-pane" | "vscode";
+
+export interface ChatAttachment {
+  id: string;
+  kind: ChatAttachmentKind;
+  name: string;
+  mimeType: string;
+  size: number;
+  dataUrl?: string;
+  textContent?: string;
+  relPath?: string;
+  startLine?: number;
+  endLine?: number;
+  truncated?: boolean;
+  source?: ChatAttachmentSource;
+}
+
 export interface ChatMessage {
   id: string;
   channel: ChatChannel;
@@ -516,6 +534,7 @@ export interface ChatMessage {
   status?: "pending" | "ready" | "error";
   toolTraces?: ChatToolTrace[];
   grounding?: GroundingReport;
+  attachments?: ChatAttachment[];
 }
 
 export interface DissectionSkillSummary {
@@ -664,6 +683,8 @@ export interface TrajectoryDiffReport {
   summary: string;
 }
 
+export type StepNoiseReason = "loop-repeat" | "hallucination" | "empty-spin";
+
 export interface TourSession {
   id: string;
   title: string;
@@ -687,6 +708,8 @@ export interface TourSession {
   telemetry?: SessionTelemetrySummary;
   actorMessages?: ChatMessage[];
   narratorMessages?: ChatMessage[];
+  filteredNoiseCount?: number;
+  filteredNoiseBreakdown?: Partial<Record<StepNoiseReason, number>>;
 }
 
 export interface SavedSessionSummary {

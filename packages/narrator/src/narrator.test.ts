@@ -64,9 +64,25 @@ describe("narrator", () => {
     });
     expect(note.nextStepUsage).toMatch(/#2.*client\.ts.*store \(L3\).*之外.*StoreOptions \(L9\)/u);
     expect(note.pitfalls).toEqual([
+      expect.stringMatching(/L2–5.*#2.*StoreOptions \(L9\)/u)
+    ]);
+    const editNote = generateHeuristicNarratorNote({
+      ...input, actionKind: "edit", phase: "edit", definedSymbols: [storeSymbol], nextStepContext,
+      graph: {
+        repoRoot: "/fixture", repoName: "fixture", scannedAt: "", totalFiles: 11, truncated: true,
+        modules: [], entryPoints: [],
+        nodes: [{
+          id: "store.ts", label: "store.ts", moduleId: "store", language: "typescript", lineCount: 12,
+          inDegree: 10, outDegree: 0, pageRank: 1, isEntryPoint: false, symbols: [storeSymbol], x: 0, y: 0
+        }],
+        edges: Array.from({ length: 10 }, (_, index) => ({
+          id: String(index), source: "client" + index + ".ts", target: "store.ts", kind: "import"
+        }))
+      }
+    });
+    expect(editNote.pitfalls).toEqual([
       expect.stringMatching(/L2–5.*#2.*StoreOptions \(L9\)/u),
-      expect.stringContaining("10 个下游文件"),
-      expect.stringContaining("已截断")
+      expect.stringContaining("10 个下游文件")
     ]);
   });
 
@@ -78,7 +94,91 @@ describe("narrator", () => {
     expect(parseNarratorJson(JSON.stringify({ pitfalls: "• A\n- B\n1. C 2) D" }), fallback))
       .toMatchObject({ source: "llm", nextStepUsage: fallback.nextStepUsage, pitfalls: ["A", "B", "C", "D"] });
     expect(parseNarratorJson('{"nextStepUsage":"#2 calls store","pitfalls":[]}', fallback))
+      .toMatchObject({ source: "llm", nextStepUsage: "#2 calls store", pitfalls: undefined });
+    expect(parseNarratorJson('{"nextStepUsage":"#2 calls store"}', fallback))
       .toMatchObject({ source: "llm", nextStepUsage: "#2 calls store", pitfalls: fallback.pitfalls });
+  });
+
+  it("produces causal local-code heuristic notes and filters Loop Guard / meta-prompt artifacts", () => {
+    const overview = generateHeuristicNarratorNote({
+      ...input,
+      stepIndex: 4,
+      phase: "search",
+      actionKind: "glob",
+      toolName: "get_repo_overview",
+      toolArgs: {},
+      rawReasoning: "Let me look at the repo overview to understand the modules.",
+      toolOutputPreview: [
+        "[Loop Guard: cached identical get_repo_overview call #2 — do not repeat this exact query.]",
+        "Repository: traceperf (564 indexed files, 10 modules)",
+        "Overview: 对同一交互场景采集帧级性能数据，输出可复现的测试结论。",
+        "Architecture Layers & Modules:",
+        "  - traceperf (36 files): 核心领域 | entries: traceperf.py",
+        "  - web (6 files): 界面层 | entries: web/app.js"
+      ].join("\n")
+    });
+    expect(overview.title).toContain("traceperf");
+    expect(overview.why).not.toContain("Let me look at");
+    expect(overview.whatFound).not.toContain("Loop Guard");
+    expect(overview.whatFound).not.toContain("共扫描到");
+    expect(overview.whatFound).toContain("564");
+    expect(overview.whatFound).toContain("traceperf (36 文件)");
+    expect(overview.pitfalls).toBeUndefined();
+
+    const symSearch = generateHeuristicNarratorNote({
+      ...input,
+      stepIndex: 7,
+      phase: "search",
+      actionKind: "grep",
+      toolName: "find_symbol",
+      toolArgs: { name: "Orchestrator" },
+      rawReasoning: "The task is vague — the user's message is a working memory checkpoint and instructions.",
+      searchHits: [
+        { file: "traceperf/orchestrator.py", line: 119, preview: "class Orchestrator:" },
+        { file: "tests/test_orchestrator.py", line: 37, preview: "class TestOrchestratorE2E:" }
+      ]
+    });
+    expect(symSearch.title).toContain("Orchestrator");
+    expect(symSearch.why).not.toContain("working memory checkpoint");
+    expect(symSearch.whatFound).toContain("traceperf/orchestrator.py:119");
+    expect(symSearch.whatFound).toContain("排除外围干扰");
+    expect(symSearch.discardedHypothesis).toBeUndefined();
+
+    const localRead = generateHeuristicNarratorNote({
+      ...input,
+      stepIndex: 6,
+      phase: "read",
+      actionKind: "read",
+      toolName: "read_file",
+      primaryFile: "traceperf.py",
+      focusRange: { startLine: 1, endLine: 120, symbolName: "load_request" },
+      rawReasoning: "The task is vague — the user's message is a working memory checkpoint and instructions.",
+      priorStep: {
+        stepIndex: 5,
+        actionKind: "glob",
+        toolName: "list_files",
+        toolArgs: { path: "traceperf" },
+        toolSummary: "list_files traceperf"
+      },
+      definedSymbols: [
+        { name: "load_request", kind: "function", startLine: 45, endLine: 72, exported: true }
+      ],
+      toolOutputPreview: [
+        "1: #!/usr/bin/env python3",
+        "2: # -*- coding: utf-8 -*-",
+        '3: """TracePerf CLI 入口。',
+        "4: 用法: python traceperf.py skill validate",
+        '5: """',
+        "45: def load_request(path):",
+        "46:     return Orchestrator(cfg).run()"
+      ].join("\n")
+    });
+    expect(localRead.why).toContain("#6 展开 traceperf/ 目录");
+    expect(localRead.why).not.toContain("vague");
+    expect(localRead.whatFound).not.toContain("#!/usr/bin/env");
+    expect(localRead.whatFound).toContain("load_request (L45)");
+    expect(localRead.whatFound).toContain("TracePerf CLI 入口");
+    expect(localRead.whatFound).toContain("Orchestrator");
   });
 
   it.each(["openai-completions", "openai-responses"] as const)(

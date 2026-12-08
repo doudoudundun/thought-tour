@@ -4,7 +4,7 @@ import { open, readdir, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type {
-  CodeGraph, DiscoveredFileSignal, FocusRange, SearchHit, StepActionKind, StepPhase, TourStep, WorkspaceFilesResponse
+  ChatAttachment, CodeGraph, DiscoveredFileSignal, FocusRange, SearchHit, StepActionKind, StepPhase, TourStep, WorkspaceFilesResponse
 } from "@thought-tour/shared";
 import {
   computeBlastRadius,
@@ -174,6 +174,7 @@ export interface TaskBase {
   forkPrefixSteps?: readonly TourStep[];
   forkGuidance?: string;
   repoMemoryContext?: string;
+  attachments?: readonly ChatAttachment[];
 }
 
 export interface ToolObservation {

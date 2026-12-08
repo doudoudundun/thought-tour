@@ -92,6 +92,10 @@ describe("Agent runtime: PrefixStableContextManager, ToolCallGuard & OpenCoT run
       prevLegacy = legacyView;
     }
 
+    const finalView = manager.prepareMessages(history, false);
+    expect(finalView.some((m) => m.role === "user" && m.content === "Trace computeAlpha callers")).toBe(true);
+    expect(finalView.some((m) => typeof m.content === "string" && m.content.includes("Working Memory Checkpoint"))).toBe(true);
+
     const stats = manager.getStats();
     expect(stats.epochCount).toBeGreaterThanOrEqual(1);
     expect(stats.prefixStableTurns).toBeGreaterThan(legacyStable);

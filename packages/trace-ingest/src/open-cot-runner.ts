@@ -1,7 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { estimateTokens } from "@thought-tour/code-graph";
-import type { LlmCallTelemetry, ModelApiStyle, ModelEndpointConfig, TourStep } from "@thought-tour/shared";
-import { buildBudgetSteeringHint, PrefixStableContextManager } from "./context-manager.js";
+import type {
+  ChatAttachment,
+  LlmCallTelemetry,
+  ModelApiStyle,
+  ModelEndpointConfig,
+  TourStep
+} from "@thought-tour/shared";
+import {
+  buildBudgetSteeringHint,
+  estimateMessageChars,
+  maskBase64Images,
+  PrefixStableContextManager
+} from "./context-manager.js";
 import { ToolCallGuard } from "./loop-guard.js";
 import { makeStep, observeTool, RepositoryPathError, taskGraph, type TaskBase, type ToolObservation } from "./repository-tools.js";
 
@@ -78,13 +89,102 @@ export interface OpenCotTaskOptions extends TaskBase {
   toolConcurrency?: number;
 }
 
+function parseImageDataUrl(url: string): { mediaType: string; data: string } | null {
+  const match = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i.exec(url.trim());
+  if (!match) return null;
+  return {
+    mediaType: match[1].toLowerCase(),
+    data: match[2].replace(/\s+/g, "")
+  };
+}
+
+function isImageContentPart(part: unknown): boolean {
+  const obj = object(part);
+  return obj.type === "image_url" || obj.type === "input_image" || obj.type === "image";
+}
+
+function stripImagesFromHistory(history: readonly Data[]): { history: Data[]; changed: boolean } {
+  let changed = false;
+  const stripped = history.map((item) => {
+    if (!Array.isArray(item.content)) return item;
+    const nonImages = (item.content as unknown[]).filter((part) => !isImageContentPart(part));
+    if (nonImages.length === item.content.length) return item;
+    changed = true;
+    const textFallback = nonImages.length > 0 ? nonImages : [{ type: "text", text: "[Image attachment omitted]" }];
+    return { ...item, content: textFallback };
+  });
+  return { history: stripped, changed };
+}
+
+function estimatePayloadTokens(payload: string): number {
+  return estimateTokens(maskBase64Images(payload));
+}
+
+function formatFileAttachmentsSection(
+  attachments: readonly ChatAttachment[] | undefined,
+  redact: (text: string) => string
+): string {
+  if (!attachments?.length) return "";
+  const sections: string[] = [];
+  let remainingChars = 40_000;
+  for (const att of attachments) {
+    if (att.kind !== "file") continue;
+    const location = att.relPath || att.name;
+    const range =
+      att.startLine !== undefined
+        ? ` (L${att.startLine}${att.endLine !== undefined && att.endLine !== att.startLine ? `-${att.endLine}` : ""})`
+        : "";
+    if (att.textContent && remainingChars > 0) {
+      const budget = Math.min(20_000, remainingChars);
+      const body = redact(att.textContent.slice(0, budget));
+      remainingChars -= body.length;
+      const truncatedNote = att.textContent.length > budget ? "\n[... truncated]" : "";
+      sections.push(`[附件文件: ${location}${range}]\n\`\`\`\n${body}${truncatedNote}\n\`\`\``);
+    } else {
+      sections.push(`[附件文件: ${location}${range}] (文件内容未内联)`);
+    }
+  }
+  const imageNames = attachments.filter((att) => att.kind === "image").map((att) => att.name);
+  if (imageNames.length) {
+    sections.push(`[附带图片: ${imageNames.join(", ")}]`);
+  }
+  return sections.join("\n\n");
+}
+
+function buildUserContent(
+  taskText: string,
+  attachments: readonly ChatAttachment[] | undefined,
+  responsesApi: boolean,
+  redact: (text: string) => string
+): string | Data[] {
+  const safeTask = redact(taskText);
+  const attachmentText = formatFileAttachmentsSection(attachments, redact);
+  const combinedText = [safeTask, attachmentText].filter(Boolean).join("\n\n");
+  const images = (attachments ?? []).filter(
+    (att): att is ChatAttachment & { dataUrl: string } =>
+      att.kind === "image" && typeof att.dataUrl === "string" && parseImageDataUrl(att.dataUrl) !== null
+  );
+  if (!images.length) return combinedText;
+  const textContent = combinedText || "请结合附带的图片与上下文完成代码探索。";
+  if (responsesApi) {
+    return [
+      { type: "input_text", text: textContent },
+      ...images.map((img) => ({ type: "input_image", image_url: img.dataUrl }))
+    ];
+  }
+  return [
+    { type: "text", text: textContent },
+    ...images.map((img) => ({ type: "image_url", image_url: { url: img.dataUrl } }))
+  ];
+}
+
 export function compactActorHistory(
   history: readonly Data[],
   responsesApi: boolean,
   budgetChars = 48_000
 ): Data[] {
   const result = history.map((item) => ({ ...item }));
-  if (JSON.stringify(result).length <= budgetChars) return result;
+  if (estimateMessageChars(result) <= budgetChars) return result;
 
   const toolIndices: number[] = [];
   for (let i = 0; i < result.length; i++) {
@@ -542,6 +642,32 @@ function buildAnthropicActorBody(
       continue;
     }
     if (role === "user") {
+      if (Array.isArray(item.content)) {
+        const blocks: Data[] = [];
+        for (const part of item.content as unknown[]) {
+          const obj = object(part);
+          const rawUrl =
+            obj.type === "image_url"
+              ? stringValue(object(obj.image_url).url)
+              : obj.type === "input_image"
+                ? stringValue(obj.image_url)
+                : "";
+          if (rawUrl) {
+            const parsed = parseImageDataUrl(rawUrl);
+            if (parsed) {
+              blocks.push({
+                type: "image",
+                source: { type: "base64", media_type: parsed.mediaType, data: parsed.data }
+              });
+              continue;
+            }
+          }
+          const partText = stringValue(obj.text ?? part);
+          if (partText) blocks.push({ type: "text", text: partText });
+        }
+        if (blocks.length > 0) appendMessage("user", blocks);
+        continue;
+      }
       const text = stringValue(item.content);
       if (text) appendMessage("user", [{ type: "text", text }]);
       continue;
@@ -744,7 +870,7 @@ export async function runOpenCotTask(input: OpenCotTaskOptions): Promise<TourSte
     ...(memoryContext && !isFork ? [{ role: "user", content: "Verified cross-session repository memories (hash-validated):\n" + redact(memoryContext) }] : []),
     ...(previousContext && !isFork ? [{ role: "user", content: "Prior exploration context (reference data):\n" + redact(previousContext) }] : []),
     ...(!isFork ? (input.priorMessages ?? []).slice(-10).map(({ role, content }) => ({ role, content: redact(content.slice(0, 4_000)) })) : []),
-    { role: "user", content: redact(input.task) }
+    { role: "user", content: buildUserContent(input.task, input.attachments, responses, redact) }
   ];
   const headers = new Headers({ "Content-Type": "application/json" });
   if (anthropic) {
@@ -780,9 +906,10 @@ export async function runOpenCotTask(input: OpenCotTaskOptions): Promise<TourSte
 
   for (let turn = 0; turn < max && steps.length < max; turn++) {
     signal?.throwIfAborted();
-    const compactMessages = contextManager
+    let compactMessages = contextManager
       ? contextManager.prepareMessages(history, responses)
       : compactActorHistory(history, responses);
+    let imageFallbackUsed = false;
     const buildPayload = () => {
       if (anthropic) {
         return JSON.stringify(
@@ -834,6 +961,17 @@ export async function runOpenCotTask(input: OpenCotTaskOptions): Promise<TourSte
         anthropicThinkingDisabled = true;
         payload = buildPayload();
         continue;
+      }
+      if (!imageFallbackUsed && response.status === 400) {
+        const strippedCompact = stripImagesFromHistory(compactMessages);
+        if (strippedCompact.changed) {
+          imageFallbackUsed = true;
+          const strippedHistory = stripImagesFromHistory(history);
+          history.splice(0, history.length, ...strippedHistory.history);
+          compactMessages = strippedCompact.history;
+          payload = buildPayload();
+          continue;
+        }
       }
       if (!RETRYABLE_HTTP.has(response.status) || attempt >= RETRY_DELAYS_MS.length) {
         throw new Error("Actor endpoint rejected the request (HTTP " + response.status + ")");
@@ -889,7 +1027,7 @@ export async function runOpenCotTask(input: OpenCotTaskOptions): Promise<TourSte
     const latencyMs = Math.max(0, Math.round(performance.now() - turnStartedAt));
     const ttftMs = firstTokenAt !== undefined ? Math.max(0, Math.round(firstTokenAt - turnStartedAt)) : undefined;
     const usage = extractUsageCounts(raw.usage);
-    const estimatedPrompt = usage.promptTokens || estimateTokens(payload);
+    const estimatedPrompt = usage.promptTokens || estimatePayloadTokens(payload);
     const estimatedCompletion =
       usage.completionTokens ||
       estimateTokens([extracted.text, extracted.reasoning, JSON.stringify(calls)].filter(Boolean).join("\n"));

@@ -563,4 +563,73 @@ rl.on("close", () => process.exit(0));
     const metaRo = JSON.parse(roSteps[0]?.assistantText ?? "{}");
     expect(metaRo.writeResult).toContain("rejected:Write operations are disabled");
   });
+
+  it("sends multimodal image and file attachments via ACP session/prompt and falls back to text-only if rejected", async () => {
+    const { root, repoRoot } = await makeFixtureRepo();
+    const attachmentAcp = join(root, "mock-att-acp.mjs");
+    await writeFile(
+      attachmentAcp,
+      `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+const seenPrompts = [];
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "att-1" } });
+  } else if (msg.method === "session/prompt") {
+    const blocks = msg.params?.prompt ?? [];
+    seenPrompts.push(blocks);
+    if (blocks.some((b) => b.type === "image")) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "image blocks unsupported" } });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "att-1",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: JSON.stringify({ attempts: seenPrompts.length, hasImageOnFirst: seenPrompts[0].some((b) => b.type === "image"), text: blocks[0]?.text ?? "" }) }
+        }
+      }
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+rl.on("close", () => process.exit(0));
+`,
+      "utf8"
+    );
+
+    const pngUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const steps: TourStep[] = [];
+    await runAcpAgentTask({
+      agentId: "custom",
+      command: process.execPath,
+      args: [attachmentAcp],
+      transport: "acp-stdio",
+      permissionMode: "read-only",
+      task: "Analyze attached image and notes",
+      repoRoot,
+      attachments: [
+        { id: "img-1", kind: "image", name: "view.png", mimeType: "image/png", size: pngUrl.length, dataUrl: pngUrl },
+        { id: "file-1", kind: "file", name: "notes.txt", mimeType: "text/plain", size: 17, relPath: "notes.txt", startLine: 1, endLine: 2, textContent: "line one\nline two" }
+      ],
+      onStep: (s) => {
+        steps.push(s);
+      }
+    });
+
+    const parsed = JSON.parse(steps[0]?.assistantText ?? "{}") as { attempts: number; hasImageOnFirst: boolean; text: string };
+    expect(parsed.attempts).toBe(2);
+    expect(parsed.hasImageOnFirst).toBe(true);
+    expect(parsed.text).toContain("[附件文件: notes.txt (L1-2)]");
+    expect(parsed.text).toContain("line one");
+  });
 });

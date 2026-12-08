@@ -4,8 +4,15 @@ import type { LlmCallTelemetry, ModelApiStyle, ModelEndpointConfig } from "@thou
 
 type Data = Record<string, unknown>;
 
+export type NarratorMessageContent = string | ReadonlyArray<Data>;
+
+export interface NarratorMessage {
+  role: "system" | "user" | "assistant";
+  content: NarratorMessageContent;
+}
+
 export type NarratorCustomTransport = (
-  messages: ReadonlyArray<{ role: "system" | "user" | "assistant"; content: string }>,
+  messages: ReadonlyArray<NarratorMessage>,
   signal?: AbortSignal,
   onDelta?: (textDelta: string) => void
 ) => Promise<NarratorRequestMeta>;
@@ -175,6 +182,70 @@ function contentText(value: unknown): string {
   return "";
 }
 
+const BASE64_IMAGE_DATA_URL_RE = /data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=\s]+/gi;
+
+function estimateBodyTokens(serializedBody: string): number {
+  const compacted = serializedBody.replace(BASE64_IMAGE_DATA_URL_RE, `[image:${"x".repeat(1490)}]`);
+  return estimateTokens(compacted);
+}
+
+function parseImageDataUrl(url: unknown): { mediaType: string; base64: string } | null {
+  if (typeof url !== "string") return null;
+  const match = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i.exec(url.trim());
+  if (!match) return null;
+  return { mediaType: match[1].toLowerCase(), base64: match[2].replace(/\s+/g, "") };
+}
+
+function isImageContentPart(part: unknown): boolean {
+  const item = object(part);
+  return item.type === "image_url" || item.type === "input_image" || item.type === "image";
+}
+
+function messagesContainImages(messages: ReadonlyArray<Data>): boolean {
+  return messages.some((msg) => Array.isArray(msg.content) && msg.content.some(isImageContentPart));
+}
+
+function stripImagesFromMessages(messages: ReadonlyArray<Data>): Data[] {
+  return messages.map((msg) => {
+    if (!Array.isArray(msg.content)) return msg;
+    const nextParts: Data[] = [];
+    let omitted = false;
+    for (const part of msg.content) {
+      if (isImageContentPart(part)) {
+        omitted = true;
+      } else {
+        nextParts.push(object(part));
+      }
+    }
+    if (omitted) {
+      nextParts.push({
+        type: "text",
+        text: "[Attached image omitted because the model endpoint rejected multimodal input]"
+      });
+    }
+    return { ...msg, content: nextParts };
+  });
+}
+
+function normalizeOpenAiResponsesMessages(messages: ReadonlyArray<Data>): Data[] {
+  return messages.map((msg) => {
+    if (!Array.isArray(msg.content)) return msg;
+    const nextContent = msg.content.map((rawPart) => {
+      const part = object(rawPart);
+      if (part.type === "text") {
+        return { type: "input_text", text: typeof part.text === "string" ? part.text : "" };
+      }
+      if (part.type === "image_url") {
+        const urlObj = object(part.image_url);
+        const url = typeof part.image_url === "string" ? part.image_url : typeof urlObj.url === "string" ? urlObj.url : "";
+        return { type: "input_image", image_url: url };
+      }
+      return part;
+    });
+    return { ...msg, content: nextContent };
+  });
+}
+
 function parseToolInputObject(raw: unknown): Data {
   if (typeof raw === "string") {
     try {
@@ -236,8 +307,31 @@ function buildAnthropicNarratorBody(
       continue;
     }
     if (role === "user") {
-      const text = contentText(item.content);
-      if (text) appendMessage("user", [{ type: "text", text }]);
+      if (Array.isArray(item.content)) {
+        const blocks: Data[] = [];
+        for (const rawPart of item.content) {
+          const part = object(rawPart);
+          if ((part.type === "text" || part.type === "input_text") && typeof part.text === "string" && part.text) {
+            blocks.push({ type: "text", text: part.text });
+          } else if (part.type === "image_url" || part.type === "input_image") {
+            const urlObj = object(part.image_url);
+            const url = typeof part.image_url === "string" ? part.image_url : urlObj.url;
+            const parsed = parseImageDataUrl(url);
+            if (parsed) {
+              blocks.push({
+                type: "image",
+                source: { type: "base64", media_type: parsed.mediaType, data: parsed.base64 }
+              });
+            }
+          } else if (part.type === "image" && part.source && typeof part.source === "object") {
+            blocks.push(part);
+          }
+        }
+        if (blocks.length) appendMessage("user", blocks);
+      } else {
+        const text = contentText(item.content);
+        if (text) appendMessage("user", [{ type: "text", text }]);
+      }
       continue;
     }
     if (role === "assistant") {
@@ -608,7 +702,7 @@ async function streamNarratorTurn(
 
 export async function requestNarratorWithMeta(
   config: NarratorLlmConfig,
-  messages: ReadonlyArray<{ role: "system" | "user" | "assistant"; content: string }>,
+  messages: ReadonlyArray<NarratorMessage>,
   signal?: AbortSignal,
   onDelta?: (textDelta: string) => void
 ): Promise<NarratorRequestMeta> {
@@ -636,21 +730,24 @@ export async function requestNarratorWithMeta(
   const effort = config.reasoningEffort && config.reasoningEffort !== "off"
     ? config.reasoningEffort
     : undefined;
-  const makeBody = (disableThinking: boolean) =>
+  let activeMessages: ReadonlyArray<Data> = messages.map((m) => ({ role: m.role, content: m.content }));
+  let disableThinking = false;
+  let imagesStripped = false;
+  const makeBody = () =>
     JSON.stringify(
       anthropic
-        ? buildAnthropicNarratorBody(messages, [], config.model, effort, Boolean(onDelta), disableThinking)
+        ? buildAnthropicNarratorBody(activeMessages, [], config.model, effort, Boolean(onDelta), disableThinking)
         : {
             model: config.model,
             stream: onDelta ? true : undefined,
             ...(responses
-              ? { input: messages, reasoning: effort ? { effort } : undefined }
-              : { messages, reasoning_effort: effort })
+              ? { input: normalizeOpenAiResponsesMessages(activeMessages), reasoning: effort ? { effort } : undefined }
+              : { messages: activeMessages, reasoning_effort: effort })
           }
     );
 
   const url = endpointUrl(config.baseUrl, apiStyle);
-  let body = makeBody(false);
+  let body = makeBody();
   const send = (payload: string) => {
     const timeout = AbortSignal.timeout(25_000);
     return fetch(url, {
@@ -662,10 +759,23 @@ export async function requestNarratorWithMeta(
     });
   };
   let resp = await send(body);
-  if (anthropic && effort && resp.status === 400) {
-    await resp.body?.cancel();
-    body = makeBody(true);
-    resp = await send(body);
+  for (let retry = 0; retry < 2 && resp.status === 400; retry++) {
+    if (anthropic && effort && !disableThinking) {
+      await resp.body?.cancel();
+      disableThinking = true;
+      body = makeBody();
+      resp = await send(body);
+      continue;
+    }
+    if (!imagesStripped && messagesContainImages(activeMessages)) {
+      await resp.body?.cancel();
+      imagesStripped = true;
+      activeMessages = stripImagesFromMessages(activeMessages);
+      body = makeBody();
+      resp = await send(body);
+      continue;
+    }
+    break;
   }
 
   if (!resp.ok) {
@@ -678,7 +788,7 @@ export async function requestNarratorWithMeta(
     const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
     const ttftMs = streamed.firstDeltaAt !== undefined ? Math.max(0, Math.round(streamed.firstDeltaAt - startedAt)) : undefined;
     const usage: NarratorUsageCounts = {
-      promptTokens: streamed.usage.promptTokens || estimateTokens(body),
+      promptTokens: streamed.usage.promptTokens || estimateBodyTokens(body),
       cachedTokens: streamed.usage.cachedTokens,
       completionTokens: streamed.usage.completionTokens || estimateTokens(streamed.text),
       reasoningTokens: streamed.usage.reasoningTokens
@@ -706,7 +816,7 @@ export async function requestNarratorWithMeta(
   const text = typeof rawContent === "string" ? (anthropic ? rawContent || undefined : rawContent) : undefined;
   const parsedUsage = extractUsage(data.usage);
   const usage: NarratorUsageCounts = {
-    promptTokens: parsedUsage.promptTokens || estimateTokens(body),
+    promptTokens: parsedUsage.promptTokens || estimateBodyTokens(body),
     cachedTokens: parsedUsage.cachedTokens,
     completionTokens: parsedUsage.completionTokens || estimateTokens(text ?? ""),
     reasoningTokens: parsedUsage.reasoningTokens
@@ -716,7 +826,7 @@ export async function requestNarratorWithMeta(
 
 export async function requestNarratorText(
   config: NarratorLlmConfig,
-  messages: ReadonlyArray<{ role: "system" | "user" | "assistant"; content: string }>,
+  messages: ReadonlyArray<NarratorMessage>,
   signal?: AbortSignal,
   onDelta?: (textDelta: string) => void
 ): Promise<string | undefined> {
@@ -747,22 +857,25 @@ export async function requestNarratorToolTurn(
       : tools.map((tool) => ({ type: "function", function: tool }))
     : undefined;
 
-  const makeBody = (disableThinking: boolean) =>
+  let activeConversation: ReadonlyArray<Data> = conversation;
+  let disableThinking = false;
+  let imagesStripped = false;
+  const makeBody = () =>
     JSON.stringify(
       anthropic
-        ? buildAnthropicNarratorBody(conversation, tools, config.model, effort, Boolean(onDelta), disableThinking)
+        ? buildAnthropicNarratorBody(activeConversation, tools, config.model, effort, Boolean(onDelta), disableThinking)
         : {
             model: config.model,
             stream: onDelta ? true : undefined,
             ...(toolPayload ? { tools: toolPayload } : {}),
             ...(responses
-              ? { input: conversation, reasoning: effort ? { effort } : undefined }
-              : { messages: conversation, reasoning_effort: effort })
+              ? { input: normalizeOpenAiResponsesMessages(activeConversation), reasoning: effort ? { effort } : undefined }
+              : { messages: activeConversation, reasoning_effort: effort })
           }
     );
 
   const url = endpointUrl(config.baseUrl, apiStyle);
-  let body = makeBody(false);
+  let body = makeBody();
   const send = (payload: string) => {
     const timeout = AbortSignal.timeout(25_000);
     return fetch(url, {
@@ -774,10 +887,23 @@ export async function requestNarratorToolTurn(
     });
   };
   let resp = await send(body);
-  if (anthropic && effort && resp.status === 400) {
-    await resp.body?.cancel();
-    body = makeBody(true);
-    resp = await send(body);
+  for (let retry = 0; retry < 2 && resp.status === 400; retry++) {
+    if (anthropic && effort && !disableThinking) {
+      await resp.body?.cancel();
+      disableThinking = true;
+      body = makeBody();
+      resp = await send(body);
+      continue;
+    }
+    if (!imagesStripped && messagesContainImages(activeConversation)) {
+      await resp.body?.cancel();
+      imagesStripped = true;
+      activeConversation = stripImagesFromMessages(activeConversation);
+      body = makeBody();
+      resp = await send(body);
+      continue;
+    }
+    break;
   }
 
   if (!resp.ok) {
@@ -790,7 +916,7 @@ export async function requestNarratorToolTurn(
     const latencyMs = Math.max(0, Math.round(performance.now() - startedAt));
     const ttftMs = streamed.firstDeltaAt !== undefined ? Math.max(0, Math.round(streamed.firstDeltaAt - startedAt)) : undefined;
     const usage: NarratorUsageCounts = {
-      promptTokens: streamed.usage.promptTokens || estimateTokens(body),
+      promptTokens: streamed.usage.promptTokens || estimateBodyTokens(body),
       cachedTokens: streamed.usage.cachedTokens,
       completionTokens: streamed.usage.completionTokens || estimateTokens(streamed.text + JSON.stringify(streamed.toolCalls)),
       reasoningTokens: streamed.usage.reasoningTokens
@@ -844,7 +970,7 @@ export async function requestNarratorToolTurn(
         argumentsText: JSON.stringify(object(block.input))
       }));
     const usage: NarratorUsageCounts = {
-      promptTokens: parsedUsage.promptTokens || estimateTokens(body),
+      promptTokens: parsedUsage.promptTokens || estimateBodyTokens(body),
       cachedTokens: parsedUsage.cachedTokens,
       completionTokens: parsedUsage.completionTokens || estimateTokens(text + JSON.stringify(calls)),
       reasoningTokens: parsedUsage.reasoningTokens
@@ -887,7 +1013,7 @@ export async function requestNarratorToolTurn(
         argumentsText: typeof item.arguments === "string" ? item.arguments : "{}"
       }));
     const usage: NarratorUsageCounts = {
-      promptTokens: parsedUsage.promptTokens || estimateTokens(body),
+      promptTokens: parsedUsage.promptTokens || estimateBodyTokens(body),
       cachedTokens: parsedUsage.cachedTokens,
       completionTokens: parsedUsage.completionTokens || estimateTokens(text + JSON.stringify(calls)),
       reasoningTokens: parsedUsage.reasoningTokens
@@ -920,7 +1046,7 @@ export async function requestNarratorToolTurn(
     .filter((entry): entry is NarratorToolCall => Boolean(entry));
 
   const usage: NarratorUsageCounts = {
-    promptTokens: parsedUsage.promptTokens || estimateTokens(body),
+    promptTokens: parsedUsage.promptTokens || estimateBodyTokens(body),
     cachedTokens: parsedUsage.cachedTokens,
     completionTokens: parsedUsage.completionTokens || estimateTokens((rawText ?? "") + JSON.stringify(calls)),
     reasoningTokens: parsedUsage.reasoningTokens

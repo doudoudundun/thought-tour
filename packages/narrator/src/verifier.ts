@@ -1,5 +1,6 @@
 import { basename } from "node:path";
 import type {
+  ChatAttachment,
   CodeGraph,
   GroundingIssue,
   GroundingReport,
@@ -44,6 +45,7 @@ export interface VerifyNoteContext {
   nextStepSymbols?: readonly NarratorSymbolRef[];
   knownFiles?: ReadonlySet<string>;
   currentFile?: { relPath: string; startLine: number; content: string };
+  attachments?: readonly ChatAttachment[];
 }
 
 interface VerificationIndex {
@@ -151,6 +153,23 @@ function buildIndex(ctx: VerifyNoteContext): VerificationIndex {
     }
     evidenceTexts.push(ctx.currentFile.content);
     collectIdentifiers(ctx.currentFile.content, knownSymbols);
+  }
+
+  for (const att of ctx.attachments ?? []) {
+    if (att.relPath) addKnownPath(att.relPath, knownPaths, pathsByBasename);
+    if (att.name) addKnownPath(att.name, knownPaths, pathsByBasename);
+    if (att.textContent) {
+      evidenceTexts.push(att.textContent);
+      collectIdentifiers(att.textContent, knownSymbols);
+      const targetPath = (att.relPath || att.name).replace(/^\.\//, "");
+      if (targetPath) {
+        const lineEnd = (att.startLine ?? 1) - 1 + att.textContent.split(/\r?\n/).length;
+        const existing = lineCounts.get(targetPath) ?? 0;
+        if (existing === 0 && lineEnd > 0) {
+          lineCounts.set(targetPath, lineEnd);
+        }
+      }
+    }
   }
 
   const graphHasSymbols = (ctx.graph?.nodes.some((n) => n.symbols.length > 0) ?? false);

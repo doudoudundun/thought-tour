@@ -552,4 +552,86 @@ describe("Narrator Grounding Verifier, Self-Repair, Diagnostics & Agentic Chat",
     expect(cappedLlmScore.factualityCappedByAst).toBe(true);
     expect(cappedLlmScore.overall).toBeLessThan(3.8);
   });
+
+  it("packs multimodal image and file attachments into narrator chat, verifies attached citations, and retries without images on HTTP 400", async () => {
+    const skill = resolveDissectionSkill(await loadDissectionSkills(), "intent-dissector");
+    const samplePng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const attachments = [
+      {
+        id: "img-1",
+        kind: "image" as const,
+        name: "arch.png",
+        mimeType: "image/png",
+        size: samplePng.length,
+        dataUrl: samplePng
+      },
+      {
+        id: "file-1",
+        kind: "file" as const,
+        name: "helper.ts",
+        mimeType: "text/typescript",
+        size: 48,
+        relPath: "custom/helper.ts",
+        textContent: "export function bootCustomHelper() {\n  return 42;\n}"
+      }
+    ];
+
+    const seenBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(async (_url, init) => {
+        seenBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response("Bad Request", { status: 400 });
+      })
+      .mockImplementationOnce(async (_url, init) => {
+        seenBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: "如截图所示，在 `custom/helper.ts:1` 定义了 `bootCustomHelper`。"
+                }
+              }
+            ],
+            usage: { prompt_tokens: 120, completion_tokens: 24 }
+          }),
+          { status: 200 }
+        );
+      });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const reply = await answerNarratorQuestion(
+      {
+        question: "图中高亮的 helper 文件作用是什么？",
+        skill,
+        recentSteps: [makeStep(0)],
+        attachments
+      },
+      LLM_CONFIG
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const firstMessages = (seenBodies[0]?.messages ?? []) as Array<{ role: string; content: unknown }>;
+    const firstUser = firstMessages[firstMessages.length - 1];
+    expect(Array.isArray(firstUser?.content)).toBe(true);
+    const firstParts = firstUser?.content as Array<{ type: string; text?: string; image_url?: { url?: string } }>;
+    expect(firstParts.some((p) => p.type === "image_url" && p.image_url?.url === samplePng)).toBe(true);
+    expect(firstParts[0]?.text).toContain("custom/helper.ts");
+    expect(firstParts[0]?.text).toContain("bootCustomHelper");
+
+    const retryMessages = (seenBodies[1]?.messages ?? []) as Array<{ role: string; content: unknown }>;
+    const retryUser = retryMessages[retryMessages.length - 1];
+    const retryParts = retryUser?.content as Array<{ type: string }>;
+    expect(retryParts.some((p) => p.type === "image_url")).toBe(false);
+    expect(reply.content).toContain("custom/helper.ts:1");
+
+    const verification = verifyChatCitations(reply.content, {
+      graph: SAMPLE_GRAPH,
+      steps: [makeStep(0)],
+      attachments
+    });
+    expect(verification.status).toBe("verified");
+    expect(verification.issues).toHaveLength(0);
+  });
 });

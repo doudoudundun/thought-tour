@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, realpath, writeFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, resolve } from "node:path";
+import { lstat, mkdir, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { estimateTokens } from "@thought-tour/code-graph";
 import type {
   AcpPermissionMode,
   AcpTransportKind,
+  ChatAttachment,
   CodeGraph,
   DshModelOption,
   FocusRange,
@@ -54,7 +56,7 @@ export interface AcpTextPromptOptions {
   model?: string;
   cwd: string;
   permissionMode?: AcpPermissionMode;
-  messages: ReadonlyArray<{ role: "system" | "user" | "assistant"; content: string }>;
+  messages: ReadonlyArray<{ role: "system" | "user" | "assistant"; content: string | ReadonlyArray<Record<string, unknown>> }>;
   timeoutMs?: number;
   signal?: AbortSignal;
   redact?: (text: string) => string;
@@ -326,8 +328,135 @@ function buildActorPrompt(input: TaskBase): string {
       .join("\n\n");
     lines.push("", "## Conversation History", history);
   }
+  const attachmentSection = formatAttachmentsForAcpPrompt(
+    input.attachments,
+    "redact" in input ? (input.redact as ((text: string) => string) | undefined) : undefined
+  );
   lines.push("", "## Current Task", input.task);
+  if (attachmentSection) {
+    lines.push("", "## Attached Context", attachmentSection);
+  }
   return lines.join("\n");
+}
+
+interface ParsedAcpImage {
+  mimeType: string;
+  data: string;
+  ext: string;
+}
+
+function parseAcpImageDataUrl(url: string): ParsedAcpImage | null {
+  const match = /^data:(image\/(png|jpeg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i.exec(url.trim());
+  if (!match) return null;
+  const subtype = match[2].toLowerCase();
+  return {
+    mimeType: match[1].toLowerCase(),
+    data: match[3].replace(/\s+/g, ""),
+    ext: subtype === "jpeg" ? "jpg" : subtype
+  };
+}
+
+function extractAcpImagesFromAttachments(attachments?: readonly ChatAttachment[]): ParsedAcpImage[] {
+  const images: ParsedAcpImage[] = [];
+  for (const att of attachments ?? []) {
+    if (att.kind !== "image" || !att.dataUrl) continue;
+    const parsed = parseAcpImageDataUrl(att.dataUrl);
+    if (parsed) images.push(parsed);
+  }
+  return images;
+}
+
+function formatAttachmentsForAcpPrompt(
+  attachments: readonly ChatAttachment[] | undefined,
+  redact?: (text: string) => string
+): string {
+  if (!attachments?.length) return "";
+  const sections: string[] = [];
+  let remainingChars = 40_000;
+  for (const att of attachments) {
+    if (att.kind !== "file") continue;
+    const location = att.relPath || att.name;
+    const range =
+      att.startLine !== undefined
+        ? ` (L${att.startLine}${att.endLine !== undefined && att.endLine !== att.startLine ? `-${att.endLine}` : ""})`
+        : "";
+    if (att.textContent && remainingChars > 0) {
+      const budget = Math.min(20_000, remainingChars);
+      const raw = att.textContent.slice(0, budget);
+      const body = redact ? redact(raw) : raw;
+      remainingChars -= body.length;
+      const truncatedNote = att.textContent.length > budget ? "\n[... truncated]" : "";
+      sections.push(`[附件文件: ${location}${range}]\n\`\`\`\n${body}${truncatedNote}\n\`\`\``);
+    } else {
+      sections.push(`[附件文件: ${location}${range}] (文件内容未内联)`);
+    }
+  }
+  const imageNames = attachments.filter((att) => att.kind === "image").map((att) => att.name);
+  if (imageNames.length) {
+    sections.push(`[附带图片: ${imageNames.join(", ")}]`);
+  }
+  return sections.join("\n\n");
+}
+
+function buildAcpPromptBlocks(promptText: string, images: readonly ParsedAcpImage[]): Data[] {
+  return [
+    { type: "text", text: promptText },
+    ...images.map((img) => ({ type: "image", data: img.data, mimeType: img.mimeType }))
+  ];
+}
+
+function extractPromptAndImagesFromMessages(messages: AcpTextPromptOptions["messages"]): {
+  text: string;
+  images: ParsedAcpImage[];
+} {
+  const images: ParsedAcpImage[] = [];
+  const normalized: Array<{ role: "system" | "user" | "assistant"; content: string }> = [];
+  for (const message of messages) {
+    if (typeof message.content === "string") {
+      normalized.push({ role: message.role, content: message.content });
+      continue;
+    }
+    const textParts: string[] = [];
+    for (const part of message.content) {
+      const obj = asObject(part);
+      const rawImageUrl =
+        obj.type === "image_url"
+          ? asString(asObject(obj.image_url).url)
+          : obj.type === "input_image"
+            ? asString(obj.image_url)
+            : "";
+      if (rawImageUrl) {
+        const parsed = parseAcpImageDataUrl(rawImageUrl);
+        if (parsed) {
+          images.push(parsed);
+          continue;
+        }
+      }
+      const text = asString(obj.text);
+      if (text.trim()) textParts.push(text);
+    }
+    normalized.push({ role: message.role, content: textParts.join("\n\n") });
+  }
+  return { text: formatMessagesPrompt(normalized), images };
+}
+
+async function writeTempAttachmentImages(images: readonly ParsedAcpImage[]): Promise<{ dir: string; paths: string[] }> {
+  if (!images.length) return { dir: "", paths: [] };
+  const dir = join(tmpdir(), `thought-tour-acp-img-${randomUUID()}`);
+  await mkdir(dir, { recursive: true });
+  const paths: string[] = [];
+  for (let i = 0; i < images.length; i++) {
+    const img = images[i];
+    const filePath = join(dir, `image-${i + 1}.${img.ext}`);
+    await writeFile(filePath, Buffer.from(img.data, "base64"));
+    paths.push(filePath);
+  }
+  return { dir, paths };
+}
+
+async function cleanupTempAttachmentImages(dir: string): Promise<void> {
+  if (!dir) return;
+  await rm(dir, { recursive: true, force: true }).catch(() => {});
 }
 
 function formatMessagesPrompt(messages: ReadonlyArray<{ role: "system" | "user" | "assistant"; content: string }>): string {
@@ -1010,7 +1139,12 @@ async function runAcpStdioTask(
   input.signal?.addEventListener("abort", abortHandler, { once: true });
 
   try {
-    const promptText = pooled ? input.task : buildActorPrompt(input);
+    const pooledAttachmentSection = pooled ? formatAttachmentsForAcpPrompt(input.attachments, input.redact) : "";
+    const promptText = pooled
+      ? [input.task, pooledAttachmentSection].filter(Boolean).join("\n\n## Attached Context\n\n")
+      : buildActorPrompt(input);
+    const acpImages = extractAcpImagesFromAttachments(input.attachments);
+    const promptBlocks = buildAcpPromptBlocks(promptText, acpImages);
     if (!pooled) {
       const initialized = await initializeAcpSession(
         client,
@@ -1027,14 +1161,27 @@ async function runAcpStdioTask(
       }
     }
 
-    const promptResult = asObject(
-      await client.request(
-        "session/prompt",
-        { sessionId, prompt: [{ type: "text", text: promptText }] },
-        timeoutMs,
-        input.signal
-      )
-    );
+    let promptResult: Data;
+    try {
+      promptResult = asObject(
+        await client.request(
+          "session/prompt",
+          { sessionId, prompt: promptBlocks },
+          timeoutMs,
+          input.signal
+        )
+      );
+    } catch (error) {
+      if (acpImages.length === 0 || input.signal?.aborted) throw error;
+      promptResult = asObject(
+        await client.request(
+          "session/prompt",
+          { sessionId, prompt: [{ type: "text", text: promptText }] },
+          timeoutMs,
+          input.signal
+        )
+      );
+    }
 
     for (const call of toolCalls.values()) {
       if (!call.emitted) enqueueEmit(call);
@@ -1375,10 +1522,16 @@ async function runCodexExecJsonlTask(
   if (input.model?.trim() && !args.includes("-m") && !args.includes("--model")) {
     args.push("-m", input.model.trim());
   }
+
+  const codexImages = extractAcpImagesFromAttachments(input.attachments);
+  const { dir: tempImgDir, paths: tempImgPaths } = await writeTempAttachmentImages(codexImages);
+  for (const imgPath of tempImgPaths) {
+    args.push("-i", imgPath);
+  }
   if (!args.includes("-")) args.push("-");
 
   const promptText = buildActorPrompt(input);
-  const child = await spawnAcpProcess(command, args, { cwd: realRepoRoot, env: input.env });
+  let child: ReturnType<typeof spawnAcpProcess> extends Promise<infer T> ? T : never;
   const steps: TourStep[] = [];
   const stepBase = input.stepOffset ?? 0;
 
@@ -1391,6 +1544,10 @@ async function runCodexExecJsonlTask(
   let fatalError = "";
   let usageData: Data = {};
   let emitChain = Promise.resolve();
+  let exitCode: number | null = null;
+
+  try {
+    child = await spawnAcpProcess(command, args, { cwd: realRepoRoot, env: input.env });
 
   const enqueueStep = (call: TrackedToolCall) => {
     const reasoningSnapshot = pendingThought.trim();
@@ -1539,16 +1696,19 @@ async function runCodexExecJsonlTask(
     }
   });
 
-  child.stdin.write(promptText);
-  child.stdin.end();
+    child.stdin.write(promptText);
+    child.stdin.end();
 
-  const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
-    child.on("error", rejectExit);
-    child.on("exit", (code) => resolveExit(code));
-  }).finally(() => {
-    clearTimeout(timeoutHandle);
-    input.signal?.removeEventListener("abort", onAbort);
-  });
+    exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+      child.on("error", rejectExit);
+      child.on("exit", (code) => resolveExit(code));
+    }).finally(() => {
+      clearTimeout(timeoutHandle);
+      input.signal?.removeEventListener("abort", onAbort);
+    });
+  } finally {
+    await cleanupTempAttachmentImages(tempImgDir);
+  }
 
   await emitChain;
 
@@ -1676,7 +1836,7 @@ export async function runAcpTextPrompt(options: AcpTextPromptOptions): Promise<A
   const startedAt = performance.now();
   const realRepoRoot = await realpath(options.cwd);
   const { command, args, transport } = await resolveAcpCommandConfig(options);
-  const promptText = formatMessagesPrompt(options.messages);
+  const { text: promptText, images } = extractPromptAndImagesFromMessages(options.messages);
 
   if (transport === "claude-stream-json") {
     let text = "";
@@ -1776,73 +1936,81 @@ export async function runAcpTextPrompt(options: AcpTextPromptOptions): Promise<A
       cliArgs.push("-c", 'model_reasoning_effort="low"');
     }
     if (options.model?.trim() && !cliArgs.includes("-m") && !cliArgs.includes("--model")) cliArgs.push("-m", options.model.trim());
+    const { dir: tempImgDir, paths: tempImgPaths } = await writeTempAttachmentImages(images);
+    for (const imgPath of tempImgPaths) {
+      cliArgs.push("-i", imgPath);
+    }
     if (!cliArgs.includes("-")) cliArgs.push("-");
 
-    const child = await spawnAcpProcess(command, cliArgs, { cwd: realRepoRoot, env: options.env });
-    let stderrTail = "";
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderrTail = (stderrTail + chunk.toString("utf8")).slice(-3_000);
-    });
-    const timeoutHandle = setTimeout(() => terminateProcessTree(child), timeoutMs);
-    timeoutHandle.unref?.();
-    const onAbort = () => terminateProcessTree(child);
-    options.signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      const child = await spawnAcpProcess(command, cliArgs, { cwd: realRepoRoot, env: options.env });
+      let stderrTail = "";
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderrTail = (stderrTail + chunk.toString("utf8")).slice(-3_000);
+      });
+      const timeoutHandle = setTimeout(() => terminateProcessTree(child), timeoutMs);
+      timeoutHandle.unref?.();
+      const onAbort = () => terminateProcessTree(child);
+      options.signal?.addEventListener("abort", onAbort, { once: true });
 
-    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    rl.on("line", (line) => {
-      try {
-        const ev = JSON.parse(line) as Data;
-        if (ev.type === "item.completed") {
-          const item = asObject(ev.item);
-          if (item.type === "agent_message" && typeof item.text === "string") {
-            if (ttftMs === undefined) ttftMs = Math.round(performance.now() - startedAt);
-            const safe = redactText(options.redact, item.text);
-            text += (text ? "\n" : "") + safe;
-            options.onDelta?.(safe);
+      const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        try {
+          const ev = JSON.parse(line) as Data;
+          if (ev.type === "item.completed") {
+            const item = asObject(ev.item);
+            if (item.type === "agent_message" && typeof item.text === "string") {
+              if (ttftMs === undefined) ttftMs = Math.round(performance.now() - startedAt);
+              const safe = redactText(options.redact, item.text);
+              text += (text ? "\n" : "") + safe;
+              options.onDelta?.(safe);
+            }
+          } else if (ev.type === "turn.failed") {
+            fatalError = redactText(options.redact, asString(asObject(ev.error).message) || asString(ev.message) || "Codex turn failed");
+          } else if (ev.type === "error") {
+            fatalError = redactText(options.redact, asString(ev.message) || "Codex error");
+          } else if (ev.type === "turn.completed") {
+            const u = asObject(ev.usage);
+            usage = {
+              promptTokens: asNumber(u.input_tokens) ?? usage.promptTokens,
+              cachedTokens: asNumber(u.cached_input_tokens) ?? 0,
+              completionTokens: asNumber(u.output_tokens) ?? estimateTokens(text),
+              reasoningTokens: asNumber(u.reasoning_output_tokens) ?? 0
+            };
           }
-        } else if (ev.type === "turn.failed") {
-          fatalError = redactText(options.redact, asString(asObject(ev.error).message) || asString(ev.message) || "Codex turn failed");
-        } else if (ev.type === "error") {
-          fatalError = redactText(options.redact, asString(ev.message) || "Codex error");
-        } else if (ev.type === "turn.completed") {
-          const u = asObject(ev.usage);
-          usage = {
-            promptTokens: asNumber(u.input_tokens) ?? usage.promptTokens,
-            cachedTokens: asNumber(u.cached_input_tokens) ?? 0,
-            completionTokens: asNumber(u.output_tokens) ?? estimateTokens(text),
-            reasoningTokens: asNumber(u.reasoning_output_tokens) ?? 0
-          };
+        } catch {
+          // Ignore non-JSON lines.
         }
-      } catch {
-        // Ignore non-JSON lines.
+      });
+
+      child.stdin.write(promptText);
+      child.stdin.end();
+
+      const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+        child.on("error", rejectExit);
+        child.on("exit", (code) => resolveExit(code));
+      }).finally(() => {
+        clearTimeout(timeoutHandle);
+        options.signal?.removeEventListener("abort", onAbort);
+      });
+
+      if ((exitCode !== 0 || fatalError) && !text.trim()) {
+        throw new Error(
+          fatalError
+            ? `Codex CLI failed: ${fatalError}`
+            : `Codex CLI exited with ${exitCode}: ${redactText(options.redact, stderrTail.trim())}`
+        );
       }
-    });
 
-    child.stdin.write(promptText);
-    child.stdin.end();
-
-    const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
-      child.on("error", rejectExit);
-      child.on("exit", (code) => resolveExit(code));
-    }).finally(() => {
-      clearTimeout(timeoutHandle);
-      options.signal?.removeEventListener("abort", onAbort);
-    });
-
-    if ((exitCode !== 0 || fatalError) && !text.trim()) {
-      throw new Error(
-        fatalError
-          ? `Codex CLI failed: ${fatalError}`
-          : `Codex CLI exited with ${exitCode}: ${redactText(options.redact, stderrTail.trim())}`
-      );
+      return {
+        text: text.trim() || undefined,
+        usage: { ...usage, completionTokens: usage.completionTokens || estimateTokens(text) },
+        latencyMs: Math.round(performance.now() - startedAt),
+        ttftMs
+      };
+    } finally {
+      await cleanupTempAttachmentImages(tempImgDir);
     }
-
-    return {
-      text: text.trim() || undefined,
-      usage: { ...usage, completionTokens: usage.completionTokens || estimateTokens(text) },
-      latencyMs: Math.round(performance.now() - startedAt),
-      ttftMs
-    };
   }
 
   // Standard ACP JSON-RPC 2.0 text prompt
@@ -1881,9 +2049,18 @@ export async function runAcpTextPrompt(options: AcpTextPromptOptions): Promise<A
   try {
     const { sessionId } = await initializeAcpSession(client, realRepoRoot, options.model, Math.min(timeoutMs, 30_000), options.signal);
     lastSessionId = sessionId;
-    const promptResult = asObject(
-      await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: promptText }] }, timeoutMs, options.signal)
-    );
+    const promptBlocks = buildAcpPromptBlocks(promptText, images);
+    let promptResult: Data;
+    try {
+      promptResult = asObject(
+        await client.request("session/prompt", { sessionId, prompt: promptBlocks }, timeoutMs, options.signal)
+      );
+    } catch (error) {
+      if (!images.length || options.signal?.aborted) throw error;
+      promptResult = asObject(
+        await client.request("session/prompt", { sessionId, prompt: [{ type: "text", text: promptText }] }, timeoutMs, options.signal)
+      );
+    }
     const usageObj = asObject(promptResult.usage);
     const usage = {
       promptTokens: asNumber(usageObj.inputTokens ?? usageObj.promptTokens) ?? estimateTokens(promptText),
