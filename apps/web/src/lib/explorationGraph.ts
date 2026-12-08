@@ -42,6 +42,9 @@ export type ExplorationNodeKind =
 
 export type ExplorationRevealScope = "built" | "phase" | "active";
 
+const NOISE_PATH_RE =
+  /(?:^|[\\/])(?:tests?|__tests__|specs?|runs|scripts|fixtures|examples|artifacts|mocks?|tmp|temp)[\\/]|(?:^|[\\/])(?:test_[^\\/]+|[^\\/]+(?:\.test\.|\.spec\.)[^\\/]+)$/i;
+
 export interface ExplorationDomain {
   id: string;
   name: string;
@@ -62,6 +65,13 @@ export interface ExplorationCandidateSummary {
   file: string;
   reason?: string;
   firstStep: number;
+  moduleId: string;
+}
+
+export interface ExplorationExcludedCandidate {
+  file: string;
+  stepIndex: number;
+  reason: string;
   moduleId: string;
 }
 
@@ -86,6 +96,7 @@ export interface ExplorationNode {
   activeRelated: boolean;
   upcoming: boolean;
   affected: boolean;
+  excluded?: boolean;
   actionKind?: StepActionKind;
   summary?: string;
   reason?: string;
@@ -116,6 +127,7 @@ export interface ExplorationEdge {
   relationship?: CodeEdge["kind"];
   symbols?: string[];
   isPivot?: boolean;
+  isParallel?: boolean;
   phaseTitle?: string;
 }
 
@@ -131,11 +143,13 @@ export interface ExplorationGraphResult {
   edges: ExplorationEdge[];
   domains: ExplorationDomain[];
   hiddenCandidates: ExplorationCandidateSummary[];
+  excludedCandidates: ExplorationExcludedCandidate[];
 }
 
 export interface BuildExplorationOptions {
   showBlast?: boolean;
   showCandidates?: boolean;
+  showExcluded?: boolean;
   revealScope?: ExplorationRevealScope;
 }
 
@@ -322,6 +336,74 @@ function cleanStepTitle(step: TourStep): string | undefined {
   return clipSummary(raw, 56);
 }
 
+function normalizeReasoning(raw?: string): string {
+  return (raw ?? "").replace(/\s+/g, " ").trim();
+}
+
+function areParallelTurnSteps(a?: TourStep, b?: TourStep): boolean {
+  if (!a || !b) return false;
+  const ra = normalizeReasoning(a.rawReasoning);
+  const rb = normalizeReasoning(b.rawReasoning);
+  return ra.length >= 20 && ra === rb;
+}
+
+function extractTargetClue(step: TourStep): string | undefined {
+  const args = step.toolArgs;
+  if (args) {
+    for (const key of ["name", "symbol", "pattern", "query"] as const) {
+      const val = args[key];
+      if (typeof val === "string") {
+        const trimmed = val.trim();
+        if (trimmed && trimmed.length <= 32 && !/[\r\n]|\s{2,}/.test(trimmed)) {
+          return trimmed;
+        }
+      }
+    }
+  }
+  const sym = step.focusRange?.symbolName?.trim();
+  return sym || undefined;
+}
+
+function buildTrailLabel(step: TourStep, isParallel: boolean): string | undefined {
+  const baseLabel = (step.narrator?.transitionLabel || step.transitionLabel)?.trim();
+  const clue = extractTargetClue(step);
+  if (isParallel) {
+    const suffix = clue ?? baseLabel;
+    return suffix ? `⇄ 并行 · ${clipSummary(suffix, 24)}` : "⇄ 并行";
+  }
+  if (baseLabel) {
+    if (clue && !baseLabel.includes(clue) && baseLabel.length + clue.length <= 26) {
+      return `${baseLabel} · ${clue}`;
+    }
+    return baseLabel;
+  }
+  if (clue) {
+    return `→ ${clipSummary(clue, 24)}`;
+  }
+  return undefined;
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function findDiscardedHypothesisMention(
+  file: string,
+  discardedEntries: Array<{ stepIndex: number; text: string }>
+): string | undefined {
+  if (!discardedEntries.length) return undefined;
+  const base = basename(file);
+  const baseRe = base.includes(".")
+    ? new RegExp(`(?:^|[^A-Za-z0-9_./\\\\-])${escapeRegExp(base)}(?:$|[^A-Za-z0-9_.-])`)
+    : null;
+  for (const entry of discardedEntries) {
+    if (entry.text.includes(file) || (baseRe && baseRe.test(entry.text))) {
+      return clipSummary(entry.text, 72);
+    }
+  }
+  return undefined;
+}
+
 export function describeExplorationEdge(
   edge: ExplorationEdge,
   graph: CodeGraph | null
@@ -375,13 +457,23 @@ export function describeExplorationEdge(
         : typeof edge.stepIndex === "number"
           ? `第 ${edge.stepIndex + 1} 步`
           : "探索跳转";
-    const badge = edge.isPivot ? `探索转折 · ${stepSpan}` : `探索轨迹 · ${stepSpan}`;
+    const badge = edge.isPivot
+      ? edge.isParallel
+        ? `探索转折（并行）· ${stepSpan}`
+        : `探索转折 · ${stepSpan}`
+      : edge.isParallel
+        ? `并行探索 · ${stepSpan}`
+        : `探索轨迹 · ${stepSpan}`;
     const label = edge.label?.trim();
     const summary = edge.summary?.trim();
-    const detail =
+    const baseDetail =
       label && summary && !summary.startsWith(label)
         ? `${label}：${summary}`
         : summary || label || "模型按阅读顺序从上一个文件跳转到当前文件";
+    const detail =
+      edge.isParallel && !baseDetail.includes("并行")
+        ? `${baseDetail}（同回合并行探索）`
+        : baseDetail;
     return { badge, direction, detail };
   }
 
@@ -460,6 +552,8 @@ export function buildExplorationGraph(
   const showBlast = typeof options === "boolean" ? options : Boolean(options.showBlast);
   const showCandidates =
     typeof options === "boolean" ? false : Boolean(options.showCandidates);
+  const showExcluded =
+    typeof options === "boolean" ? false : Boolean(options.showExcluded);
   const revealScope: ExplorationRevealScope =
     typeof options === "boolean" ? "built" : (options.revealScope ?? "built");
 
@@ -469,7 +563,7 @@ export function buildExplorationGraph(
     !session.steps.length ||
     (graph && session.repoRoot !== graph.repoRoot)
   ) {
-    return { nodes: [], edges: [], domains: [], hiddenCandidates: [] };
+    return { nodes: [], edges: [], domains: [], hiddenCandidates: [], excludedCandidates: [] };
   }
 
   const activeIndex = Math.min(session.activeStepIndex, session.steps.length - 1);
@@ -625,7 +719,15 @@ export function buildExplorationGraph(
 
     if (primary && previousFile && primary !== previousFile) {
       const id = `trail:${JSON.stringify([previousFile, primary])}`;
-      const label = step.narrator?.transitionLabel || step.transitionLabel;
+      const prevStep =
+        typeof previousStepIndex === "number" ? session.steps[previousStepIndex] : undefined;
+      const isParallel =
+        typeof previousStepIndex === "number" &&
+        (index === previousStepIndex + 1
+          ? areParallelTurnSteps(prevStep, step)
+          : areParallelTurnSteps(prevStep, step) &&
+            areParallelTurnSteps(session.steps[index - 1], step));
+      const label = buildTrailLabel(step, isParallel);
       const summary = clipSummary(
         step.narrator?.why || step.narrator?.title || step.toolSummary,
         110
@@ -650,6 +752,7 @@ export function buildExplorationGraph(
             label,
             summary,
             ...(isPivot ? { isPivot: true } : {}),
+            ...(isParallel ? { isParallel: true } : {}),
             ...(phaseTitle ? { phaseTitle } : {})
           }
         });
@@ -669,6 +772,7 @@ export function buildExplorationGraph(
             label,
             summary,
             ...(isPivot || existing?.edge.isPivot ? { isPivot: true } : {}),
+            ...(isParallel ? { isParallel: true } : {}),
             ...(phaseTitle ? { phaseTitle } : {})
           }
         });
@@ -680,19 +784,54 @@ export function buildExplorationGraph(
     }
   }
 
-  // Spine nodes = non-candidate discoveries or any file anchored as a step's primary focus.
+  // Identify excluded noise candidates (tests/, runs/, scripts/, etc., or discardedHypothesis mentions)
+  // that stayed strictly `candidate` and are not the active step's primary focus.
+  const discardedEntries: Array<{ stepIndex: number; text: string }> = [];
+  for (let idx = minBuildIndex; idx <= maxBuildIndex; idx++) {
+    const dh = session.steps[idx]?.narrator?.discardedHypothesis?.trim();
+    if (dh) discardedEntries.push({ stepIndex: idx, text: dh });
+  }
+  const excludedFiles = new Set<string>();
+  const excludedReasons = new Map<string, string>();
+  for (const d of discoveries.values()) {
+    if (d.kind !== "candidate" || d.file === activePrimary) continue;
+    const isNoisePath = NOISE_PATH_RE.test(d.file);
+    const discardedReason = findDiscardedHypothesisMention(d.file, discardedEntries);
+    if (isNoisePath || discardedReason) {
+      excludedFiles.add(d.file);
+      excludedReasons.set(
+        d.file,
+        d.reason?.trim() || discardedReason || "非核心路径（测试/脚本/运行产物）"
+      );
+    }
+  }
+
+  // Spine nodes = non-candidate discoveries or any file anchored as a step's primary focus (excluding folded noise).
   // Secondary unread candidates fold into hiddenCandidates once spine nodes exist, keeping the graph clean.
   const spineFiles = new Set<string>();
   for (const d of discoveries.values()) {
-    if (d.kind !== "candidate" || primaryFiles.has(d.file)) {
+    if (!excludedFiles.has(d.file) && (d.kind !== "candidate" || primaryFiles.has(d.file))) {
       spineFiles.add(d.file);
     }
   }
   const hasSpine = spineFiles.size > 0;
   const visibleDiscoveries: RawDiscovery[] = [];
   const hiddenCandidates: ExplorationCandidateSummary[] = [];
+  const excludedCandidates: ExplorationExcludedCandidate[] = [];
 
   for (const d of discoveries.values()) {
+    if (excludedFiles.has(d.file)) {
+      excludedCandidates.push({
+        file: d.file,
+        stepIndex: d.firstStep,
+        reason: excludedReasons.get(d.file) ?? "非核心路径（测试/脚本/运行产物）",
+        moduleId: d.moduleId
+      });
+      if (showExcluded) {
+        visibleDiscoveries.push(d);
+      }
+      continue;
+    }
     const visible = showCandidates || !hasSpine || spineFiles.has(d.file);
     if (visible) {
       visibleDiscoveries.push(d);
@@ -800,8 +939,12 @@ export function buildExplorationGraph(
           ? item.focusedSymbols
           : fallbackGraphSymbols(item.file, graph);
       const focusRangeLabel = chosen?.rangeLabel ?? item.focusRangeLabel;
+      const isExcluded = excludedFiles.has(item.file);
       const summary =
-        chosen?.summary ?? item.reason ?? clipSummary(chosen?.reason, 56);
+        chosen?.summary ??
+        item.reason ??
+        (isExcluded ? excludedReasons.get(item.file) : undefined) ??
+        clipSummary(chosen?.reason, 56);
 
       const node: ExplorationNode = {
         file: item.file,
@@ -824,6 +967,7 @@ export function buildExplorationGraph(
         activeRelated,
         upcoming,
         affected: affectedSet.has(item.file),
+        ...(isExcluded ? { excluded: true } : {}),
         actionKind: chosen?.actionKind,
         summary,
         reason: item.reason,
@@ -985,5 +1129,5 @@ export function buildExplorationGraph(
     }
   }
 
-  return { nodes, edges, domains, hiddenCandidates };
+  return { nodes, edges, domains, hiddenCandidates, excludedCandidates };
 }

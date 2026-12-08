@@ -1,9 +1,11 @@
 import { useState, type ReactNode } from "react";
-import { AlertTriangle, ArrowRight, ShieldCheck, ShieldAlert } from "lucide-react";
+import { AlertTriangle, ArrowRight, RefreshCw, ShieldCheck, ShieldAlert } from "lucide-react";
 import type { StepActionKind, TourStep } from "@thought-tour/shared";
+import { ChatMarkdownBody } from "../../components/ChatMarkdownBody.js";
 import type {
   CodeHoverTarget,
   ImportantFileInfo,
+  NextStepLinkInfo,
   PriorStepAnchor,
   ScannableTextBlocks,
   StepActionSummary,
@@ -24,6 +26,8 @@ export interface GuideStepBodyProps {
   action: StepActionSummary;
   renderActionIcon: (kind: StepActionKind) => ReactNode;
   priorAnchor: PriorStepAnchor | null;
+  nextStepLink?: NextStepLinkInfo | null;
+  discardedText?: string;
   whyText: string;
   isContinuationWhy: boolean;
   whyExpanded: boolean;
@@ -50,11 +54,12 @@ export interface GuideStepBodyProps {
   onPauseAutoPlay: () => void;
   onInspectFile: (relPath: string, line?: number) => void;
   onPinTarget?: (target: CodeHoverTarget) => void;
+  onUnpinNote?: (noteId: string) => void;
   onOpenContextPopover: () => void;
 }
 
 /**
- * Renders the scannable step dissection sections (`做了`, `为何`, `得到`, `承接`, `易踩坑`).
+ * Renders the scannable step dissection sections (`做了`, `为何`, `得到`, `承接`, `笔记`, `易踩坑`).
  */
 export function GuideStepBody({
   activeStep,
@@ -63,6 +68,8 @@ export function GuideStepBody({
   action,
   renderActionIcon,
   priorAnchor,
+  nextStepLink = null,
+  discardedText,
   whyText,
   isContinuationWhy,
   whyExpanded,
@@ -89,10 +96,16 @@ export function GuideStepBody({
   onPauseAutoPlay,
   onInspectFile,
   onPinTarget,
+  onUnpinNote,
   onOpenContextPopover
 }: GuideStepBodyProps) {
   const [groundingOpen, setGroundingOpen] = useState(false);
+  const [summaryOpen, setSummaryOpen] = useState(true);
   const grounding = activeStep.narrator.grounding;
+  const codeExplanation = (activeStep.narrator.codeExplanation ?? [])
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const summaryText = activeStep.actionKind === "summary" ? activeStep.assistantText?.trim() : undefined;
 
   return (
     <div className="guide-card-scroll">
@@ -127,7 +140,13 @@ export function GuideStepBody({
             </span>
           )}
         </span>
-        {grounding && (
+        {activeStep.narrator.status === "pending" && (
+          <span className="guide-grounding-pill is-pending" role="status">
+            <RefreshCw size={11} className="spin" />
+            <span>AI 精讲中…</span>
+          </span>
+        )}
+        {activeStep.narrator.status !== "pending" && grounding && (
           grounding.status === "flagged" ? (
             <button
               type="button"
@@ -153,7 +172,9 @@ export function GuideStepBody({
             </span>
           )
         )}
-        {!grounding && activeStep.narrator.source === "heuristic" && (
+        {activeStep.narrator.status !== "pending" &&
+          !grounding &&
+          activeStep.narrator.source === "heuristic" && (
           <span
             className="guide-grounding-pill is-heuristic"
             title="当前展示即时规则摘要，后台解说模型精讲完成后将自动更新，也可点击下方「AI 精讲」立即刷新"
@@ -161,7 +182,9 @@ export function GuideStepBody({
             <span>快速摘要</span>
           </span>
         )}
-        {!grounding && activeStep.narrator.source === "llm" && (
+        {activeStep.narrator.status !== "pending" &&
+          !grounding &&
+          activeStep.narrator.source === "llm" && (
           <span
             className="guide-grounding-pill is-verified"
             title={
@@ -201,6 +224,14 @@ export function GuideStepBody({
             >
               ← 接 #{priorAnchor.stepIndex + 1}
             </button>
+          )}
+          {priorAnchor?.isParallelWithPrior && (
+            <span
+              className="guide-parallel-pill"
+              title={`本步与第 #${priorAnchor.stepIndex + 1} 步由模型在同一轮推理中并行发起`}
+            >
+              同轮并行
+            </span>
           )}
           <p
             key={`${activeStep.id}-why`}
@@ -329,23 +360,84 @@ export function GuideStepBody({
         )}
       </div>
 
+      {codeExplanation.length > 0 && (
+        <section className="guide-code-explain-box" aria-label="代码释义">
+          <div className="guide-code-explain-head">
+            <span className="guide-row-tag is-explain">代码释义</span>
+            <span className="guide-code-explain-hint">
+              逐段白话解读本步读到的代码（点击词条跳转高亮）
+            </span>
+          </div>
+          <ul className="guide-code-explain-list">
+            {codeExplanation.map((item, idx) => (
+              <li key={idx}>{renderRichText(item, `explain-${idx}`)}</li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {summaryText && (
+        <details
+          className="guide-summary-box"
+          open={summaryOpen}
+          onToggle={(event) => setSummaryOpen(event.currentTarget.open)}
+        >
+          <summary>架构与探索总结</summary>
+          <div className="guide-summary-content">
+            <ChatMarkdownBody
+              content={summaryText}
+              knownFiles={new Set(importantMap.keys())}
+              stepCount={activeStep.index + 1}
+              onInspectFile={onInspectFile}
+              onSelectStep={onSelect}
+            />
+          </div>
+        </details>
+      )}
+
+      {discardedText && (
+        <div className="guide-discarded-row" aria-label="排噪与排除项">
+          <span className="guide-row-tag is-discarded">排除</span>
+          <p className="guide-discarded-text">
+            {renderRichText(discardedText, "disc")}
+          </p>
+        </div>
+      )}
+
       {(handoffText || contractBridge) && (
-        <div className="guide-handoff-box" aria-label="下一步契约承接">
+        <div className="guide-handoff-box" aria-label="指引下一步">
           <div className="guide-handoff-head">
             <span className="guide-row-tag is-handoff">承接</span>
-            {contractBridge && (
+            {(nextStepLink || contractBridge) && (
               <button
                 type="button"
                 className="guide-next-ref"
                 onClick={() => {
                   onPauseAutoPlay();
-                  onSelect(contractBridge.nextStepIndex);
+                  onSelect(nextStepLink?.stepIndex ?? contractBridge!.nextStepIndex);
                 }}
-                title={`跳转到第 #${contractBridge.nextStepIndex + 1} 步对照使用位置`}
+                title={`跳转到第 #${
+                  (nextStepLink?.stepIndex ?? contractBridge!.nextStepIndex) + 1
+                } 步${nextStepLink?.targetLabel ? `（${nextStepLink.toolLabel} ${nextStepLink.targetLabel}）` : "对照使用位置"}`}
               >
                 <ArrowRight size={11} />
-                <span>#{contractBridge.nextStepIndex + 1}</span>
+                <span>#{(nextStepLink?.stepIndex ?? contractBridge!.nextStepIndex) + 1}</span>
+                {nextStepLink && (
+                  <span className="guide-next-ref-target">
+                    {nextStepLink.targetLabel
+                      ? `${nextStepLink.toolLabel} ${nextStepLink.targetLabel}`
+                      : nextStepLink.toolLabel}
+                  </span>
+                )}
               </button>
+            )}
+            {nextStepLink?.isParallelWithCurrent && (
+              <span
+                className="guide-parallel-pill"
+                title={`本步与第 #${nextStepLink.stepIndex + 1} 步由模型在同一轮推理中并行发起，用于互相印证`}
+              >
+                同轮并行
+              </span>
             )}
             {handoffBlocks.lead && (
               <span className="guide-point-lead is-handoff">
@@ -387,16 +479,12 @@ export function GuideStepBody({
                       className={`guide-symbol-chip is-used${
                         isHoveredTarget(symTarget) ? " is-hovered" : ""
                       }`}
-                      onMouseEnter={() => scheduleHover(symTarget)}
-                      onMouseLeave={clearHover}
-                      onFocus={() => scheduleHover(symTarget)}
-                      onBlur={clearHover}
                       onClick={() => {
                         clearHover();
                         if (onPinTarget) onPinTarget(symTarget);
                         else onInspectFile(activeStep.primaryFile!, sym.startLine);
                       }}
-                      title={`本段确认的 ${sym.kind} ${sym.name}（L${sym.startLine}–${sym.endLine}），悬停预览并在左侧高亮`}
+                      title={`本段确认的 ${sym.kind} ${sym.name}（L${sym.startLine}–${sym.endLine}），点击在左侧跳转并高亮`}
                     >
                       <span>{sym.name}</span>
                       <span className="guide-symbol-ln">L{sym.startLine}</span>
@@ -428,16 +516,12 @@ export function GuideStepBody({
                         className={`guide-symbol-chip is-outside${
                           isHoveredTarget(symTarget) ? " is-hovered" : ""
                         }`}
-                        onMouseEnter={() => scheduleHover(symTarget)}
-                        onMouseLeave={clearHover}
-                        onFocus={() => scheduleHover(symTarget)}
-                        onBlur={clearHover}
                         onClick={() => {
                           clearHover();
                           if (onPinTarget) onPinTarget(symTarget);
                           else onInspectFile(activeStep.primaryFile!, sym.startLine);
                         }}
-                        title={`同文件当前片段外 ${sym.kind} ${sym.name}（L${sym.startLine}–${sym.endLine}），悬停定位并在左侧高亮`}
+                        title={`同文件当前片段外 ${sym.kind} ${sym.name}（L${sym.startLine}–${sym.endLine}），点击在左侧跳转并高亮`}
                       >
                         <span>{sym.name}</span>
                         <span className="guide-symbol-ln">L{sym.startLine}</span>
@@ -448,6 +532,48 @@ export function GuideStepBody({
               </div>
             )}
         </div>
+      )}
+
+      {Boolean(activeStep.pinnedNotes?.length) && (
+        <section className="guide-notes-box" aria-label="钉选笔记">
+          <div className="guide-notes-head">
+            <span className="guide-row-tag is-notes">笔记</span>
+            <span className="guide-notes-count">{activeStep.pinnedNotes!.length} 条钉选</span>
+          </div>
+          <div className="guide-note-list">
+            {activeStep.pinnedNotes!.map((note) => (
+              <article key={note.id} className="guide-note-item">
+                <div className="guide-note-item-head">
+                  {note.question ? (
+                    <div className="guide-note-question" title={note.question}>
+                      {note.question}
+                    </div>
+                  ) : (
+                    <span />
+                  )}
+                  {onUnpinNote && (
+                    <button
+                      type="button"
+                      className="guide-note-unpin"
+                      onClick={() => onUnpinNote(note.id)}
+                      title="从当前步骤取消钉选"
+                      aria-label="取消钉选这条笔记"
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+                <ChatMarkdownBody
+                  content={note.content}
+                  knownFiles={new Set(importantMap.keys())}
+                  stepCount={activeStep.index + 1}
+                  onInspectFile={onInspectFile}
+                  onSelectStep={onSelect}
+                />
+              </article>
+            ))}
+          </div>
+        </section>
       )}
 
       {pitfalls.length > 0 && (

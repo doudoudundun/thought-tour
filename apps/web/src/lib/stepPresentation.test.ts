@@ -4,6 +4,7 @@ import {
   analyzeStepContractBridge,
   buildFallbackNextStepUsage,
   computeImportantFileMap,
+  extractCodeBridgeBookmarks,
   extractMentionedFiles,
   extractStepEvidence,
   extractStepPitfalls,
@@ -12,6 +13,7 @@ import {
   formatStepAction,
   getHighlightedStepFiles,
   getNextStepDirection,
+  getNextStepLink,
   getPriorStepAnchor,
   getStepFileSearchContext,
   getUpcomingFileMap,
@@ -23,6 +25,7 @@ import {
   parseGlobFiles,
   parseSearchResultGroups,
   pickPreferredStepFile,
+  sanitizeDiscardedHypothesis,
   resolveAutoToolPaneLayout,
   tokenizeResultMentions,
   tokenizeRichHighlights
@@ -1146,5 +1149,314 @@ describe("stepPresentation", () => {
       expect.objectContaining({ label: "web", meta: "6 文件", file: "web/app.js" })
     ]);
     expect(ev.resultText).not.toContain("Loop Guard");
+  });
+
+  it("detects parallel step links, sanitizes meta discardedHypothesis, and restricts analyzeStepContractBridge to read steps", () => {
+    const sharedReason = "Let me do parallel calls: read root traceperf.py and find Orchestrator class definition.";
+    const s0 = makeStep(0, {
+      phase: "read",
+      actionKind: "read",
+      toolName: "read_file",
+      primaryFile: "traceperf.py",
+      rawReasoning: sharedReason
+    });
+    const s1 = makeStep(1, {
+      phase: "search",
+      actionKind: "grep",
+      toolName: "find_symbol",
+      toolArgs: { name: "Orchestrator" },
+      primaryFile: "traceperf/orchestrator.py",
+      focusRange: { startLine: 119, endLine: 119 },
+      rawReasoning: sharedReason
+    });
+    const s2 = makeStep(2, {
+      phase: "read",
+      actionKind: "read",
+      toolName: "read_symbol",
+      primaryFile: "traceperf/orchestrator.py",
+      toolOutputPreview: "sleep(1)"
+    });
+    const session: TourSession = {
+      id: "s-parallel",
+      title: "Parallel",
+      task: "Analyze",
+      sourceKind: "open-cot-api",
+      repoRoot: "/repo",
+      status: "completed",
+      activeStepIndex: 0,
+      liveFollow: false,
+      createdAt: "2026-12-08T00:00:00Z",
+      updatedAt: "2026-12-08T00:00:00Z",
+      steps: [s0, s1, s2]
+    };
+
+    expect(getNextStepLink(session, 0)).toMatchObject({
+      stepIndex: 1,
+      toolLabel: "find_symbol",
+      targetLabel: '"Orchestrator"',
+      isParallelWithCurrent: true
+    });
+    expect(getPriorStepAnchor(session, 1)?.isParallelWithPrior).toBe(true);
+    expect(getNextStepLink(session, 1)?.isParallelWithCurrent).toBe(false);
+
+    expect(
+      sanitizeDiscardedHypothesis("已排除“需提交代码修复或改动方案”的假设，确认本阶段聚焦只读梳理。")
+    ).toBeUndefined();
+    expect(
+      sanitizeDiscardedHypothesis("排除了 tests/ 下 7 个 Test*/_FakeOrchestrator 测试替身。")
+    ).toContain("tests/");
+
+    // Non-read step (find_symbol) must NOT produce bogus contract bridge warnings for generic symbols like `sleep`.
+    const graph: CodeGraph = {
+      repoRoot: "/repo",
+      repoName: "repo",
+      scannedAt: "2026-12-08T00:00:00Z",
+      totalFiles: 1,
+      truncated: false,
+      entryPoints: [],
+      modules: [],
+      edges: [],
+      nodes: [
+        {
+          id: "traceperf/orchestrator.py",
+          label: "orchestrator.py",
+          moduleId: "traceperf",
+          language: "python",
+          lineCount: 1200,
+          inDegree: 1,
+          outDegree: 1,
+          pageRank: 1,
+          isEntryPoint: false,
+          x: 0,
+          y: 0,
+          symbols: [
+            { name: "Orchestrator", kind: "class", startLine: 119, endLine: 1004, exported: true },
+            { name: "sleep", kind: "function", startLine: 277, endLine: 280, exported: false }
+          ]
+        }
+      ]
+    };
+    expect(analyzeStepContractBridge(session, s1, graph)).toBeNull();
+  });
+
+  it("does not infer a symbol contract bridge when the next step is a glob overview", () => {
+    const current = makeStep(0, {
+      phase: "read",
+      actionKind: "read",
+      toolName: "read_file",
+      primaryFile: "traceperf.py",
+      focusRange: { startLine: 90, endLine: 100 },
+      toolOutputPreview: "94: from traceperf.orchestrator import Orchestrator"
+    });
+    const next = makeStep(1, {
+      actionKind: "glob",
+      toolName: "get_repo_overview",
+      toolOutputPreview: "Orchestrator"
+    });
+    const session: TourSession = {
+      id: "s-glob-bridge",
+      title: "glob bridge",
+      task: "check false bridge",
+      sourceKind: "open-cot-api",
+      repoRoot: "/repo",
+      status: "completed",
+      activeStepIndex: 0,
+      liveFollow: false,
+      createdAt: "2026-12-08T00:00:00Z",
+      updatedAt: "2026-12-08T00:00:00Z",
+      steps: [current, next]
+    };
+    const graph: CodeGraph = {
+      repoRoot: "/repo",
+      repoName: "repo",
+      scannedAt: "2026-12-08T00:00:00Z",
+      totalFiles: 1,
+      truncated: false,
+      entryPoints: [],
+      modules: [],
+      edges: [],
+      nodes: [
+        {
+          id: "traceperf.py",
+          label: "traceperf.py",
+          moduleId: "root",
+          language: "python",
+          lineCount: 120,
+          inDegree: 0,
+          outDegree: 1,
+          pageRank: 1,
+          isEntryPoint: true,
+          x: 0,
+          y: 0,
+          symbols: [
+            { name: "Orchestrator", kind: "class", startLine: 94, endLine: 94, exported: true }
+          ]
+        }
+      ]
+    };
+
+    expect(analyzeStepContractBridge(session, current, graph)).toBeNull();
+  });
+
+  it("extracts the exact import line that bridges traceperf.py to find_symbol Orchestrator", () => {
+    const current = makeStep(5, {
+      phase: "read",
+      actionKind: "read",
+      toolName: "read_file",
+      primaryFile: "traceperf.py",
+      focusRange: { startLine: 1, endLine: 120, symbolName: "cmd_skill" },
+      toolOutputPreview: [
+        "93: def cmd_skill(args):",
+        "94:     from traceperf.orchestrator import Orchestrator, BatchOrchestrator",
+        "95:     return load_request(args)"
+      ].join("\n"),
+      narrator: {
+        source: "llm",
+        status: "ready",
+        title: "读取命令入口",
+        why: "定位编排器入口",
+        whatFound: "找到 Orchestrator 引入位置",
+        nextStepUsage: "下一步 #7 从 L94: from traceperf.orchestrator import Orchestrator, BatchOrchestrator 继续。"
+      }
+    });
+    const next = makeStep(6, {
+      phase: "search",
+      actionKind: "grep",
+      toolName: "find_symbol",
+      toolArgs: { name: "Orchestrator" },
+      toolSummary: "Find symbol Orchestrator",
+      primaryFile: "traceperf/orchestrator.py",
+      focusRange: { startLine: 119, endLine: 1004, symbolName: "Orchestrator" }
+    });
+    const session: TourSession = {
+      id: "s-code-bookmark",
+      title: "code bookmark",
+      task: "trace Orchestrator",
+      sourceKind: "open-cot-api",
+      repoRoot: "/repo",
+      status: "completed",
+      activeStepIndex: 5,
+      liveFollow: false,
+      createdAt: "2026-12-08T00:00:00Z",
+      updatedAt: "2026-12-08T00:00:00Z",
+      steps: [...Array.from({ length: 5 }, (_, index) => makeStep(index)), current, next]
+    };
+
+    expect(extractCodeBridgeBookmarks(session, current, "traceperf.py")).toEqual([
+      {
+        line: 94,
+        nextStepIndex: 6,
+        nextLabel: 'find_symbol "Orchestrator"',
+        snippet: "from traceperf.orchestrator import Orchestrator, BatchOrchestrator"
+      }
+    ]);
+    expect(extractCodeBridgeBookmarks(session, current, "other.py")).toEqual([]);
+  });
+
+  it("annotates inline tokens with cross-file CodeGraph glosses and excludes generic outside methods like __init__/run", () => {
+    const graph: CodeGraph = {
+      repoRoot: "/repo",
+      repoName: "repo",
+      scannedAt: "2026-12-08T00:00:00Z",
+      totalFiles: 2,
+      truncated: false,
+      entryPoints: [],
+      modules: [],
+      edges: [
+        { id: "e1", source: "traceperf/orchestrator.py", target: "traceperf/eventlog.py", kind: "import" }
+      ],
+      symbolEdges: [
+        {
+          id: "se1",
+          sourceFile: "traceperf/constants.py",
+          targetFile: "traceperf/orchestrator.py",
+          targetSymbol: "__init__",
+          kind: "reference",
+          line: 10
+        }
+      ],
+      nodes: [
+        {
+          id: "traceperf/orchestrator.py",
+          label: "orchestrator.py",
+          moduleId: "traceperf",
+          language: "python",
+          lineCount: 1200,
+          inDegree: 1,
+          outDegree: 1,
+          pageRank: 1,
+          isEntryPoint: false,
+          x: 0,
+          y: 0,
+          symbols: [
+            { name: "__init__", kind: "method", startLine: 122, endLine: 148, exported: true },
+            { name: "__init__", kind: "method", startLine: 1089, endLine: 1110, exported: true },
+            { name: "run", kind: "method", startLine: 1152, endLine: 1200, exported: true }
+          ]
+        },
+        {
+          id: "traceperf/eventlog.py",
+          label: "eventlog.py",
+          moduleId: "traceperf",
+          language: "python",
+          lineCount: 120,
+          inDegree: 2,
+          outDegree: 0,
+          pageRank: 0.5,
+          isEntryPoint: false,
+          x: 0,
+          y: 0,
+          symbols: [
+            { name: "EventBus", kind: "class", startLine: 12, endLine: 68, exported: true, signature: "class EventBus" }
+          ]
+        }
+      ]
+    };
+
+    const segs = tokenizeRichHighlights("__init__ 建 EventBus 并广播事件", {
+      candidateFiles: ["traceperf/orchestrator.py", "traceperf/eventlog.py"],
+      targetFile: "traceperf/orchestrator.py",
+      graph,
+      fileContent: "class Orchestrator:\n    def __init__(self):\n        self.bus = EventBus()",
+      focusRange: { startLine: 1, endLine: 3 }
+    });
+    const initSeg = segs.find((s) => s.text === "__init__");
+    const busSeg = segs.find((s) => s.text === "EventBus");
+    expect(initSeg?.gloss).toContain("类构造方法");
+    expect(initSeg?.gloss).toContain("点击");
+    expect(busSeg?.gloss).toContain("traceperf/eventlog.py:L12");
+    expect(busSeg?.gloss).toContain("点击");
+
+    // Generic outside methods (__init__ L1089, run L1152) must NOT leak into neededOutsideRange even with AST match.
+    const sRead = makeStep(0, {
+      phase: "read",
+      actionKind: "read",
+      primaryFile: "traceperf/orchestrator.py",
+      focusRange: { startLine: 119, endLine: 298 }
+    });
+    const sNext = makeStep(1, {
+      phase: "read",
+      actionKind: "read",
+      primaryFile: "traceperf/constants.py",
+      toolOutputPreview: "__init__ run"
+    });
+    const bridge = analyzeStepContractBridge(
+      {
+        id: "s-gen",
+        title: "gen",
+        task: "gen",
+        sourceKind: "open-cot-api",
+        repoRoot: "/repo",
+        status: "completed",
+        activeStepIndex: 0,
+        liveFollow: false,
+        createdAt: "2026-12-08T00:00:00Z",
+        updatedAt: "2026-12-08T00:00:00Z",
+        steps: [sRead, sNext]
+      },
+      sRead,
+      graph
+    );
+    expect(bridge?.neededOutsideRange ?? []).toEqual([]);
   });
 });

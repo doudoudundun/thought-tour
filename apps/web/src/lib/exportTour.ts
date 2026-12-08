@@ -82,6 +82,12 @@ function appendStepsMarkdown(lines: string[], steps: readonly TourStep[]): void 
     if (step.narrator.whatFound) {
       lines.push(`- **发现的证据**: ${step.narrator.whatFound}`);
     }
+    if (step.narrator.codeExplanation?.length) {
+      lines.push("- **代码释义**:");
+      for (const item of step.narrator.codeExplanation) {
+        lines.push(`  - ${item}`);
+      }
+    }
     if (step.narrator.nextStepUsage) {
       lines.push(`- **下一步实际用到**: ${step.narrator.nextStepUsage}`);
     }

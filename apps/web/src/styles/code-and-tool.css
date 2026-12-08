@@ -1667,3 +1667,64 @@
   background: var(--amber-soft);
   border-color: var(--amber-border);
 }
+
+.code-bridge-quick {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 220px;
+  padding: 2px 7px;
+  border: 1px solid var(--accent-border);
+  border-radius: 6px;
+  background: var(--teal-soft);
+  color: var(--teal);
+  font: 600 10.5px/17px var(--font-mono);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.code-bridge-quick:hover {
+  border-color: var(--teal);
+  background: var(--accent-soft);
+}
+
+.code-line {
+  position: relative;
+}
+
+.code-line.bridge-line {
+  border-left-color: var(--teal);
+  background: var(--teal-soft);
+}
+
+.code-line.bridge-line .code-ln {
+  color: var(--teal);
+  font-weight: 700;
+}
+
+.code-line.bridge-line .code-src {
+  padding-left: 48px;
+}
+
+.code-bridge-pill {
+  position: absolute;
+  z-index: 1;
+  top: 2px;
+  left: 53px;
+  height: 18px;
+  padding: 0 5px;
+  border: 1px solid var(--accent-border);
+  border-radius: 5px;
+  background: var(--bg-panel-elevated);
+  color: var(--teal);
+  font: 700 10px/16px var(--font-mono);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.code-bridge-pill:hover,
+.code-bridge-pill:focus-visible {
+  border-color: var(--teal);
+  background: var(--accent-soft);
+  outline: none;
+}

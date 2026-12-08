@@ -43,8 +43,10 @@ import {
   formatScannablePoints,
   formatStepAction,
   getHighlightedStepFiles,
+  getNextStepLink,
   getPriorStepAnchor,
   parseGlobFiles,
+  sanitizeDiscardedHypothesis,
   tokenizeRichHighlights,
   type CodeHoverTarget
 } from "../lib/stepPresentation.js";
@@ -83,6 +85,14 @@ interface GuideDockProps {
   onSetPopover: (popover: GuidePopover) => void;
   onTogglePin: () => void;
   onRenarrate: (stepIndex: number) => Promise<void>;
+  onNarrateBatch: (payload: {
+    stepIndices?: number[];
+    startStep?: number;
+    endStep?: number;
+    allMissing?: boolean;
+  }) => void;
+  onRefreshDossier: () => void;
+  onUnpinStepNote: (stepIndex: number, noteId: string) => void;
   onInspectFile: (relPath: string, line?: number) => void;
   onHoverTarget?: (target: CodeHoverTarget | null) => void;
   onPinTarget?: (target: CodeHoverTarget) => void;
@@ -138,6 +148,9 @@ export function GuideDock({
   onSetPopover,
   onTogglePin,
   onRenarrate,
+  onNarrateBatch,
+  onRefreshDossier,
+  onUnpinStepNote,
   onInspectFile,
   onHoverTarget,
   onPinTarget,
@@ -457,16 +470,15 @@ export function GuideDock({
               className={`guide-inline-token is-${seg.kind ?? "field"}${
                 hovered ? " is-hovered" : ""
               }`}
-              onMouseEnter={() => scheduleHover(target)}
-              onMouseLeave={clearHover}
-              onFocus={() => scheduleHover(target)}
-              onBlur={clearHover}
               onClick={() => {
                 clearHover();
                 if (onPinTarget) onPinTarget(target);
                 else onInspectFile(target.file, target.line);
               }}
-              title={`悬停定位并高亮 ${target.file}:${target.line}（${target.term}），点击锁定`}
+              title={
+                seg.gloss ||
+                `点击跳转到 ${target.file}:${target.line}（${target.term}）并高亮`
+              }
             >
               {seg.text}
             </button>
@@ -485,8 +497,10 @@ export function GuideDock({
   const copiedCot = copiedStep === activeStep.id;
   const action = formatStepAction(activeStep);
   const priorAnchor = getPriorStepAnchor(session, activeIndex);
+  const nextStepLink = getNextStepLink(session, activeIndex);
+  const discardedText = sanitizeDiscardedHypothesis(activeStep.narrator.discardedHypothesis);
   const whyText = activeStep.narrator.why.trim();
-  const isContinuationWhy = activeIndex > 0 && whyText.length > 160;
+  const isContinuationWhy = activeIndex > 0 && whyText.length > 220;
   const isBucketedGlob = activeStep.actionKind === "glob" && globFileList.length > 6;
   const hideSinglePrimaryChip =
     activeStep.actionKind === "read" &&
@@ -500,7 +514,7 @@ export function GuideDock({
     hitCount > 0 ||
     Boolean(activeStep.narrator.architectureNote) ||
     blastCount > 0 ||
-    Boolean(activeStep.narrator.discardedHypothesis) ||
+    Boolean(discardedText) ||
     Boolean(activeStep.narrator.socraticQuestion);
   const contextCount = hitCount + blastCount;
 
@@ -693,6 +707,8 @@ export function GuideDock({
               action={action}
               renderActionIcon={renderActionIcon}
               priorAnchor={priorAnchor}
+              nextStepLink={nextStepLink}
+              discardedText={discardedText}
               whyText={whyText}
               isContinuationWhy={isContinuationWhy}
               whyExpanded={whyExpanded}
@@ -719,6 +735,7 @@ export function GuideDock({
               onPauseAutoPlay={() => setAutoPlaying(false)}
               onInspectFile={onInspectFile}
               onPinTarget={onPinTarget}
+              onUnpinNote={(noteId) => onUnpinStepNote(activeStep.index, noteId)}
               onOpenContextPopover={() => togglePopover("context")}
             />
 
@@ -816,19 +833,23 @@ export function GuideDock({
               </div>
 
               {Boolean(session?.filteredNoiseCount) && (
-                <span
-                  className="guide-noise-badge"
+                <button
+                  type="button"
+                  className={`guide-noise-badge${popover === "noise" ? " active" : ""}`}
+                  onClick={() => togglePopover("noise")}
+                  aria-haspopup="dialog"
+                  aria-expanded={popover === "noise"}
                   title={(() => {
                     const b = session?.filteredNoiseBreakdown;
                     const parts: string[] = [];
                     if (b?.["loop-repeat"]) parts.push(`重复打转 ${b["loop-repeat"]}`);
                     if (b?.hallucination) parts.push(`幻觉报错 ${b.hallucination}`);
                     if (b?.["empty-spin"]) parts.push(`无效空转 ${b["empty-spin"]}`);
-                    return `已自动精简 ${session?.filteredNoiseCount} 步无用打转${parts.length ? `（${parts.join(" · ")}）` : ""}，正常探索与排除错误答案的步骤均已保留`;
+                    return `已自动精简 ${session?.filteredNoiseCount} 步无用打转${parts.length ? `（${parts.join(" · ")}）` : ""}，正常探索与排除错误答案的步骤均已保留。点击查看明细`;
                   })()}
                 >
                   已精简 {session?.filteredNoiseCount} 步打转
-                </span>
+                </button>
               )}
 
               {isStreaming && (
@@ -882,6 +903,8 @@ export function GuideDock({
         onInspectFile={onInspectFile}
         onTogglePin={onTogglePin}
         onRenarrate={() => void handleRenarrate()}
+        onNarrateBatch={onNarrateBatch}
+        onRefreshDossier={onRefreshDossier}
         onCopyCot={() => void handleCopyCot()}
         onFocusStage={onFocusStage}
         onAnalyzeStage={onAnalyzeStage}

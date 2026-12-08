@@ -21,6 +21,7 @@ import type {
   SavedSessionSummary,
   ServerWsEvent,
   SessionDossier,
+  StepPinnedNote,
   TourSession,
   TourStep,
   TrajectoryDiffReport,
@@ -68,6 +69,7 @@ export interface ConfigUpdatePayload {
     apiKey?: string;
     model?: string;
     reasoningEffort?: ReasoningEffort;
+    stepReasoningEffort?: ReasoningEffort | "";
   };
 }
 
@@ -333,6 +335,34 @@ export function useWorkbench() {
                 )
               };
             });
+            break;
+          case "step.narration_status":
+            setSession((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    steps: prev.steps.map((step, index) =>
+                      index === parsed.stepIndex
+                        ? { ...step, narrator: { ...step.narrator, status: parsed.status } }
+                        : step
+                    )
+                  }
+                : prev
+            );
+            break;
+          case "step.notes":
+            setSession((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    steps: prev.steps.map((step, index) =>
+                      index === parsed.stepIndex
+                        ? { ...step, pinnedNotes: parsed.pinnedNotes }
+                        : step
+                    )
+                  }
+                : prev
+            );
             break;
           case "step.active":
             setSession((prev) =>
@@ -1136,6 +1166,109 @@ export function useWorkbench() {
     }
   }, [session?.id]);
 
+  const narrateBatch = useCallback(async (payload: {
+    stepIndices?: number[];
+    startStep?: number;
+    endStep?: number;
+    allMissing?: boolean;
+  }) => {
+    setError(null);
+    try {
+      const res = await apiFetch<{ queued: number[]; totalQueued: number }>(
+        "/api/steps/narrate-batch",
+        { method: "POST", body: JSON.stringify(payload) }
+      );
+      const queued = new Set(res.queued);
+      setSession((prev) =>
+        prev
+          ? {
+              ...prev,
+              steps: prev.steps.map((step, index) =>
+                queued.has(index)
+                  ? { ...step, narrator: { ...step.narrator, status: "pending" } }
+                  : step
+              )
+            }
+          : prev
+      );
+      return res;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "批量精讲失败");
+      throw err;
+    }
+  }, []);
+
+  const pinStepNote = useCallback(async (
+    stepIndex: number,
+    payload: { content: string; question?: string; sourceMessageId?: string }
+  ) => {
+    setError(null);
+    try {
+      const res = await apiFetch<{
+        stepIndex: number;
+        note: StepPinnedNote;
+        pinnedNotes: StepPinnedNote[];
+      }>(`/api/steps/${stepIndex}/notes`, {
+        method: "POST",
+        body: JSON.stringify(payload)
+      });
+      setSession((prev) =>
+        prev
+          ? {
+              ...prev,
+              steps: prev.steps.map((step, index) =>
+                index === res.stepIndex ? { ...step, pinnedNotes: res.pinnedNotes } : step
+              )
+            }
+          : prev
+      );
+      return res.note;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "钉选笔记失败");
+      throw err;
+    }
+  }, []);
+
+  const unpinStepNote = useCallback(async (stepIndex: number, noteId: string) => {
+    setError(null);
+    try {
+      const res = await apiFetch<{ stepIndex: number; pinnedNotes: StepPinnedNote[] }>(
+        `/api/steps/${stepIndex}/notes/${encodeURIComponent(noteId)}`,
+        { method: "DELETE" }
+      );
+      setSession((prev) =>
+        prev
+          ? {
+              ...prev,
+              steps: prev.steps.map((step, index) =>
+                index === res.stepIndex ? { ...step, pinnedNotes: res.pinnedNotes } : step
+              )
+            }
+          : prev
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "取消钉选失败");
+      throw err;
+    }
+  }, []);
+
+  const refreshDossier = useCallback(async () => {
+    setAnalyzingDossier(true);
+    setError(null);
+    try {
+      const res = await apiFetch<{ dossier: SessionDossier }>("/api/dossier/refresh", {
+        method: "POST"
+      });
+      setSession((prev) => (prev ? { ...prev, dossier: res.dossier } : prev));
+      return res.dossier;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "AI 提炼阶段失败");
+      throw err;
+    } finally {
+      setAnalyzingDossier(false);
+    }
+  }, []);
+
   const inspectFile = useCallback((relPath: string, line?: number) => {
     setInspection({ scope: inspectionScope, path: relPath, line });
   }, [inspectionScope]);
@@ -1208,6 +1341,10 @@ export function useWorkbench() {
     distillConversation,
     handoffConversation,
     renarrateStep,
+    narrateBatch,
+    pinStepNote,
+    unpinStepNote,
+    refreshDossier,
     selectStep,
     nextStep,
     prevStep,

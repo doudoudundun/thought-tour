@@ -62,6 +62,7 @@ export function CodeGraphView({
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
   const [focusedFile, setFocusedFile] = useState<string | null>(null);
   const [showCandidates, setShowCandidates] = useState(false);
+  const [showExcluded, setShowExcluded] = useState(false);
   const [internalRevealScope, setInternalRevealScope] = useState<ExplorationRevealScope>("built");
   const revealScope = controlledRevealScope ?? internalRevealScope;
   const setRevealScope = (next: ExplorationRevealScope) => {
@@ -94,14 +95,15 @@ export function CodeGraphView({
     typeof window !== "undefined" &&
     window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-  const { nodes, edges, domains, hiddenCandidates } = useMemo(
+  const { nodes, edges, domains, hiddenCandidates, excludedCandidates } = useMemo(
     () =>
       buildExplorationGraph(graph, session, {
         showBlast,
         showCandidates,
+        showExcluded,
         revealScope: effectiveRevealScope
       }),
-    [effectiveRevealScope, graph, session, showBlast, showCandidates]
+    [effectiveRevealScope, graph, session, showBlast, showCandidates, showExcluded]
   );
   const blueprintGraph = useMemo(() => buildBlueprintGraph(graph, session), [graph, session]);
   const hasBlueprint = blueprintGraph.modules.length > 0;
@@ -368,7 +370,7 @@ export function CodeGraphView({
     let visibleCandidates = 0;
     for (const n of nodes) {
       if (n.lane === "spine") spine++;
-      else if (n.kind === "candidate") visibleCandidates++;
+      else if (n.kind === "candidate" && !n.excluded) visibleCandidates++;
     }
     return { spine, visibleCandidates };
   }, [nodes]);
@@ -392,7 +394,7 @@ export function CodeGraphView({
 
   return (
     <div className={`exploration-canvas${dragging ? " dragging" : ""}`}>
-      {(nodes.length > 0 || hasBlueprint) && (
+      {(nodes.length > 0 || hasBlueprint || excludedCandidates.length > 0) && (
         <GraphToolbar
           hasBlueprint={hasBlueprint}
           isBlueprintLens={isBlueprintLens}
@@ -408,6 +410,8 @@ export function CodeGraphView({
           showCandidates={showCandidates}
           hiddenCandidateCount={hiddenCandidates.length}
           visibleCandidateCount={counts.visibleCandidates}
+          showExcluded={showExcluded}
+          excludedCandidates={excludedCandidates}
           revealScope={revealScope}
           effectiveRevealScope={effectiveRevealScope}
           hasMultiplePhases={hasMultiplePhases}
@@ -415,6 +419,7 @@ export function CodeGraphView({
           canClearSession={Boolean(onClearSession)}
           onChangeLens={setGraphLens}
           onToggleCandidates={() => setShowCandidates((v) => !v)}
+          onToggleExcluded={() => setShowExcluded((v) => !v)}
           onChangeRevealScope={setRevealScope}
           onClearSession={onClearSession}
         />

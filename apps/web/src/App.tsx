@@ -516,6 +516,9 @@ export function App() {
                 onSetPopover={setGuidePopover}
                 onTogglePin={() => setPinBlast((value) => !value)}
                 onRenarrate={wb.renarrateStep}
+                onNarrateBatch={wb.narrateBatch}
+                onRefreshDossier={wb.refreshDossier}
+                onUnpinStepNote={wb.unpinStepNote}
                 onInspectFile={handleInspectFile}
                 onHoverTarget={setHoverTarget}
                 onPinTarget={handlePinTarget}
@@ -632,6 +635,7 @@ export function App() {
                   onStopActor={wb.stopTask}
                   onSendNarrator={handleSendNarrator}
                   onAnalyzeSession={(skillId, forceLlm) => wb.analyzeSession(skillId, forceLlm)}
+                  onPinStepNote={wb.pinStepNote}
                   onSelectStep={(idx) => void wb.selectStep(idx)}
                   onInspectFile={handleInspectFile}
                   onResetSession={wb.clearSession}

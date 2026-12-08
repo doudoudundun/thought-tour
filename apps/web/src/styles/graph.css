@@ -210,6 +210,24 @@
   font-weight: 600;
 }
 
+.exploration-excluded-toggle {
+  border-style: dashed;
+  color: var(--text-dim);
+}
+
+.exploration-excluded-toggle:hover {
+  border-color: var(--border-strong);
+  color: var(--text-strong);
+}
+
+.exploration-excluded-toggle.active {
+  border-style: solid;
+  border-color: rgba(167, 139, 250, 0.45);
+  background: rgba(167, 139, 250, 0.12);
+  color: var(--violet);
+  font-weight: 600;
+}
+
 .hud-sep {
   color: var(--teal);
 }
@@ -284,9 +302,12 @@
 
 .edge-arrow { fill: var(--graph-edge); }
 .edge-arrow.trail { fill: var(--accent); }
+.edge-arrow.parallel { fill: var(--violet); }
 .edge-arrow.blast { fill: var(--amber); }
 .exploration-edge.trail { stroke: var(--accent); stroke-width: 1.5; opacity: 0.65; stroke-dasharray: 5 4; }
 .exploration-edge.trail.is-current { opacity: 1; stroke-width: 2.2; animation: edge-arrive 280ms ease-out, trail-flow 1.1s linear infinite; }
+.exploration-edge.trail.is-parallel { stroke: var(--violet); stroke-width: 1.65; opacity: 0.82; stroke-dasharray: 3 3; }
+.exploration-edge.trail.is-parallel.is-current { stroke-width: 2.25; opacity: 1; }
 .exploration-edge.trail.is-pivot { stroke: var(--amber); stroke-width: 1.85; opacity: 0.92; stroke-dasharray: 6 3; }
 .exploration-edge.trail.is-pivot.is-current { stroke-width: 2.4; opacity: 1; }
 .exploration-node.has-pivot .node-indicator { fill: var(--amber); }
@@ -309,6 +330,12 @@
 .edge-transition-pill text {
   fill: var(--accent);
   font: 600 11px var(--font-sans);
+}
+.edge-transition-pill.is-parallel rect {
+  stroke: rgba(167, 139, 250, 0.55);
+}
+.edge-transition-pill.is-parallel text {
+  fill: var(--violet);
 }
 
 .exploration-node { cursor: pointer; outline: none; transition: opacity 160ms ease; animation: edge-arrive 220ms ease-out; }
@@ -349,6 +376,8 @@
 .node-action-tag.is-read text { fill: var(--accent); }
 .node-action-tag.is-blast rect { fill: var(--amber-soft); stroke: var(--amber-border); }
 .node-action-tag.is-blast text { fill: var(--amber); }
+.node-action-tag.is-excluded rect { fill: var(--bg-panel-elevated); stroke: var(--border-strong); stroke-dasharray: 2 2; }
+.node-action-tag.is-excluded text { fill: var(--text-dim); }
 
 .node-step-pill { cursor: pointer; outline: none; }
 .node-step-pill rect {
@@ -433,6 +462,12 @@
 .node-step text { fill: var(--accent); font: 10px var(--font-mono); }
 .exploration-node.candidate .node-body { fill: var(--graph-candidate-bg); stroke: var(--graph-candidate-border); stroke-dasharray: 4 3; }
 .exploration-node.candidate .node-indicator { fill: var(--teal); opacity: 0.78; }
+.exploration-node.is-excluded { opacity: 0.62; }
+.exploration-node.is-excluded:hover,
+.exploration-node.is-excluded:focus-visible { opacity: 0.92; }
+.exploration-node.is-excluded .node-body { fill: var(--bg-inset); stroke: var(--text-dim); stroke-dasharray: 4 3; }
+.exploration-node.is-excluded .node-indicator { fill: var(--text-dim); opacity: 0.65; }
+.exploration-node.is-excluded .node-name { fill: var(--text-muted); }
 .exploration-node.dependency .node-body { fill: var(--graph-dep-bg); stroke: var(--graph-dep-border); stroke-dasharray: 6 2; }
 .exploration-node.dependency .node-indicator { fill: var(--violet); opacity: 0.82; }
 .exploration-node.edited .node-body { fill: var(--graph-edited-bg); stroke: var(--graph-edited-border); }
@@ -530,6 +565,17 @@
   color: var(--text-strong);
 }
 .edge-tooltip-badge.is-trail { color: var(--accent); }
+.edge-tooltip-badge.is-trail.is-parallel { color: var(--violet); }
+.edge-tooltip-parallel-tag {
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(167, 139, 250, 0.14);
+  border: 1px solid rgba(167, 139, 250, 0.36);
+  color: var(--violet);
+  font-size: 10px;
+  font-weight: 600;
+}
 .edge-tooltip-badge.is-clue { color: var(--teal); }
 .edge-tooltip-badge.is-blast { color: var(--amber); }
 .edge-tooltip-direction {

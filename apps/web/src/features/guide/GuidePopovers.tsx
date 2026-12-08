@@ -26,7 +26,7 @@ import {
   type StepFilterKind
 } from "./guideStageModel.js";
 
-export type GuidePopover = "none" | "stages" | "steps" | "context" | "cot";
+export type GuidePopover = "none" | "stages" | "steps" | "context" | "cot" | "noise";
 
 const STAGE_KIND_BADGES: Record<SessionStageKind, string> = {
   discover: "探索",
@@ -34,6 +34,12 @@ const STAGE_KIND_BADGES: Record<SessionStageKind, string> = {
   verify: "验证",
   plan: "收敛"
 };
+
+const NOISE_REASON_LABELS = {
+  "loop-repeat": "重复打转",
+  hallucination: "幻觉路径",
+  "empty-spin": "空转思考"
+} as const;
 
 function fileBasename(relPath?: string): string {
   if (!relPath) return "";
@@ -71,6 +77,13 @@ export interface GuidePopoversProps {
   onInspectFile: (relPath: string, line?: number) => void;
   onTogglePin: () => void;
   onRenarrate: () => void;
+  onNarrateBatch: (payload: {
+    stepIndices?: number[];
+    startStep?: number;
+    endStep?: number;
+    allMissing?: boolean;
+  }) => void;
+  onRefreshDossier?: () => void;
   onCopyCot: () => void;
   onFocusStage?: (phase: SessionPhase) => void;
   onAnalyzeStage?: (phase: SessionPhase) => void;
@@ -84,6 +97,7 @@ export interface GuidePopoversProps {
  * - `"steps"`: searchable & phase-collapsible full step timeline with 60-step pagination
  * - `"context"`: search hits, downstream blast radius, discarded hypothesis, Socratic hint
  * - `"cot"`: raw open-CoT reasoning & re-narration trigger
+ * - `"noise"`: filtered spinning-step audit trail
  */
 export function GuidePopovers({
   popover,
@@ -115,6 +129,8 @@ export function GuidePopovers({
   onInspectFile,
   onTogglePin,
   onRenarrate,
+  onNarrateBatch,
+  onRefreshDossier,
   onCopyCot,
   onFocusStage,
   onAnalyzeStage,
@@ -123,6 +139,7 @@ export function GuidePopovers({
 }: GuidePopoversProps) {
   if (popover === "none") return null;
 
+  const heuristicStepCount = steps.filter((step) => step.narrator.source === "heuristic").length;
   const ariaLabel =
     popover === "stages"
       ? "阶段切换与复盘"
@@ -130,7 +147,9 @@ export function GuidePopovers({
         ? "步骤列表"
         : popover === "context"
           ? "线索与影响"
-          : "原始思考";
+          : popover === "noise"
+            ? "已精简步骤详情"
+            : "原始思考";
 
   return (
     <div className="guide-popover" role="dialog" aria-label={ariaLabel}>
@@ -139,6 +158,18 @@ export function GuidePopovers({
           <div className="guide-popover-head">
             <span>阶段性拆分 ({stageModel.phases.length})</span>
             <div className="guide-popover-actions">
+              {onRefreshDossier && session?.dossier?.source !== "llm" && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={session?.dossier?.status === "pending"}
+                  onClick={onRefreshDossier}
+                  title="用解说模型重新提炼全程意图与阶段脉络"
+                >
+                  <Sparkles size={12} />
+                  <span>{session?.dossier?.status === "pending" ? "提炼中…" : "AI 提炼阶段"}</span>
+                </button>
+              )}
               {onOpenIntentOverlay && (
                 <button
                   type="button"
@@ -170,6 +201,9 @@ export function GuidePopovers({
               const duration = formatStageDuration(steps, phase.startStep, phase.endStep);
               const bottleneck = detectStageBottleneck(steps, phase.startStep, phase.endStep);
               const stepCount = phase.endStep - phase.startStep + 1;
+              const hasHeuristic = steps
+                .slice(phase.startStep, phase.endStep + 1)
+                .some((step) => step.narrator.source === "heuristic");
               return (
                 <div
                   key={`${phase.startStep}-${pIdx}`}
@@ -205,6 +239,22 @@ export function GuidePopovers({
                   </button>
                   <p className="guide-stage-item-summary">{phase.keyTakeaway || phase.summary}</p>
                   <div className="guide-stage-item-actions">
+                    {hasHeuristic && (
+                      <button
+                        type="button"
+                        className="intent-link-btn is-accent"
+                        onClick={() =>
+                          onNarrateBatch({
+                            startStep: phase.startStep,
+                            endStep: phase.endStep
+                          })
+                        }
+                        title={`精讲阶段 ${pIdx + 1} 中仍为快速摘要的步骤`}
+                      >
+                        <Sparkles size={10} />
+                        <span>精讲本阶段</span>
+                      </button>
+                    )}
                     {onFocusStage && (
                       <button
                         type="button"
@@ -254,6 +304,17 @@ export function GuidePopovers({
           <div className="guide-popover-head">
             <span>全部思考步骤 ({steps.length})</span>
             <div className="guide-popover-actions">
+              {heuristicStepCount > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => onNarrateBatch({ allMissing: true })}
+                  title="将所有仍为快速摘要的步骤加入 AI 精讲队列"
+                >
+                  <Sparkles size={12} />
+                  <span>补齐 AI 精讲 ({heuristicStepCount})</span>
+                </button>
+              )}
               {session && (
                 <button
                   type="button"
@@ -442,6 +503,67 @@ export function GuidePopovers({
               );
             })()}
           </div>
+        </>
+      )}
+
+      {popover === "noise" && (
+        <>
+          <div className="guide-popover-head">
+            <span>已精简 {session?.filteredNoiseCount ?? session?.filteredNoiseSteps?.length ?? 0} 步打转</span>
+            <button type="button" className="btn-icon" onClick={onClose} aria-label="关闭精简详情">
+              <X size={13} />
+            </button>
+          </div>
+          {(() => {
+            const records = session?.filteredNoiseSteps ?? [];
+            const reasons = Object.keys(NOISE_REASON_LABELS) as Array<keyof typeof NOISE_REASON_LABELS>;
+            const countFor = (reason: keyof typeof NOISE_REASON_LABELS) =>
+              session?.filteredNoiseBreakdown?.[reason] ??
+              records.filter((record) => record.reason === reason).length;
+            return (
+              <>
+                <div className="guide-noise-breakdown" aria-label="精简原因统计">
+                  {reasons.map((reason) => (
+                    <span key={reason} className={`guide-noise-count is-${reason}`}>
+                      <span>{NOISE_REASON_LABELS[reason]}</span>
+                      <strong>{countFor(reason)}</strong>
+                    </span>
+                  ))}
+                </div>
+                {records.length > 0 ? (
+                  <div className="guide-noise-list">
+                    {records.map((record) => (
+                      <article key={`${record.originalIndex}:${record.timestamp ?? ""}`} className="guide-noise-item">
+                        <div className="guide-noise-item-head">
+                          <code className="guide-noise-step">#{record.originalIndex + 1}</code>
+                          <span className={`guide-noise-reason is-${record.reason}`}>
+                            {NOISE_REASON_LABELS[record.reason]}
+                          </span>
+                          {record.toolName && <code className="guide-noise-tool">{record.toolName}</code>}
+                        </div>
+                        <div className="guide-noise-summary">{record.toolSummary}</div>
+                        {record.primaryFile && (
+                          <button
+                            type="button"
+                            className="guide-noise-file"
+                            onClick={() => onInspectFile(record.primaryFile!)}
+                            title={`查看 ${record.primaryFile}`}
+                          >
+                            {record.primaryFile}
+                          </button>
+                        )}
+                        <p className="guide-noise-detail">{record.detail}</p>
+                      </article>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="guide-noise-empty">
+                    此历史会话仅保留了精简数量与分类统计；逐步明细在旧版精简时未保存。
+                  </p>
+                )}
+              </>
+            );
+          })()}
         </>
       )}
 

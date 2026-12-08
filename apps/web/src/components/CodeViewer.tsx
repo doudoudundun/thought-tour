@@ -21,6 +21,7 @@ import type {
 } from "@thought-tour/shared";
 import type { ExplorationNodeKind } from "../lib/explorationGraph.js";
 import {
+  extractCodeBridgeBookmarks,
   getStepFileSearchContext,
   highlightSyntaxTokens,
   type CodeHoverTarget
@@ -157,6 +158,15 @@ export function CodeViewer({
     () => getStepFileSearchContext(activeStep, displayedFile),
     [activeStep, displayedFile]
   );
+  const bridgeBookmarks = useMemo(
+    () => extractCodeBridgeBookmarks(session, activeStep, displayedFile),
+    [activeStep, displayedFile, session]
+  );
+  const bridgeBookmarkByLine = useMemo(
+    () => new Map(bridgeBookmarks.map((bookmark) => [bookmark.line, bookmark])),
+    [bridgeBookmarks]
+  );
+  const quickBridgeBookmark = bridgeBookmarks[0];
   const hitLines = searchContext.hitLineSet;
   const sortedHitLines = searchContext.hitLines;
   const searchQuery = searchContext.query;
@@ -571,6 +581,17 @@ export function CodeViewer({
         </div>
 
         <div className="code-viewer-actions">
+          {isWideFocus && quickBridgeBookmark && displayedFile && (
+            <button
+              type="button"
+              className="code-bridge-quick"
+              onClick={() => onSelectFile(displayedFile, quickBridgeBookmark.line)}
+              title={`滚动到关键接线 L${quickBridgeBookmark.line} · ${quickBridgeBookmark.snippet}`}
+            >
+              <span>关键接线 L{quickBridgeBookmark.line}</span>
+              <span>→ #{quickBridgeBookmark.nextStepIndex + 1}</span>
+            </button>
+          )}
           {hasToolResult && onToggleToolResult && (
             <button
               type="button"
@@ -791,6 +812,7 @@ export function CodeViewer({
             const focusEnd = inFocus && ln === targetRange!.endLine;
             const isHit = hitLines.has(ln);
             const isActiveHit = isHit && ln === activeHitLine;
+            const bridgeBookmark = bridgeBookmarkByLine.get(ln);
             const hoverStart = activeTermTarget?.line;
             const hoverEnd = activeTermTarget?.endLine ?? activeTermTarget?.line;
             const inHoverRange =
@@ -809,6 +831,7 @@ export function CodeViewer({
               anchorLine !== undefined &&
               !inFocus &&
               !isHit &&
+              !bridgeBookmark &&
               !inHoverContext &&
               Math.abs(ln - anchorLine) > 4;
             const sweepClass = inFocus
@@ -844,11 +867,22 @@ export function CodeViewer({
                   isHit ? " hit-line" : ""
                 }${isActiveHit ? " hit-active" : ""}${inHoverRange ? " hover-range" : ""}${
                   isHoverTargetLine ? " hover-target" : ""
-                }${dim ? " dim" : ""}`}
+                }${bridgeBookmark ? " bridge-line" : ""}${dim ? " dim" : ""}`}
               >
                 <span className="code-ln" aria-hidden="true">
                   {ln}
                 </span>
+                {bridgeBookmark && (
+                  <button
+                    type="button"
+                    className="code-bridge-pill"
+                    onClick={() => onSelectStep(bridgeBookmark.nextStepIndex)}
+                    title={`关键接线 · 引出 #${bridgeBookmark.nextStepIndex + 1} ${bridgeBookmark.nextLabel}\n${bridgeBookmark.snippet}`}
+                    aria-label={`关键接线，跳转到第 ${bridgeBookmark.nextStepIndex + 1} 步`}
+                  >
+                    → #{bridgeBookmark.nextStepIndex + 1}
+                  </button>
+                )}
                 <span className="code-src">
                   {tokens.length === 0
                     ? " "

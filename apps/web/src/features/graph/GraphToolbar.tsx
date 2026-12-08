@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { Layers, RotateCcw, SlidersHorizontal } from "lucide-react";
-import type { ExplorationRevealScope } from "../../lib/explorationGraph.js";
+import { FilterX, Layers, RotateCcw, SlidersHorizontal } from "lucide-react";
+import type {
+  ExplorationExcludedCandidate,
+  ExplorationRevealScope
+} from "../../lib/explorationGraph.js";
 
 export interface GraphToolbarProps {
   hasBlueprint: boolean;
@@ -17,6 +20,8 @@ export interface GraphToolbarProps {
   showCandidates: boolean;
   hiddenCandidateCount: number;
   visibleCandidateCount: number;
+  showExcluded?: boolean;
+  excludedCandidates?: ExplorationExcludedCandidate[];
   revealScope: ExplorationRevealScope;
   effectiveRevealScope: ExplorationRevealScope;
   hasMultiplePhases: boolean;
@@ -24,6 +29,7 @@ export interface GraphToolbarProps {
   canClearSession: boolean;
   onChangeLens: (lens: "trail" | "blueprint") => void;
   onToggleCandidates: () => void;
+  onToggleExcluded?: () => void;
   onChangeRevealScope: (scope: ExplorationRevealScope) => void;
   onClearSession?: () => void;
 }
@@ -48,6 +54,8 @@ export function GraphToolbar({
   showCandidates,
   hiddenCandidateCount,
   visibleCandidateCount,
+  showExcluded = false,
+  excludedCandidates = [],
   revealScope,
   effectiveRevealScope,
   hasMultiplePhases,
@@ -55,6 +63,7 @@ export function GraphToolbar({
   canClearSession,
   onChangeLens,
   onToggleCandidates,
+  onToggleExcluded,
   onChangeRevealScope,
   onClearSession
 }: GraphToolbarProps) {
@@ -78,7 +87,17 @@ export function GraphToolbar({
     }
     window.addEventListener("mousedown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
-    return () => {
+    const excludedTooltipList = excludedCandidates
+    .slice(0, 6)
+    .map((c) => `#${c.stepIndex + 1} ${c.file}`)
+    .join(" · ");
+  const excludedTooltip = excludedCandidates.length
+    ? `${showExcluded ? "点击收起已排噪分支" : "点击展开已排噪分支"}：${excludedTooltipList}${
+        excludedCandidates.length > 6 ? ` 等 ${excludedCandidates.length} 处` : ""
+      }`
+    : undefined;
+
+  return () => {
       window.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
@@ -94,6 +113,16 @@ export function GraphToolbar({
     else if (effectiveRevealScope === "active") badgeParts.push("逐帧");
     if (showCandidates && visibleCandidateCount > 0) badgeParts.push("+线索");
   }
+
+  const excludedTooltipList = excludedCandidates
+    .slice(0, 6)
+    .map((c) => `#${c.stepIndex + 1} ${c.file}`)
+    .join(" · ");
+  const excludedTooltip = excludedCandidates.length
+    ? `${showExcluded ? "点击收起已排噪分支" : "点击展开已排噪分支"}：${excludedTooltipList}${
+        excludedCandidates.length > 6 ? ` 等 ${excludedCandidates.length} 处` : ""
+      }`
+    : undefined;
 
   return (
     <div className="exploration-toolbar" role="toolbar" aria-label="探索图控制">
@@ -138,6 +167,21 @@ export function GraphToolbar({
       </div>
 
       <div className="exploration-hud-right">
+        {!isBlueprintLens && excludedCandidates.length > 0 && onToggleExcluded && (
+          <button
+            type="button"
+            className={`exploration-toolbar-btn exploration-excluded-toggle${
+              showExcluded ? " active" : ""
+            }`}
+            aria-pressed={showExcluded}
+            onClick={onToggleExcluded}
+            title={excludedTooltip}
+          >
+            <FilterX size={12} />
+            <span>{`已排噪 ${excludedCandidates.length} 处`}</span>
+          </button>
+        )}
+
         {showOptionsBtn && (
           <div className="graph-options-wrap" ref={optionsWrapRef}>
             <button

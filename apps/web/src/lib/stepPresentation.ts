@@ -33,6 +33,14 @@ export interface PriorStepAnchor {
   stepIndex: number;
   title: string;
   whatFound: string;
+  isParallelWithPrior?: boolean;
+}
+
+export interface NextStepLinkInfo {
+  stepIndex: number;
+  toolLabel: string;
+  targetLabel?: string;
+  isParallelWithCurrent: boolean;
 }
 
 function basename(path: string): string {
@@ -467,6 +475,29 @@ export function extractStepEvidence(step: TourStep): StepEvidenceResult {
   return { resultText, chips, overflowCount, rawOutput, rawLineCount };
 }
 
+const META_DISCARDED_UI_RE =
+  /(?:只读探索|只读梳理|代码修复|改动方案|提交代码|不转向代码改动|无明确用户问题|working memory checkpoint|the task is vague|read-only tools|system-style instruction)/i;
+
+const REAL_CODE_EVIDENCE_UI_RE =
+  /(?:[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,6}\b|(?:tests?|runs|scripts|fixtures|examples|artifacts|tmp|mocks?)\/|\b[A-Z][a-z]+[A-Z][A-Za-z0-9_]*\b|\b_[A-Za-z][A-Za-z0-9_]{2,}\b|\b[a-z]+_[a-z][a-z0-9_]*\b)/;
+
+/** Filter out meta-prompt boilerplate so the card's `排除` row only displays genuine technical exclusions. */
+export function sanitizeDiscardedHypothesis(text?: string): string | undefined {
+  const clean = text?.trim();
+  if (!clean) return undefined;
+  if (META_DISCARDED_UI_RE.test(clean) && !REAL_CODE_EVIDENCE_UI_RE.test(clean)) {
+    return undefined;
+  }
+  return clean;
+}
+
+function areParallelSteps(a?: TourStep, b?: TourStep): boolean {
+  if (!a || !b) return false;
+  const ra = (a.rawReasoning ?? "").replace(/\s+/g, " ").trim();
+  const rb = (b.rawReasoning ?? "").replace(/\s+/g, " ").trim();
+  return ra.length >= 20 && ra === rb;
+}
+
 /** Return the previous step's title and finding summary so Step 2+ can link back cleanly. */
 export function getPriorStepAnchor(
   session: TourSession | null,
@@ -474,6 +505,7 @@ export function getPriorStepAnchor(
 ): PriorStepAnchor | null {
   if (!session || activeIndex <= 0) return null;
   const prev = session.steps[activeIndex - 1];
+  const curr = session.steps[activeIndex];
   if (!prev) return null;
   const title =
     prev.narrator.title.replace(/^步骤\s*\d+\s*[:：]\s*/, "").trim() ||
@@ -482,10 +514,36 @@ export function getPriorStepAnchor(
     prev.narrator.whatFound.trim() ||
     clipOneLine(prev.toolOutputPreview, 160) ||
     prev.toolSummary;
+  const isParallelWithPrior = areParallelSteps(prev, curr);
   return {
     stepIndex: activeIndex - 1,
     title,
-    whatFound
+    whatFound,
+    ...(isParallelWithPrior ? { isParallelWithPrior: true } : {})
+  };
+}
+
+/** Return the immediate next step's compact label and whether it ran in parallel with the active step. */
+export function getNextStepLink(
+  session: TourSession | null,
+  activeIndex: number
+): NextStepLinkInfo | null {
+  if (!session || activeIndex < 0) return null;
+  const curr = session.steps[activeIndex];
+  const next = session.steps[activeIndex + 1];
+  if (!curr || !next) return null;
+  const nextAction = formatStepAction(next);
+  let targetLabel: string | undefined;
+  if (nextAction.targetFile) {
+    targetLabel = basename(nextAction.targetFile);
+  } else if (nextAction.targetLabel) {
+    targetLabel = clipOneLine(nextAction.targetLabel, 36);
+  }
+  return {
+    stepIndex: next.index ?? activeIndex + 1,
+    toolLabel: nextAction.toolLabel,
+    targetLabel,
+    isParallelWithCurrent: areParallelSteps(curr, next)
   };
 }
 
@@ -1393,6 +1451,104 @@ export interface StepContractBridge {
   rangeSymbolCount: number;
 }
 
+export interface CodeBridgeBookmark {
+  line: number;
+  nextStepIndex: number;
+  nextLabel: string;
+  snippet: string;
+}
+
+const GENERIC_BRIDGE_FILE_STEMS = new Set([
+  "index", "main", "app", "mod", "lib", "utils", "helpers", "types", "config"
+]);
+
+/** Locate concrete source lines that lead directly into the next exploration step. */
+export function extractCodeBridgeBookmarks(
+  session: TourSession | null,
+  activeStep: TourStep | null,
+  displayedFile: string | null
+): CodeBridgeBookmark[] {
+  if (!session || !activeStep || !displayedFile) return [];
+  if (activeStep.actionKind !== "read" || activeStep.primaryFile !== displayedFile) return [];
+  const activeIndex = activeStep.index ?? session.activeStepIndex;
+  const next = session.steps[activeIndex + 1];
+  if (!next) return [];
+
+  const terms: string[] = [];
+  const addTerm = (value?: unknown) => {
+    if (typeof value !== "string") return;
+    const term = value.trim();
+    if (term.length >= 3 && !terms.includes(term)) terms.push(term);
+  };
+  addTerm(next.toolArgs?.name);
+  addTerm(next.toolArgs?.symbol);
+  addTerm(next.toolArgs?.query);
+  addTerm(next.focusRange?.symbolName);
+  if (next.primaryFile && next.primaryFile !== activeStep.primaryFile) {
+    const base = basename(next.primaryFile);
+    const stem = base.replace(/\.[^.]+$/, "");
+    addTerm(next.primaryFile.replace(/\.[^.]+$/, "").replace(/\//g, "."));
+    addTerm(base);
+    if (!GENERIC_BRIDGE_FILE_STEMS.has(stem.toLowerCase())) addTerm(stem);
+  }
+  if (!terms.length) return [];
+
+  const matchesTarget = (code: string) =>
+    terms.some((term) =>
+      term.includes(".") || term.includes("/")
+        ? code.includes(term)
+        : hasIdentifierMatch(code, term, 3)
+    );
+  const usage = activeStep.narrator.nextStepUsage ?? "";
+  const citedLines = new Set(
+    [...usage.matchAll(/\bL(\d+)\b/gi)].map((match) => Number(match[1]))
+  );
+  const scored: Array<{
+    bookmark: CodeBridgeBookmark;
+    score: number;
+    order: number;
+  }> = [];
+  const seenLines = new Set<number>();
+  const action = formatStepAction(next);
+  const nextLabel = [action.toolLabel, action.targetLabel].filter(Boolean).join(" ");
+  const nextStepIndex = next.index ?? activeIndex + 1;
+
+  const addCandidate = (line: number, source: string, order: number) => {
+    const code = source.trim();
+    if (!Number.isSafeInteger(line) || line < 1 || seenLines.has(line)) return;
+    if (!code || !matchesTarget(code)) return;
+    const isComment = /^(?:#|\/\/|\*|"""|<!--)/.test(code);
+    const isImportOrDispatch =
+      /\b(?:import|from|require|return|new|await)\b|\([A-Za-z0-9_*,=\s]*\)/.test(code);
+    const clipped = code.length > 140 ? `${code.slice(0, 137)}...` : code;
+    scored.push({
+      bookmark: { line, nextStepIndex, nextLabel, snippet: clipped },
+      score: (isComment ? 1 : 4) + (isImportOrDispatch ? 3 : 0) + (citedLines.has(line) ? 5 : 0),
+      order
+    });
+    seenLines.add(line);
+  };
+
+  const previewLines = (activeStep.toolOutputPreview ?? "").split(/\r?\n/);
+  previewLines.forEach((rawLine, index) => {
+    const raw = rawLine.trim();
+    if (!raw || /^\/\/\s*Symbol:/i.test(raw)) return;
+    const match = /^(?:L)?(\d+)\s*:\s?(.*)$/i.exec(raw);
+    if (match) addCandidate(Number(match[1]), match[2], index);
+  });
+
+  for (const match of usage.matchAll(/\bL(\d+)\s*:\s*([^\n]+)/gi)) {
+    const line = Number(match[1]);
+    const snippet = match[2].split(/[；。]/, 1)[0].trim();
+    addCandidate(line, snippet, previewLines.length + line);
+  }
+
+  return scored
+    .sort((a, b) => b.score - a.score || a.order - b.order)
+    .slice(0, 3)
+    .map((item) => item.bookmark);
+}
+
 function isIdentChar(ch: string | undefined): boolean {
   if (!ch) return false;
   return (
@@ -1428,6 +1584,13 @@ function formatSymbolUsageList(items: StepSymbolUsage[], limit = 5): string {
   return shown.join("、");
 }
 
+const GENERIC_BRIDGE_OUTSIDE_SYMBOLS = new Set([
+  "__init__", "__str__", "__repr__", "__enter__", "__exit__",
+  "run", "get", "set", "put", "pop", "add", "read", "write", "open", "close",
+  "sleep", "init", "main", "start", "stop", "load", "save", "parse", "format",
+  "render", "update", "clear", "reset", "check", "test", "probe", "query"
+]);
+
 /** Detect which symbols/contracts from the active step are used in the immediate next step vs outside its read range. */
 export function analyzeStepContractBridge(
   session: TourSession | null,
@@ -1435,22 +1598,22 @@ export function analyzeStepContractBridge(
   graph: CodeGraph | null
 ): StepContractBridge | null {
   if (!session || !activeStep || !graph || !activeStep.primaryFile) return null;
+  if (activeStep.actionKind !== "read") return null;
   const activeIndex = activeStep.index ?? session.activeStepIndex;
   if (activeIndex < 0) return null;
   const next = session.steps[activeIndex + 1];
-  if (!next) return null;
+  if (!next || next.actionKind === "glob") return null;
 
   const node = graph.nodes.find((n) => n.id === activeStep.primaryFile);
   if (!node || node.symbols.length === 0) return null;
 
+  const isParallel = areParallelSteps(activeStep, next);
   const haystack = [
     next.toolOutputPreview,
     next.toolSummary,
     next.toolArgs ? JSON.stringify(next.toolArgs) : "",
     ...(next.searchHits ?? []).map((h) => h.preview ?? ""),
-    next.rawReasoning,
-    next.narrator.why,
-    next.narrator.whatFound
+    isParallel ? "" : next.rawReasoning
   ]
     .filter(Boolean)
     .join("\n");
@@ -1487,7 +1650,11 @@ export function analyzeStepContractBridge(
     .filter((sym) => astMatches.has(sym.name) || hasIdentifierMatch(haystack, sym.name))
     .sort(sortByLine);
   const neededOutsideRange = outsideRange
-    .filter((sym) => astMatches.has(sym.name) || hasIdentifierMatch(haystack, sym.name))
+    .filter(
+      (sym) =>
+        !GENERIC_BRIDGE_OUTSIDE_SYMBOLS.has(sym.name) &&
+        (astMatches.has(sym.name) || hasIdentifierMatch(haystack, sym.name))
+    )
     .sort(sortByLine);
 
   if (usedInNext.length === 0 && neededOutsideRange.length === 0) {
@@ -1585,6 +1752,8 @@ export interface RichTextSegment {
   file?: string;
   hoverTarget?: CodeHoverTarget;
   kind?: "symbol" | "field" | "file" | "term";
+  /** Concise non-scrolling hover explanation (symbol role, definition location, or usage excerpt). */
+  gloss?: string;
 }
 
 export interface ScannableTextBlocks {
@@ -1816,7 +1985,86 @@ export function tokenizeRichHighlights(
     (targetNode?.symbols ?? []).map((sym) => [sym.name, sym] as const)
   );
 
+  // Cross-file symbol definition map for concise hover glosses on domain types/classes (e.g. EventBus, AdbRunner).
+  const upstreamFiles = new Set<string>();
+  if (targetFile && options.graph) {
+    for (const edge of options.graph.edges) {
+      if (edge.source === targetFile) upstreamFiles.add(edge.target);
+    }
+  }
+  const NOISE_GLOSS_FILE_RE =
+    /(?:^|\/)(?:tests?|__tests__|spec|runs|scripts|fixtures|examples|artifacts|mocks?|tmp)\/|^(?:tests?|runs)\/|(?:^|\/)(?:test_[^/]+|[^/]+(?:_test|\.test|\.spec)\.[^/]+)$/i;
+  const crossFileSymbolMap = new Map<
+    string,
+    { file: string; startLine: number; endLine: number; kind: SymbolKind; signature?: string; score: number }
+  >();
+  if (options.graph) {
+    for (const gNode of options.graph.nodes) {
+      if (gNode.id === targetFile || NOISE_GLOSS_FILE_RE.test(gNode.id)) continue;
+      const isUpstream = upstreamFiles.has(gNode.id);
+      for (const sym of gNode.symbols) {
+        if (sym.name.length < 3) continue;
+        const score = (isUpstream ? 10 : 0) + (sym.kind === "class" || sym.kind === "interface" ? 4 : sym.exported ? 2 : 0);
+        const existing = crossFileSymbolMap.get(sym.name);
+        if (!existing || score > existing.score) {
+          crossFileSymbolMap.set(sym.name, {
+            file: gNode.id,
+            startLine: sym.startLine,
+            endLine: sym.endLine,
+            kind: sym.kind,
+            signature: sym.signature,
+            score
+          });
+        }
+      }
+    }
+  }
+
+  const SPECIAL_METHOD_GLOSS: Record<string, string> = {
+    __init__: "类构造方法（初始化实例状态）",
+    __enter__: "上下文管理器入口钩子",
+    __exit__: "上下文管理器退出清理钩子",
+    __call__: "对象可调用入口",
+    constructor: "类构造方法（初始化实例状态）"
+  };
+
+  const formatSymbolKindCn = (kind: SymbolKind): string => {
+    switch (kind) {
+      case "class": return "类";
+      case "interface": return "接口";
+      case "type": return "类型";
+      case "function": return "函数";
+      case "method": return "方法";
+      case "const": return "常量";
+      default: return "符号";
+    }
+  };
+
   const fileLines = options.fileContent ? options.fileContent.split(/\r?\n/) : [];
+  const lineSnippetAt = (lineNo?: number): string | undefined => {
+    if (!lineNo || lineNo < 1 || lineNo > fileLines.length) return undefined;
+    const raw = fileLines[lineNo - 1]?.trim();
+    if (!raw) return undefined;
+    return raw.length > 72 ? `${raw.slice(0, 69)}…` : raw;
+  };
+  const buildLocalSymbolGloss = (sym: { name: string; kind: SymbolKind; startLine: number; endLine: number; signature?: string }): string => {
+    const special = SPECIAL_METHOD_GLOSS[sym.name];
+    const role = special ?? `${formatSymbolKindCn(sym.kind)} ${sym.name}`;
+    const sig = sym.signature ? ` · ${sym.signature.slice(0, 72)}` : "";
+    const loc = targetFile ? `${basename(targetFile)}:L${sym.startLine}${sym.endLine > sym.startLine ? `–${sym.endLine}` : ""}` : `L${sym.startLine}`;
+    return `${role}（${loc}${sig}）· 点击在代码区跳转并高亮`;
+  };
+  const buildFieldGloss = (term: string, refLine: number): string => {
+    const cross = crossFileSymbolMap.get(term);
+    if (cross) {
+      const sig = cross.signature ? ` · ${cross.signature.slice(0, 68)}` : "";
+      return `${formatSymbolKindCn(cross.kind)} ${term} · 定义于 ${cross.file}:L${cross.startLine}${sig} · 当前文件 L${refLine} 引用 · 点击跳转并高亮`;
+    }
+    const special = SPECIAL_METHOD_GLOSS[term];
+    const excerpt = lineSnippetAt(refLine);
+    const detail = special ?? (excerpt ? `L${refLine}: ${excerpt}` : `${targetFile ? basename(targetFile) : ""}:L${refLine}`);
+    return `${term} · ${detail} · 点击在代码区跳转并高亮`;
+  };
   const declaredFieldNames = new Set<string>();
   for (const line of fileLines) {
     const m = /^\s*(?:readonly\s+)?([A-Za-z_$][A-Za-z0-9_$]*)\s*\??:/.exec(line);
@@ -1928,6 +2176,7 @@ export function tokenizeRichHighlights(
         segments.push({
           text: `${word}.${member}`,
           kind: "field",
+          gloss: memberLine !== undefined ? buildFieldGloss(member, memberLine) : undefined,
           hoverTarget:
             targetFile && memberLine !== undefined
               ? {
@@ -1952,6 +2201,7 @@ export function tokenizeRichHighlights(
         segments.push({
           text: word,
           kind: "symbol",
+          gloss: buildLocalSymbolGloss(sym),
           hoverTarget: targetFile
             ? {
                 file: targetFile,
@@ -1967,7 +2217,7 @@ export function tokenizeRichHighlights(
         continue;
       }
 
-      // 4. Standalone field/property/identifier in target file
+      // 4. Standalone field/property/identifier in target file (or cross-file CodeGraph symbol)
       if (
         targetFile &&
         fileLines.length > 0 &&
@@ -2006,6 +2256,7 @@ export function tokenizeRichHighlights(
           segments.push({
             text: word,
             kind: "field",
+            gloss: buildFieldGloss(word, foundLine),
             hoverTarget: {
               file: targetFile,
               line: foundLine,
@@ -2018,6 +2269,28 @@ export function tokenizeRichHighlights(
           plainStart = pos;
           continue;
         }
+      }
+
+      // 5. Cross-file CodeGraph symbol mentioned in narration even when current file excerpt isn't loaded yet
+      if (word.length >= 3 && crossFileSymbolMap.has(word)) {
+        const cross = crossFileSymbolMap.get(word)!;
+        const sig = cross.signature ? ` · ${cross.signature.slice(0, 68)}` : "";
+        pushPlainUpTo(pos);
+        segments.push({
+          text: word,
+          kind: "symbol",
+          gloss: `${formatSymbolKindCn(cross.kind)} ${word} · 定义于 ${cross.file}:L${cross.startLine}${sig} · 点击打开定义位置并高亮`,
+          hoverTarget: {
+            file: cross.file,
+            line: cross.startLine,
+            endLine: cross.endLine,
+            term: word,
+            kind: "symbol"
+          }
+        });
+        pos = end;
+        plainStart = pos;
+        continue;
       }
 
       pos = end;

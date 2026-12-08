@@ -175,7 +175,7 @@ function explore(index: number, options: boolean | BuildExplorationOptions = fal
 
 describe("exploration graph", () => {
   it("stays empty with zero domains before the first file discovery", () => {
-    const empty = { nodes: [], edges: [], domains: [], hiddenCandidates: [] };
+    const empty = { nodes: [], edges: [], domains: [], hiddenCandidates: [], excludedCandidates: [] };
     expect(buildExplorationGraph(graph, null)).toEqual(empty);
     expect(buildExplorationGraph(graph, session(0, []))).toEqual(empty);
     expect(explore(-1, true)).toEqual(empty);
@@ -587,5 +587,157 @@ describe("exploration graph", () => {
     expect(phase2.nodes.every((n) => n.steps.every((s) => s >= 2 && s <= 3))).toBe(true);
     expect(phase2.edges.some((e) => e.kind === "trail" && e.from === loader && e.to === narratorCore)).toBe(true);
     expect(phase2.edges.some((e) => e.from === serverEntry || e.to === serverEntry)).toBe(false);
+  });
+
+  it("folds noise-only candidates (tests/, runs/, discardedHypothesis) into excludedCandidates and reveals them when showExcluded is true", () => {
+    const noiseTest = "tests/test_orchestrator.py";
+    const noiseRun = "runs/20261208/capture_entry.py";
+    const discardedCore = "packages/narrator/src/legacy.ts";
+    const visitedTest = "tests/test_core_contract.py";
+
+    const noisyTimeline: TourStep[] = [
+      step(0, {
+        phase: "search",
+        actionKind: "grep",
+        primaryFile: serverEntry,
+        discoveredFiles: [
+          { file: serverEntry, role: "focus" },
+          { file: noiseTest, role: "candidate", reason: "grep hit test fixture" },
+          { file: noiseRun, role: "candidate", reason: "run capture artifact" },
+          { file: discardedCore, role: "candidate", reason: "legacy shim candidate" }
+        ],
+        narrator: {
+          source: "llm",
+          status: "ready",
+          title: "检索核心入口",
+          why: "定位入口并排查无关分支",
+          whatFound: "",
+          discardedHypothesis: `最初怀疑 ${discardedCore} 参与调度，核对后已排除`
+        }
+      }),
+      step(1, {
+        phase: "read",
+        actionKind: "read",
+        primaryFile: visitedTest,
+        targetFiles: [visitedTest],
+        narrator: {
+          source: "llm",
+          status: "ready",
+          title: "精读契约测试",
+          why: "验证边界条件",
+          whatFound: ""
+        }
+      })
+    ];
+
+    const folded = buildExplorationGraph(graph, session(1, noisyTimeline), {
+      showCandidates: true,
+      showExcluded: false
+    });
+
+    expect(folded.nodes.map((n) => n.file)).toEqual([serverEntry, visitedTest]);
+    expect(folded.domains.map((d) => d.id)).toEqual(["apps/server", "tests"]);
+    expect(folded.edges.some((e) => e.to === noiseTest || e.to === noiseRun)).toBe(false);
+    expect(folded.excludedCandidates).toEqual([
+      {
+        file: noiseTest,
+        stepIndex: 0,
+        reason: "grep hit test fixture",
+        moduleId: "tests"
+      },
+      {
+        file: noiseRun,
+        stepIndex: 0,
+        reason: "run capture artifact",
+        moduleId: "runs"
+      },
+      {
+        file: discardedCore,
+        stepIndex: 0,
+        reason: "legacy shim candidate",
+        moduleId: "packages/narrator"
+      }
+    ]);
+
+    const revealed = buildExplorationGraph(graph, session(1, noisyTimeline), {
+      showCandidates: false,
+      showExcluded: true
+    });
+    expect(revealed.excludedCandidates).toEqual(folded.excludedCandidates);
+    expect(revealed.nodes.find((n) => n.file === noiseTest)).toMatchObject({
+      lane: "satellite",
+      excluded: true
+    });
+    expect(revealed.nodes.find((n) => n.file === noiseRun)).toMatchObject({
+      lane: "satellite",
+      excluded: true
+    });
+    expect(revealed.nodes.find((n) => n.file === discardedCore)).toMatchObject({
+      lane: "satellite",
+      excluded: true
+    });
+    expect(revealed.nodes.find((n) => n.file === visitedTest)?.excluded).toBeUndefined();
+    expect(revealed.domains.map((d) => d.id)).toEqual(["apps/server", "tests", "runs", "packages/narrator"]);
+  });
+
+  it("marks parallel-turn trail edges and enriches symbol causal bridge labels", () => {
+    const sharedThought = "Need to inspect both loader and Orchestrator implementation in parallel.";
+    const parallelTimeline: TourStep[] = [
+      step(0, {
+        phase: "read",
+        actionKind: "read",
+        primaryFile: serverEntry,
+        rawReasoning: sharedThought,
+        narrator: {
+          source: "llm",
+          status: "ready",
+          title: "读取入口",
+          why: "起点",
+          whatFound: ""
+        }
+      }),
+      step(1, {
+        phase: "read",
+        actionKind: "read",
+        primaryFile: loader,
+        rawReasoning: sharedThought,
+        toolArgs: { name: "Orchestrator" },
+        narrator: {
+          source: "llm",
+          status: "ready",
+          title: "并行检查加载器",
+          why: "查看配置如何传入 Orchestrator",
+          whatFound: ""
+        }
+      }),
+      step(2, {
+        phase: "read",
+        actionKind: "read",
+        primaryFile: narratorCore,
+        rawReasoning: "Now trace how splitSentences normalizes narrator prompts.",
+        focusRange: { startLine: 37, endLine: 45, symbolName: "splitSentences" },
+        narrator: {
+          source: "llm",
+          status: "ready",
+          title: "精读拆分器",
+          why: "继续沿符号链路往下读",
+          whatFound: ""
+        }
+      })
+    ];
+
+    const res = buildExplorationGraph(graph, session(2, parallelTimeline));
+    const parallelEdge = res.edges.find(
+      (e) => e.kind === "trail" && e.from === serverEntry && e.to === loader
+    )!;
+    expect(parallelEdge.isParallel).toBe(true);
+    expect(parallelEdge.label).toBe("⇄ 并行 · Orchestrator");
+    expect(describeExplorationEdge(parallelEdge, graph).badge).toBe("并行探索 · 第 1→2 步");
+
+    const sequentialSymbolEdge = res.edges.find(
+      (e) => e.kind === "trail" && e.from === loader && e.to === narratorCore
+    )!;
+    expect(sequentialSymbolEdge.isParallel).toBeUndefined();
+    expect(sequentialSymbolEdge.label).toBe("→ splitSentences");
   });
 });

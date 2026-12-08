@@ -156,6 +156,7 @@ export function ConfigDrawer({
   const [narratorBaseUrl, setNarratorBaseUrl] = useState("");
   const [narratorApiKey, setNarratorApiKey] = useState("");
   const [narratorEffort, setNarratorEffort] = useState<ReasoningEffort>("off");
+  const [stepEffort, setStepEffort] = useState<ReasoningEffort | "">("");
 
   const [saving, setSaving] = useState(false);
   const [savedTip, setSavedTip] = useState(false);
@@ -202,6 +203,7 @@ export function ConfigDrawer({
     setNarratorBaseUrl(nextConfig.narrator.baseUrl);
     setNarratorApiKey("");
     setNarratorEffort(nextConfig.narrator.reasoningEffort ?? "off");
+    setStepEffort(nextConfig.narrator.stepReasoningEffort ?? "");
   };
 
   useEffect(() => {
@@ -468,6 +470,7 @@ export function ConfigDrawer({
         narrator: {
           enabled: narratorEnabled,
           language: narratorLang,
+          stepReasoningEffort: stepEffort,
           ...(narratorSource === "acp"
             ? {
                 source: "acp",
@@ -575,7 +578,8 @@ export function ConfigDrawer({
             narratorApiStyle !== (config.narrator.apiStyle ?? "openai-completions"))) ||
         narratorModel !== config.narrator.model ||
         narratorApiKey.trim() !== "" ||
-        narratorEffort !== (config.narrator.reasoningEffort ?? "off"))
+        narratorEffort !== (config.narrator.reasoningEffort ?? "off") ||
+        stepEffort !== (config.narrator.stepReasoningEffort ?? ""))
   );
   isDirtyRef.current = isDirty;
 
@@ -929,6 +933,32 @@ export function ConfigDrawer({
                   onChangeEffort={setNarratorEffort}
                   onFetchModels={() => void handleFetchModels("narrator")}
                 />
+
+                <div className="field-group">
+                  <label className="field-label" htmlFor="narrator-step-effort">
+                    步骤精讲推理档位
+                  </label>
+                  <select
+                    id="narrator-step-effort"
+                    className="select"
+                    value={stepEffort}
+                    disabled={!narratorEnabled}
+                    onChange={(event) =>
+                      setStepEffort(event.target.value as ReasoningEffort | "")
+                    }
+                  >
+                    <option value="">跟随追问档位</option>
+                    <option value="off">off</option>
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="xhigh">xhigh</option>
+                    <option value="max">max</option>
+                  </select>
+                  <p className="field-hint">
+                    步骤卡片可用更快档位降低等待与消耗；对话追问仍使用上方的主推理档位。
+                  </p>
+                </div>
               </div>
             </section>
           )}

@@ -1675,6 +1675,17 @@
   color: var(--accent);
 }
 
+.chat-pin-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.chat-pin-step:disabled {
+  cursor: default;
+  opacity: 1;
+}
+
 .chat-reasoning-fold {
   font-size: 11px;
   color: var(--text-dim);

@@ -136,7 +136,7 @@ export function TrailLayer({
         onLostPointerCapture={onEndPan}
       >
         <defs>
-          {(["dependency", "clue", "trail", "blast"] as const).map((kind) => (
+          {(["dependency", "clue", "trail", "parallel", "blast"] as const).map((kind) => (
             <marker
               key={kind}
               id={`${markerPrefix}-${kind}`}
@@ -221,9 +221,13 @@ export function TrailLayer({
                     ? " is-lit"
                     : " is-dim"
                   : "";
-              const stateClass = `${edge.active ? " is-current" : ""}${edge.activeRelated ? " is-active-dep" : ""}${edge.upcoming ? " is-upcoming" : ""}${edge.reached ? " is-reached" : ""}${edge.isPivot ? " is-pivot" : ""}`;
+              const stateClass = `${edge.active ? " is-current" : ""}${edge.activeRelated ? " is-active-dep" : ""}${edge.upcoming ? " is-upcoming" : ""}${edge.reached ? " is-reached" : ""}${edge.isPivot ? " is-pivot" : ""}${edge.isParallel ? " is-parallel" : ""}`;
               const desc = describeExplorationEdge(edge, graph);
-              const markerKind = edge.isPivot ? "blast" : edge.kind;
+              const markerKind = edge.isPivot
+                ? "blast"
+                : edge.isParallel
+                  ? "parallel"
+                  : edge.kind;
               return (
                 <g key={edge.id} className="exploration-edge-group">
                   <path
@@ -304,7 +308,7 @@ export function TrailLayer({
             const py = activeTrailGeom.midY;
             return (
               <g
-                className="edge-transition-pill"
+                className={`edge-transition-pill${activeTrailWithLabel.isParallel ? " is-parallel" : ""}`}
                 transform={`translate(${px} ${py})`}
                 aria-hidden="true"
               >
@@ -321,11 +325,11 @@ export function TrailLayer({
               hoveredEdge !== null &&
               (hoveredEdge.from === entry.file || hoveredEdge.to === entry.file);
             const isEdgeDim = hoveredEdge !== null && !isEdgeEndpoint;
-            const baseNodeClass = `exploration-node ${entry.kind} is-${entry.lane}${entry.active ? " is-current" : ""}${entry.activeRelated ? " is-step-related" : ""}${entry.upcoming ? " is-upcoming" : ""}${entry.affected ? " is-affected" : ""}${displayedFile === entry.file ? " is-open" : ""}${entry.newlyDiscovered ? " is-new" : ""}${entry.hasPivot ? " has-pivot" : ""}${isEdgeEndpoint ? " is-edge-endpoint" : ""}${isEdgeDim ? " is-edge-dim" : ""}`;
+            const baseNodeClass = `exploration-node ${entry.kind} is-${entry.lane}${entry.excluded ? " is-excluded" : ""}${entry.active ? " is-current" : ""}${entry.activeRelated ? " is-step-related" : ""}${entry.upcoming ? " is-upcoming" : ""}${entry.affected ? " is-affected" : ""}${displayedFile === entry.file ? " is-open" : ""}${entry.newlyDiscovered ? " is-new" : ""}${entry.hasPivot ? " has-pivot" : ""}${isEdgeEndpoint ? " is-edge-endpoint" : ""}${isEdgeDim ? " is-edge-dim" : ""}`;
 
             if (entry.lane === "satellite") {
-              const roleTag = satelliteRoleLabel(entry);
-              const tagW = 30;
+              const roleTag = entry.excluded ? "已排噪" : satelliteRoleLabel(entry);
+              const tagW = entry.excluded ? 40 : 30;
               const titleW = entry.width - 28 - tagW - 6;
               const subText = entry.reason || entry.displaySublabel || entry.moduleId;
               return (
@@ -389,7 +393,7 @@ export function TrailLayer({
                       height={entry.height - 12}
                       rx="1.5"
                       fill={entry.moduleColor}
-                      opacity={entry.kind === "candidate" ? 0.55 : 0.9}
+                      opacity={entry.excluded ? 0.36 : entry.kind === "candidate" ? 0.55 : 0.9}
                     />
                     <circle className="node-indicator" cx="13" cy="16" r="2.5" />
                     <svg x="21" y="4" width={titleW} height="22" overflow="hidden">
@@ -398,7 +402,7 @@ export function TrailLayer({
                       </text>
                     </svg>
                     <g
-                      className={`node-action-tag ${entry.affected || entry.kind === "blast" ? "is-blast" : entry.kind === "dependency" ? "is-deps" : "is-search"}`}
+                      className={`node-action-tag ${entry.excluded ? "is-excluded" : entry.affected || entry.kind === "blast" ? "is-blast" : entry.kind === "dependency" ? "is-deps" : "is-search"}`}
                     >
                       <rect x={entry.width - tagW - 8} y="8" width={tagW} height="15" rx="4" />
                       <text
@@ -681,9 +685,14 @@ export function TrailLayer({
           >
             <div className="edge-tooltip-header">
               <EdgeLegendGlyph kind={hoveredEdge.kind} />
-              <span className={`edge-tooltip-badge is-${hoveredEdge.kind}`}>
+              <span
+                className={`edge-tooltip-badge is-${hoveredEdge.kind}${hoveredEdge.isParallel ? " is-parallel" : ""}`}
+              >
                 {hoveredEdgeInfo.badge}
               </span>
+              {hoveredEdge.isParallel && (
+                <span className="edge-tooltip-parallel-tag">并行</span>
+              )}
             </div>
             <div className="edge-tooltip-direction">{hoveredEdgeInfo.direction}</div>
             {showFullPaths && (
@@ -705,7 +714,7 @@ export function TrailLayer({
           <small>
             {[
               hoveredNode.moduleId,
-              KIND_LABELS[hoveredNode.kind],
+              hoveredNode.excluded ? "已排噪分支" : KIND_LABELS[hoveredNode.kind],
               hoveredNode.summary || hoveredNode.reason,
               hoveredNode.focusedSymbols.length
                 ? `ƒ ${hoveredNode.focusedSymbols.join(", ")}`
