@@ -1,6 +1,32 @@
 import { basename } from "node:path";
-import type { NarratorInput, NarratorNextStepContext, NarratorSymbolRef } from "@thought-tour/narrator";
+import {
+  stripInternalToolNotices,
+  type NarratorInput,
+  type NarratorNextStepContext,
+  type NarratorPriorStepContext,
+  type NarratorSymbolRef
+} from "@thought-tour/narrator";
 import type { CodeGraph, FocusRange, RepoMemoryEntry, SymbolInfo, TourSession, TourStep } from "@thought-tour/shared";
+
+const GENERIC_OUTSIDE_SYMBOLS = new Set([
+  "__init__", "__str__", "__repr__", "__enter__", "__exit__",
+  "run", "get", "set", "put", "pop", "add", "read", "write", "open", "close",
+  "sleep", "init", "main", "start", "stop", "load", "save", "parse", "format",
+  "render", "update", "clear", "reset", "check", "test", "probe", "query"
+]);
+
+const NOISE_FILE_RE =
+  /(?:^|\/)(?:tests?|__tests__|spec|runs|scripts|fixtures|examples|artifacts|tmp|temp)\/|^(?:tests?|runs)\/|(?:^|\/)(?:test_[^/]+|[^/]+(?:_test|\.test|\.spec)\.[^/]+)$/i;
+
+function pickPreferredStepFileForLink(step: TourStep): string | undefined {
+  if (step.actionKind === "grep") {
+    const coreHit = (step.searchHits ?? []).find((h) => h.file && !NOISE_FILE_RE.test(h.file));
+    if (coreHit?.file) return coreHit.file;
+    const coreTarget = step.targetFiles.find((f) => f && !NOISE_FILE_RE.test(f));
+    if (coreTarget) return coreTarget;
+  }
+  return step.primaryFile;
+}
 
 function containsIdentifier(text: string, name: string): boolean {
   if (name.length < 2) return false;
@@ -76,17 +102,18 @@ export function buildNarratorInput({
     const usedSymbolsFromCurrentRange: NarratorSymbolRef[] = [];
     const referencedSymbolsOutsideRange: NarratorSymbolRef[] = [];
     const seenSymKeys = new Set<string>();
-    const pushSymRef = (symbol: SymbolInfo) => {
+    const pushSymRef = (symbol: SymbolInfo, fromAstEdge = false) => {
       const key = `${symbol.name}:${symbol.startLine}`;
       if (seenSymKeys.has(key)) return;
+      const inRange = !focusRange || overlapsRange(symbol, focusRange);
+      if (!inRange && !fromAstEdge && GENERIC_OUTSIDE_SYMBOLS.has(symbol.name)) return;
       seenSymKeys.add(key);
-      const refs =
-        !focusRange || overlapsRange(symbol, focusRange)
-          ? usedSymbolsFromCurrentRange
-          : referencedSymbolsOutsideRange;
+      const refs = inRange ? usedSymbolsFromCurrentRange : referencedSymbolsOutsideRange;
       refs.push(narratorSymbolRef(symbol));
     };
-    for (const symbol of matched) pushSymRef(symbol);
+    if (step.actionKind === "read") {
+      for (const symbol of matched) pushSymRef(symbol);
+    }
 
     let symbolCallEdges: string[] | undefined;
     if (step.primaryFile && next.primaryFile && graph?.symbolEdges?.length) {
@@ -102,10 +129,12 @@ export function buildNarratorInput({
             (edge) =>
               `${edge.sourceSymbol || basename(edge.sourceFile)} -[${edge.kind}]-> ${edge.targetSymbol} (L${edge.line})`
           );
-        for (const edge of astEdges) {
-          if (edge.targetFile !== step.primaryFile) continue;
-          const targetSym = node?.symbols.find((s) => s.name === edge.targetSymbol);
-          if (targetSym) pushSymRef(targetSym);
+        if (step.actionKind === "read") {
+          for (const edge of astEdges) {
+            if (edge.targetFile !== step.primaryFile) continue;
+            const targetSym = node?.symbols.find((s) => s.name === edge.targetSymbol);
+            if (targetSym) pushSymRef(targetSym, true);
+          }
         }
       }
     }
@@ -115,7 +144,7 @@ export function buildNarratorInput({
       actionKind: next.actionKind,
       toolName: next.toolName,
       toolSummary: next.toolSummary,
-      primaryFile: next.primaryFile,
+      primaryFile: pickPreferredStepFileForLink(next),
       focusRange: next.focusRange,
       usedSymbolsFromCurrentRange,
       referencedSymbolsOutsideRange,
@@ -140,6 +169,44 @@ export function buildNarratorInput({
         .map((m) => `[${m.kind}] ${m.claim}`)
     : undefined;
 
+  const prev = step.index > 0 ? session.steps[step.index - 1] : undefined;
+  let priorStep: NarratorPriorStepContext | undefined;
+  if (prev) {
+    const prevNode = prev.primaryFile ? graph?.nodes.find((entry) => entry.id === prev.primaryFile) : undefined;
+    const prevTopFiles: string[] = [];
+    const seenPrevFiles = new Set<string>();
+    const addPrevFile = (file?: string) => {
+      if (!file || seenPrevFiles.has(file) || prevTopFiles.length >= 6) return;
+      seenPrevFiles.add(file);
+      prevTopFiles.push(file);
+    };
+    for (const hit of prev.searchHits ?? []) addPrevFile(hit.file);
+    addPrevFile(prev.primaryFile);
+    for (const file of prev.targetFiles) addPrevFile(file);
+
+    const prevTopSymbols = prevNode
+      ? (prev.focusRange
+          ? prevNode.symbols.filter((sym) => overlapsRange(sym, prev.focusRange!))
+          : prevNode.symbols.filter((sym) => sym.exported)
+        )
+          .slice(0, 4)
+          .map((sym) => sym.name)
+      : undefined;
+
+    priorStep = {
+      stepIndex: prev.index,
+      actionKind: prev.actionKind,
+      toolName: prev.toolName,
+      toolArgs: prev.toolArgs,
+      toolSummary: prev.toolSummary,
+      primaryFile: pickPreferredStepFileForLink(prev),
+      focusRange: prev.focusRange,
+      ...(prevTopFiles.length ? { topFiles: prevTopFiles } : {}),
+      ...(prevTopSymbols?.length ? { topSymbols: prevTopSymbols } : {}),
+      whatFound: stripInternalToolNotices(prev.narrator.whatFound).slice(0, 180) || undefined
+    };
+  }
+
   return {
     ...step,
     task: session.task,
@@ -147,14 +214,16 @@ export function buildNarratorInput({
     graph,
     language,
     definedSymbols,
+    ...(priorStep ? { priorStep } : {}),
     nextStepContext,
     ...(matchingMemories?.length ? { repoMemories: matchingMemories } : {}),
     priorStepSummaries: session.steps.slice(Math.max(0, step.index - 4), step.index).map((entry) => {
-      const found = (
+      const found = stripInternalToolNotices(
         entry.narrator.whatFound ||
         entry.toolOutputPreview?.replace(/\s+/g, " ") ||
         ""
       )
+        .replace(/\s+/g, " ")
         .trim()
         .slice(0, 180);
       const target = entry.primaryFile ? ` (${entry.primaryFile})` : "";

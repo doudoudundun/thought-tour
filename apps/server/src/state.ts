@@ -44,32 +44,34 @@ import {
   type AgentSessionWatcher,
   type DshEndpoint
 } from "@thought-tour/trace-ingest";
-import type {
-  AcpAgentPreset,
-  AcpPermissionMode,
-  AcpTransportKind,
-  ActorExecutionOverride,
-  AgentSourceId,
-  ChatChannel,
-  ChatMessage,
-  ChatToolTrace,
-  ClientsStatus,
-  CodeGraph,
-  DissectionSkillSummary,
-  DshProviderPreset,
-  DualModelConfig,
-  LlmCallTelemetry,
-  ModelApiStyle,
-  RemoteModelListResponse,
-  RepoMemoryEntry,
-  ServerWsEvent,
-  SessionDossier,
-  SessionForkOrigin,
-  TourSession,
-  TourSourceKind,
-  TourStep,
-  WorkbenchStateResponse,
-  WorkspaceFilesResponse
+import {
+  pruneNoiseSteps,
+  type AcpAgentPreset,
+  type AcpPermissionMode,
+  type AcpTransportKind,
+  type ActorExecutionOverride,
+  type AgentSourceId,
+  type ChatChannel,
+  type ChatMessage,
+  type ChatToolTrace,
+  type ClientsStatus,
+  type CodeGraph,
+  type DissectionSkillSummary,
+  type DshProviderPreset,
+  type DualModelConfig,
+  type LlmCallTelemetry,
+  type ModelApiStyle,
+  type RemoteModelListResponse,
+  type RepoMemoryEntry,
+  type ServerWsEvent,
+  type SessionDossier,
+  type SessionForkOrigin,
+  type StepNoiseReason,
+  type TourSession,
+  type TourSourceKind,
+  type TourStep,
+  type WorkbenchStateResponse,
+  type WorkspaceFilesResponse
 } from "@thought-tour/shared";
 import { ChatStreamBuffer, type ChatDelta } from "./chat-stream.js";
 import {
@@ -702,15 +704,45 @@ export class WorkbenchState {
       session.liveFollow = false;
       session.activeSkillId ||= DEFAULT_DISSECTION_SKILL_ID;
       const selected = Number.isFinite(session.activeStepIndex) ? Math.trunc(session.activeStepIndex) : 0;
-      session.activeStepIndex = session.steps.length ? Math.min(session.steps.length - 1, Math.max(0, selected)) : -1;
+      const pruned = pruneNoiseSteps(session.steps);
+      let sessionMutated = false;
+      if (pruned.removedCount > 0) {
+        session.steps = pruned.steps;
+        session.filteredNoiseCount = (session.filteredNoiseCount ?? 0) + pruned.removedCount;
+        const breakdown: Partial<Record<StepNoiseReason, number>> = {
+          ...(session.filteredNoiseBreakdown ?? {})
+        };
+        for (const reason of ["loop-repeat", "hallucination", "empty-spin"] as const) {
+          if (pruned.removedByReason[reason] > 0) {
+            breakdown[reason] = (breakdown[reason] ?? 0) + pruned.removedByReason[reason];
+          }
+        }
+        session.filteredNoiseBreakdown = breakdown;
+        const mapped =
+          selected >= 0 && selected < pruned.indexMap.length ? pruned.indexMap[selected] : selected;
+        session.activeStepIndex = session.steps.length
+          ? Math.min(session.steps.length - 1, Math.max(0, mapped))
+          : -1;
+        sessionMutated = true;
+      } else {
+        session.activeStepIndex = session.steps.length ? Math.min(session.steps.length - 1, Math.max(0, selected)) : -1;
+      }
       this.session = session;
       this.telemetryTracker.restore(session.telemetry);
       this.deletedSessionId = undefined;
-      this.lastDossierStepCount = session.dossier?.source === "llm" ? session.dossier.stepCount : 0;
+      this.lastDossierStepCount =
+        !sessionMutated && session.dossier?.source === "llm" ? session.dossier.stepCount : 0;
       await this.replaceGraph(graph);
       if (session.steps.length > 0) {
+        for (const step of session.steps) {
+          if (sessionMutated ? step.narrator.source === "heuristic" : this.isStaleHeuristicNote(step.narrator)) {
+            step.narrator = this.narrator.narrateInstant(this.narratorInput(session, step));
+            sessionMutated = true;
+          }
+        }
+        if (sessionMutated) this.scheduleSessionSave();
         const input = this.dossierInput(session);
-        if (!session.dossier) {
+        if (!session.dossier || pruned.removedCount > 0) {
           session.dossier = this.narrator.analyzeSessionInstant(input);
         } else if (
           !session.dossier.subGoals ||
@@ -773,6 +805,8 @@ export class WorkbenchState {
       actorModel?: string;
       dshLogPath?: string;
       forkOrigin?: SessionForkOrigin;
+      filteredNoiseCount?: number;
+      filteredNoiseBreakdown?: Partial<Record<StepNoiseReason, number>>;
     },
     steps: TourStep[] = [],
     importedPrompts: string[] = []
@@ -786,13 +820,14 @@ export class WorkbenchState {
   private createSession(
     options: Pick<
       TourSession,
-      "title" | "task" | "repoRoot" | "sourceKind" | "agentSource" | "status" | "actorModel" | "dshLogPath" | "forkOrigin"
+      "title" | "task" | "repoRoot" | "sourceKind" | "agentSource" | "status" | "actorModel" | "dshLogPath" | "forkOrigin" | "filteredNoiseCount" | "filteredNoiseBreakdown"
     >,
     steps: TourStep[] = [],
     importedPrompts: string[] = []
   ): TourSession {
     this.acpSessionPool.disposeAll();
     this.sessionActorOverride = undefined;
+    const acpNarrator = this.config.narrator.enabled ? this.resolveAcpEndpoint("narrator") : null;
     const now = new Date().toISOString();
     const session: TourSession = {
       ...options,
@@ -806,7 +841,9 @@ export class WorkbenchState {
       dossier: undefined,
       actorMessages: [],
       narratorMessages: [],
-      narratorModel: this.config.narrator.enabled ? this.config.narrator.model || undefined : undefined
+      narratorModel: this.config.narrator.enabled
+        ? (acpNarrator ? acpNarrator.model || `ACP:${acpNarrator.agentId ?? acpNarrator.command}` : this.config.narrator.model || undefined)
+        : undefined
     };
     this.session = session;
     this.telemetryTracker.reset();
@@ -1111,6 +1148,17 @@ export class WorkbenchState {
     }
   }
 
+  recordFilteredNoise(session: TourSession, reason: StepNoiseReason): void {
+    if (this.session !== session) return;
+    session.filteredNoiseCount = (session.filteredNoiseCount ?? 0) + 1;
+    session.filteredNoiseBreakdown = {
+      ...(session.filteredNoiseBreakdown ?? {}),
+      [reason]: (session.filteredNoiseBreakdown?.[reason] ?? 0) + 1
+    };
+    session.updatedAt = new Date().toISOString();
+    this.scheduleSessionSave();
+  }
+
   addStep(session: TourSession, input: TourStep, publish = true): void {
     if (this.session !== session) return;
     const step = { ...input, index: session.steps.length };
@@ -1208,12 +1256,31 @@ export class WorkbenchState {
     });
   }
 
+  private isStaleHeuristicNote(note: TourStep["narrator"]): boolean {
+    if (note.source !== "heuristic") return false;
+    const hay = [note.title, note.why, note.whatFound, ...(note.pitfalls ?? [])].join("\n");
+    return (
+      hay.includes("[Loop Guard:") ||
+      hay.includes("读入并提取上下文：") ||
+      hay.includes("静态工作区依赖图已截断") ||
+      hay.includes("扫描目录定位入口结构") ||
+      hay.includes("全库检索关键符号与调用点") ||
+      /(?:working memory checkpoint|the task is vague|let me look at|let's read|let's check)/i.test(hay)
+    );
+  }
+
+  private hasConfiguredNarratorTarget(): boolean {
+    return (
+      this.config.narrator.enabled &&
+      (Boolean(this.config.narrator.model?.trim()) || Boolean(this.resolveAcpEndpoint("narrator")))
+    );
+  }
+
   private canQueueStep(session: TourSession, index: number): boolean {
     return (
       !this.closing &&
       !this.archiving &&
-      this.config.narrator.enabled &&
-      Boolean(this.config.narrator.model) &&
+      this.hasConfiguredNarratorTarget() &&
       session.steps[index]?.narrator.source === "heuristic"
     );
   }

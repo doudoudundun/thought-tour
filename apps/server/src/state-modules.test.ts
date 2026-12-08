@@ -1049,4 +1049,204 @@ rl.on("close", () => process.exit(0));
     expect(withCustomCmd.hasApiKey).toBe(true);
     expect(withCustomCmd.maskedApiKey).toBe("CLI Ready");
   });
+
+  it("handles image/file attachments on chat endpoints, auto-reads workspace files, and blocks .env paths with 403", async () => {
+    const root = await mkdtemp(join(import.meta.dirname, ".state-att-fx-"));
+    tempRoots.push(root);
+    const repoRoot = join(root, "repo");
+    const webDist = join(root, "web");
+    const dshHome = join(root, "dsh");
+    await Promise.all([
+      mkdir(join(repoRoot, "src"), { recursive: true }),
+      mkdir(webDist, { recursive: true }),
+      mkdir(dshHome, { recursive: true })
+    ]);
+    await writeFile(join(repoRoot, "src", "entry.ts"), "export const boot = () => 'ready';\n", "utf8");
+    await writeFile(join(repoRoot, ".env"), "SECRET_TOKEN=super-secret-value\n", "utf8");
+    await writeFile(join(webDist, "index.html"), "<!doctype html><main>Ok</main>", "utf8");
+
+    const srv = await startServer({
+      port: 0,
+      configPath: join(root, "config/config.json"),
+      dshHome,
+      webDist
+    });
+    const pngUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    try {
+      const scanRes = await fetch(srv.url + "/api/workspace/scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repoRoot })
+      });
+      expect(scanRes.status).toBe(200);
+
+      const secretRes = await fetch(srv.url + "/api/chat/narrator", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: "read env",
+          attachments: [{ id: "att-sec", kind: "file", name: ".env", relPath: ".env" }]
+        })
+      });
+      expect(secretRes.status).toBe(403);
+
+      const narratorRes = await fetch(srv.url + "/api/chat/narrator", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: "",
+          attachments: [
+            { id: "att-img", kind: "image", name: "screen.png", mimeType: "image/png", dataUrl: pngUrl },
+            { id: "att-ws", kind: "file", name: "entry.ts", relPath: "src/entry.ts" }
+          ]
+        })
+      });
+      expect(narratorRes.status).toBe(200);
+      const narratorJson = (await narratorRes.json()) as { userMessage: ChatMessage; assistantMessage: ChatMessage };
+      expect(narratorJson.userMessage.attachments).toHaveLength(2);
+      expect(narratorJson.userMessage.attachments?.[0]).toMatchObject({ kind: "image", name: "screen.png", dataUrl: pngUrl });
+      expect(narratorJson.userMessage.attachments?.[1]).toMatchObject({
+        kind: "file",
+        relPath: "src/entry.ts"
+      });
+      expect(narratorJson.userMessage.attachments?.[1]?.textContent).toContain("boot");
+
+      const actorRes = await fetch(srv.url + "/api/chat/actor", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: "",
+          mode: "local-guided",
+          attachments: [{ id: "att-ws2", kind: "file", name: "entry.ts", relPath: "src/entry.ts" }]
+        })
+      });
+      expect(actorRes.status).toBe(202);
+      const actorJson = (await actorRes.json()) as { userMessage: ChatMessage };
+      expect(actorJson.userMessage.attachments).toHaveLength(1);
+      expect(actorJson.userMessage.attachments?.[0]?.relPath).toBe("src/entry.ts");
+
+      // Wait briefly so background local-guided actor task finishes before srv.close()
+      for (let i = 0; i < 30; i++) {
+        await new Promise((r) => setTimeout(r, 50));
+        const st = (await (await fetch(srv.url + "/api/state")).json()) as WorkbenchStateResponse;
+        if (st.session?.status !== "running") break;
+      }
+
+      const indexRes = await fetch(srv.url + "/");
+      expect(indexRes.status).toBe(200);
+      expect(indexRes.headers.get("cache-control")).toBe("no-store");
+      expect(indexRes.headers.get("content-type")).toContain("text/html");
+
+      const missingAssetRes = await fetch(srv.url + "/assets/DshDrawer-stale123.js");
+      expect(missingAssetRes.status).toBe(404);
+      expect(missingAssetRes.headers.get("content-type")).toContain("application/json");
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("queues LLM step narration for ACP narrators with empty model and upgrades stale heuristic steps on load", async () => {
+    const dir = await mkdtemp(join(import.meta.dirname, ".state-acp-narrator-"));
+    tempRoots.push(dir);
+    const repo = join(dir, "repo");
+    const sessionsDir = join(dir, "sessions");
+    await mkdir(join(repo, "src"), { recursive: true });
+    await mkdir(sessionsDir, { recursive: true });
+    await writeFile(join(repo, "src/entry.ts"), "/** Boot entry */\nexport function boot() { return runCore(); }\n");
+
+    const sessionId = "acp-saved-01";
+    await writeFile(
+      join(sessionsDir, `${sessionId}.json`),
+      JSON.stringify({
+        id: sessionId,
+        title: "ACP saved session",
+        task: "Understand entry",
+        sourceKind: "open-cot-api",
+        repoRoot: repo,
+        status: "completed",
+        activeStepIndex: 0,
+        liveFollow: false,
+        createdAt: "2026-12-08T00:00:00Z",
+        updatedAt: "2026-12-08T00:00:00Z",
+        steps: [
+          {
+            id: "step:0",
+            index: 0,
+            timestamp: "2026-12-08T00:00:00Z",
+            phase: "read",
+            actionKind: "read",
+            toolName: "read_file",
+            toolArgs: { path: "src/entry.ts", limit: 20 },
+            toolSummary: "read_file src/entry.ts",
+            toolOutputPreview: "1: /** Boot entry */\n2: export function boot() { return runCore(); }",
+            rawReasoning: "The task is vague — the user's message is a working memory checkpoint and instructions.",
+            targetFiles: ["src/entry.ts"],
+            primaryFile: "src/entry.ts",
+            focusRange: { startLine: 1, endLine: 2, symbolName: "boot" },
+            blastRadiusFiles: [],
+            narrator: {
+              source: "heuristic",
+              status: "ready",
+              title: "步骤 1：精读 src/entry.ts",
+              why: "The task is vague — the user's message is a working memory checkpoint and instructions.",
+              whatFound: "读入并提取上下文：1: /** Boot entry */",
+              pitfalls: ["静态工作区依赖图已截断，下游影响文件数可能不完整。"]
+            }
+          }
+        ]
+      })
+    );
+
+    const srv = await startServer({
+      port: 0,
+      repoRoot: repo,
+      configPath: join(dir, "config.json"),
+      dshHome: join(dir, "dsh"),
+      sessionsDir
+    });
+    try {
+      const cfgRes = await fetch(srv.url + "/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          narrator: {
+            source: "acp",
+            acpAgentId: "custom",
+            acpCommand: "fake-acp-cli",
+            model: "",
+            enabled: true,
+            language: "zh"
+          }
+        })
+      });
+      expect(cfgRes.status).toBe(200);
+
+      const narratedSteps: number[] = [];
+      vi.spyOn(srv.state.narrator, "narrateWithLlm").mockImplementation(async (note) => {
+        narratedSteps.push(note.stepIndex);
+        return {
+          ...srv.state.narrator.narrateInstant(note),
+          source: "llm",
+          model: "acp-cli",
+          title: "读 entry.ts：boot 入口调用 runCore"
+        };
+      });
+
+      const loadRes = await fetch(`${srv.url}/api/sessions/${sessionId}/load`, { method: "POST" });
+      expect(loadRes.status).toBe(200);
+      const loaded = (await loadRes.json()) as { session: { steps: Array<{ narrator: { why: string; whatFound: string; pitfalls?: string[] } }> } };
+      // Stale heuristic step was upgraded immediately on load
+      expect(loaded.session.steps[0].narrator.why).not.toContain("working memory checkpoint");
+      expect(loaded.session.steps[0].narrator.whatFound).not.toContain("读入并提取上下文");
+      expect(loaded.session.steps[0].narrator.whatFound).toContain("boot");
+      expect(loaded.session.steps[0].narrator.pitfalls).toBeUndefined();
+
+      // ACP narrator with empty model automatically queued and executed LLM narration
+      await vi.waitFor(() => expect(narratedSteps).toEqual([0]));
+      await vi.waitFor(() => expect(srv.state.session?.steps[0]?.narrator.source).toBe("llm"));
+    } finally {
+      vi.restoreAllMocks();
+      await srv.close();
+    }
+  });
 });

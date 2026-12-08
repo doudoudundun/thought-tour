@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { existsSync } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
@@ -12,9 +13,13 @@ import {
 } from "@thought-tour/trace-ingest";
 import {
   buildSessionOtelTrace,
+  classifyStepNoise,
+  pruneNoiseSteps,
   type AcpPermissionMode,
   type ActorExecutionOverride,
   type AgentSourceId,
+  type ChatAttachment,
+  type ChatAttachmentSource,
   type ChatMessage,
   type CodeGraph,
   type FileContentResponse,
@@ -47,6 +52,13 @@ function resolveDefaultWebDist(): string {
 }
 
 const BODY_LIMIT = 64 * 1024;
+const CHAT_BODY_LIMIT = 16 * 1024 * 1024;
+const MAX_CHAT_ATTACHMENTS = 8;
+const MAX_IMAGE_DATA_URL_BYTES = 6 * 1024 * 1024;
+const MAX_ATTACHMENT_TEXT_CHARS = 60_000;
+const MAX_STORED_ATTACHMENT_TEXT_CHARS = 1_500;
+const IMAGE_DATA_URL_RE = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i;
+const ATTACHMENT_SOURCES = new Set<ChatAttachmentSource>(["upload", "paste", "drop", "workspace", "left-pane", "vscode"]);
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
   ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
@@ -131,6 +143,157 @@ function relativeRepositoryPath(value: unknown): string | undefined {
   const sensitive = /^(?:\.(?:git|dsh|claude|codex|gemini|ssh|aws|gnupg)|\.env(?:\..*)?|\.?credentials(?:\..*)?|\.?secrets?(?:\.ya?ml|\.json|\.toml)?|id_(?:rsa|ed25519|ecdsa|dsa)(?:\..*)?|.*\.(?:pem|key|p12|pfx))$/i;
   if (value.split("/").some((part) => !part || part === "." || part === ".." || sensitive.test(part))) return;
   return value;
+}
+
+function sensitiveName(name: string): boolean {
+  const base = basename(name.trim());
+  const sensitive = /^(?:\.(?:git|dsh|claude|codex|gemini|ssh|aws|gnupg)|\.env(?:\..*)?|\.?credentials(?:\..*)?|\.?secrets?(?:\.ya?ml|\.json|\.toml)?|id_(?:rsa|ed25519|ecdsa|dsa)(?:\..*)?|.*\.(?:pem|key|p12|pfx))$/i;
+  return sensitive.test(base);
+}
+
+async function parseChatAttachments(
+  raw: unknown,
+  repoRoot: string,
+  redact: (text: string) => string
+): Promise<ChatAttachment[]> {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) throw new InputError("Invalid attachments: expected array");
+  if (raw.length > MAX_CHAT_ATTACHMENTS) {
+    throw new InputError(`Too many attachments (maximum ${MAX_CHAT_ATTACHMENTS})`);
+  }
+  const attachments: ChatAttachment[] = [];
+  for (const entry of raw) {
+    const item = dataObject(entry);
+    const kind = item.kind;
+    if (kind !== "image" && kind !== "file") {
+      throw new InputError("Invalid attachment kind");
+    }
+    const name = requiredText(item.name, "attachment name", 260);
+    if (/[\\/\x00-\x1f]/.test(name) || sensitiveName(name)) {
+      throw new InputError("Attachment path or filename is not allowed", 403);
+    }
+    const id = optionalText(item.id, "attachment id", 120) ?? `att-${randomUUID().slice(0, 8)}`;
+    const sourceRaw = item.source;
+    let source: ChatAttachmentSource | undefined;
+    if (sourceRaw !== undefined) {
+      if (typeof sourceRaw !== "string" || !ATTACHMENT_SOURCES.has(sourceRaw as ChatAttachmentSource)) {
+        throw new InputError("Invalid attachment source");
+      }
+      source = sourceRaw as ChatAttachmentSource;
+    }
+    const size = optionalInteger(item.size, "attachment size", 0, 20 * 1024 * 1024);
+
+    let cleanRelPath: string | undefined;
+    if (item.relPath !== undefined) {
+      cleanRelPath = relativeRepositoryPath(item.relPath);
+      if (!cleanRelPath) {
+        throw new InputError("File is outside allowed workspace paths", 403);
+      }
+    }
+
+    if (kind === "image") {
+      if (typeof item.dataUrl !== "string" || item.dataUrl.length > MAX_IMAGE_DATA_URL_BYTES) {
+        throw new InputError("Invalid or oversized image attachment");
+      }
+      const match = IMAGE_DATA_URL_RE.exec(item.dataUrl.trim());
+      if (!match) {
+        throw new InputError("Unsupported image attachment format");
+      }
+      const mimeType = match[1].toLowerCase();
+      const base64Body = match[2].replace(/\s+/g, "");
+      const canonicalDataUrl = `data:${mimeType};base64,${base64Body}`;
+      attachments.push({
+        id,
+        kind: "image",
+        name,
+        mimeType,
+        size: size ?? Math.floor((base64Body.length * 3) / 4),
+        dataUrl: canonicalDataUrl,
+        ...(cleanRelPath ? { relPath: cleanRelPath } : {}),
+        ...(source ? { source } : {})
+      });
+      continue;
+    }
+
+    const startLine = optionalInteger(item.startLine, "attachment startLine", 1);
+    const endLine = optionalInteger(item.endLine, "attachment endLine", 1);
+    if (startLine !== undefined && endLine !== undefined && endLine < startLine) {
+      throw new InputError("Invalid attachment line range");
+    }
+
+    let rawText: string | undefined;
+    if (item.textContent !== undefined) {
+      if (typeof item.textContent !== "string" || item.textContent.includes("\0")) {
+        throw new InputError("Invalid attachment textContent");
+      }
+      rawText = item.textContent;
+    } else if (cleanRelPath) {
+      try {
+        const loaded = await readRepositoryText(repoRoot, cleanRelPath);
+        const lines = loaded.content.split(/\r?\n/);
+        if (startLine !== undefined || endLine !== undefined) {
+          const from = Math.max(1, startLine ?? 1);
+          const to = Math.min(lines.length, Math.max(from, endLine ?? lines.length));
+          rawText = lines.slice(from - 1, to).join("\n");
+        } else {
+          rawText = loaded.content;
+        }
+      } catch (error) {
+        if (error instanceof RepositoryPathError) {
+          throw new InputError("File is outside allowed workspace paths", 403);
+        }
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (code === "ENOENT") {
+          throw new InputError(`Attached file not found: ${cleanRelPath}`, 404);
+        }
+        throw new InputError(`Unable to read attached file: ${cleanRelPath}`, 400);
+      }
+    }
+
+    const truncatedInput = rawText !== undefined && rawText.length > MAX_ATTACHMENT_TEXT_CHARS;
+    const redactedText = rawText !== undefined ? redact(rawText.slice(0, MAX_ATTACHMENT_TEXT_CHARS)) : undefined;
+    const mimeType =
+      typeof item.mimeType === "string" && item.mimeType.trim()
+        ? item.mimeType.trim().slice(0, 120)
+        : "text/plain";
+    attachments.push({
+      id,
+      kind: "file",
+      name,
+      mimeType,
+      size: size ?? (redactedText !== undefined ? Buffer.byteLength(redactedText, "utf8") : 0),
+      ...(cleanRelPath ? { relPath: cleanRelPath } : {}),
+      ...(startLine !== undefined ? { startLine } : {}),
+      ...(endLine !== undefined ? { endLine } : {}),
+      ...(redactedText !== undefined ? { textContent: redactedText } : {}),
+      ...(truncatedInput ? { truncated: true } : {}),
+      ...(source ? { source } : {})
+    });
+  }
+  return attachments;
+}
+
+function compactAttachmentsForMessage(attachments: readonly ChatAttachment[]): ChatAttachment[] | undefined {
+  if (!attachments.length) return undefined;
+  return attachments.map((att) => {
+    if (att.kind === "image" || !att.textContent || att.textContent.length <= MAX_STORED_ATTACHMENT_TEXT_CHARS) {
+      return att;
+    }
+    return {
+      ...att,
+      textContent: att.textContent.slice(0, MAX_STORED_ATTACHMENT_TEXT_CHARS),
+      truncated: true
+    };
+  });
+}
+
+function summarizeAttachmentsFallbackTask(attachments: readonly ChatAttachment[], channel: "actor" | "narrator"): string {
+  const hasImage = attachments.some((a) => a.kind === "image");
+  const hasFile = attachments.some((a) => a.kind === "file");
+  const target = hasImage && hasFile ? "图片和文件上下文" : hasImage ? "图片" : "文件上下文";
+  return channel === "actor"
+    ? `请结合我附带的${target}完成代码探索与分析。`
+    : `请结合我附带的${target}进行拆解与解答。`;
 }
 
 const REASONING_EFFORTS = new Set<ReasoningEffort>(["off", "low", "medium", "high", "xhigh", "max"]);
@@ -309,12 +472,24 @@ async function serveWeb(pathname: string, root: string, res: ServerResponse, sta
   if (urlPath.includes("\0") || urlPath.includes("\\")) throw new InputError("Invalid URL path");
   const requested = resolve(canonical, "." + urlPath);
   if (requested !== canonical && !inside(canonical, requested)) throw new InputError("Forbidden path", 403);
-  for (const candidate of [requested, resolve(canonical, "index.html")]) {
-    const path = await realpath(candidate).catch(() => "");
-    if (!path || !inside(canonical, path) || !(await stat(path).catch(() => null))?.isFile()) continue;
-    const type = Object.hasOwn(MIME, extname(path)) ? MIME[extname(path)] : "application/octet-stream";
-    const content = await readFile(path);
-    res.writeHead(200, { "Content-Type": type, "X-Content-Type-Options": "nosniff" });
+  const isAssetRequest = urlPath.startsWith("/assets/") || Boolean(extname(urlPath));
+  const candidates = isAssetRequest ? [requested] : [requested, resolve(canonical, "index.html")];
+  for (const candidate of candidates) {
+    const filePath = await realpath(candidate).catch(() => "");
+    if (!filePath || !inside(canonical, filePath) || !(await stat(filePath).catch(() => null))?.isFile()) continue;
+    const type = Object.hasOwn(MIME, extname(filePath)) ? MIME[extname(filePath)] : "application/octet-stream";
+    const cacheControl =
+      basename(filePath) === "index.html" || type.startsWith("text/html")
+        ? "no-store"
+        : urlPath.startsWith("/assets/")
+          ? "public, max-age=31536000, immutable"
+          : "no-cache";
+    const content = await readFile(filePath);
+    res.writeHead(200, {
+      "Content-Type": type,
+      "Cache-Control": cacheControl,
+      "X-Content-Type-Options": "nosniff"
+    });
     res.end(type.includes("charset") || type === "image/svg+xml" ? state.redact(content.toString("utf8")) : content);
     return true;
   }
@@ -629,11 +804,18 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         const sourceKind = agent === "dsh"
           ? (liveWatch ? "dsh-live" : "dsh-replay")
           : (liveWatch ? "agent-live" : "agent-replay");
+        const prunedImport = pruneNoiseSteps(steps);
         const session = await state.newSession({
           title: meta.title, task: userPrompts[0] || meta.title, repoRoot: importGraph?.repoRoot ?? meta.cwd,
           sourceKind, agentSource: agent, status: liveWatch ? "watching" : "completed",
-          actorModel: meta.model, dshLogPath: logPath
-        }, steps, userPrompts);
+          actorModel: meta.model, dshLogPath: logPath,
+          ...(prunedImport.removedCount > 0
+            ? {
+                filteredNoiseCount: prunedImport.removedCount,
+                filteredNoiseBreakdown: prunedImport.removedByReason
+              }
+            : {})
+        }, prunedImport.steps, userPrompts);
         let importedAssistant: ChatMessage | undefined;
         function refreshImportedRun(triggerDossier: boolean) {
           if (!session.steps.length) return;
@@ -657,8 +839,21 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
                 if (state.session !== session || state.watcher !== watcher) return;
                 await state.refreshProviders();
                 if (state.session !== session || state.watcher !== watcher) return;
-                state.addStepsBatch(session, added);
-                refreshImportedRun(false);
+                const cleanAdded: TourStep[] = [];
+                const rollingHistory = [...session.steps];
+                for (const item of added) {
+                  const noise = classifyStepNoise(item, rollingHistory);
+                  if (noise) {
+                    state.recordFilteredNoise(session, noise.reason);
+                    continue;
+                  }
+                  rollingHistory.push(item);
+                  cleanAdded.push(item);
+                }
+                if (cleanAdded.length > 0) {
+                  state.addStepsBatch(session, cleanAdded);
+                  refreshImportedRun(false);
+                }
               }).catch(() => undefined);
             }
           });
@@ -683,6 +878,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       forkPrefixSteps?: readonly TourStep[];
       forkGuidance?: string;
       repoMemoryContext?: string;
+      attachments?: readonly ChatAttachment[];
     }): void {
       const { session, task, graph, endpoint, acpEndpoint, assistantMessage } = params;
       const controller = new AbortController();
@@ -697,11 +893,17 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         priorMessages: params.priorMessages,
         priorExploredSummary: params.priorExploredSummary,
         stepOffset: session.steps.length,
+        ...(params.attachments?.length ? { attachments: params.attachments } : {}),
         ...(params.repoMemoryContext ? { repoMemoryContext: params.repoMemoryContext } : {}),
         ...(params.forkPrefixSteps !== undefined ? { forkPrefixSteps: params.forkPrefixSteps } : {}),
         ...(params.forkGuidance !== undefined ? { forkGuidance: params.forkGuidance } : {}),
         onStep: (step: TourStep) => {
           if (controller.signal.aborted || state.session !== session) return;
+          const noise = classifyStepNoise(step, session.steps);
+          if (noise) {
+            state.recordFilteredNoise(session, noise.reason);
+            return;
+          }
           turnSteps.push(step);
           state.addStep(session, step);
         }
@@ -917,9 +1119,17 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       const ticket = ++taskTicket;
       startingTask = true;
       try {
-        const body = await readJson(req);
         const isChat = path === "/api/chat/actor";
-        const task = isChat ? requiredText(body.message, "message", 8_000) : requiredText(body.task, "task", 12_000);
+        const body = await readJson(req, isChat ? CHAT_BODY_LIMIT : BODY_LIMIT);
+        const rawMessage = isChat
+          ? (optionalText(body.message, "message", 8_000) ?? "")
+          : requiredText(body.task, "task", 12_000);
+        const attachments = isChat ? await parseChatAttachments(body.attachments, graph.repoRoot, state.redact) : [];
+        if (isChat && !rawMessage && !attachments.length) {
+          throw new InputError("Invalid message");
+        }
+        const task = rawMessage || summarizeAttachmentsFallbackTask(attachments, "actor");
+        const storedAttachments = compactAttachmentsForMessage(attachments);
         const reset = !isChat || optionalBoolean(body.reset, "reset");
         const mode = body.mode === undefined ? "auto" : body.mode;
         if (mode !== "auto" && mode !== "open-cot-api" && mode !== "local-guided" && mode !== "acp-agent") {
@@ -947,7 +1157,8 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           ? (acpEndpoint.model || `${acpEndpoint.agentId ?? "acp"}:${acpEndpoint.command}`)
           : endpoint?.model;
         const session = priorSession ?? await state.newSession({
-          title: task.split(/\r?\n/, 1)[0].slice(0, 120), task, repoRoot: graph.repoRoot,
+          title: (rawMessage || `[附件: ${attachments.map((a) => a.name).join(", ")}]`).split(/\r?\n/, 1)[0].slice(0, 120),
+          task, repoRoot: graph.repoRoot,
           sourceKind, status: "running", actorModel
         });
         if (closing || ticket !== taskTicket) {
@@ -955,12 +1166,22 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           throw new InputError("Task start was cancelled", 409);
         }
         const priorMessages = session.actorMessages?.filter(({ status }) => status !== "pending" && status !== "error")
-          .slice(-10).map(({ role, content }) => ({ role, content }));
+          .slice(-10).map((msg) => ({
+            role: msg.role,
+            content: msg.attachments?.length
+              ? `[附件: ${msg.attachments.map((a) => a.name).join(", ")}]\n${msg.content}`.trim()
+              : msg.content
+          }));
         const priorExploredSummary = priorExploration(session);
         const repoMemoryContext = endpoint || acpEndpoint ? await state.promptRepoMemoryContext(task) : "";
         if (closing || ticket !== taskTicket) throw new InputError("Task start was cancelled", 409);
         if (priorSession) state.startActorTurn(session, task, sourceKind, actorModel);
-        const userMessage = state.appendChatMessage(session, { channel: "actor", role: "user", content: task });
+        const userMessage = state.appendChatMessage(session, {
+          channel: "actor",
+          role: "user",
+          content: rawMessage,
+          ...(storedAttachments ? { attachments: storedAttachments } : {})
+        });
         const assistantMessage = state.appendChatMessage(session, {
           channel: "actor", role: "assistant", content: "", status: "pending", model: actorModel
         });
@@ -975,7 +1196,8 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           maxSteps,
           priorMessages,
           priorExploredSummary,
-          repoMemoryContext
+          repoMemoryContext,
+          attachments
         });
         return;
       } finally {
@@ -1104,16 +1326,22 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       return json(200, { dossier: session.dossier ?? null, activeSkillId: session.activeSkillId });
     }
     if (method === "POST" && path === "/api/chat/narrator") {
-      const body = await readJson(req);
+      const body = await readJson(req, CHAT_BODY_LIMIT);
       await Promise.all([state.refreshProviders(true), state.refreshSkills()]);
       if (workspaceBusy) throw new InputError("A workspace operation is already in progress", 409);
-      const question = requiredText(body.message, "message", 8_000);
+      const rawMessage = optionalText(body.message, "message", 8_000) ?? "";
       const skillId = body.skillId === undefined ? undefined : state.validateSkillId(body.skillId);
       const stepIndex = optionalInteger(body.stepIndex, "stepIndex", -1);
       const focusLine = optionalInteger(body.focusLine, "focusLine", 1);
       const relPath = body.relPath === undefined ? undefined : requiredText(body.relPath, "relPath");
       const graph = state.graph;
       if (!graph) throw new InputError("Select a workspace first", 409);
+      const attachments = await parseChatAttachments(body.attachments, graph.repoRoot, state.redact);
+      if (!rawMessage && !attachments.length) {
+        throw new InputError("Invalid message");
+      }
+      const question = rawMessage || summarizeAttachmentsFallbackTask(attachments, "narrator");
+      const storedAttachments = compactAttachmentsForMessage(attachments);
       const current = state.session?.repoRoot === graph.repoRoot ? state.session : undefined;
       const idleStep = stepIndex === 0 && !current?.steps.length;
       if (stepIndex !== undefined && stepIndex >= 0 && !idleStep && !current?.steps[stepIndex]) {
@@ -1128,7 +1356,13 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       const signal = state.narratorChatAbort.signal;
       const history = session.narratorMessages?.slice();
       const messageContext = { skillId: skill.id, contextStepIndex: activeStep?.index, contextFile: contextPath };
-      const userMessage = state.appendChatMessage(session, { ...messageContext, channel: "narrator", role: "user", content: question });
+      const userMessage = state.appendChatMessage(session, {
+        ...messageContext,
+        channel: "narrator",
+        role: "user",
+        content: rawMessage,
+        ...(storedAttachments ? { attachments: storedAttachments } : {})
+      });
       const pending = state.appendChatMessage(session, { ...messageContext, channel: "narrator", role: "assistant", content: "", status: "pending" });
       const [config, currentFile] = await Promise.all([
         state.narratorConfig(session),
@@ -1153,6 +1387,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       });
       const reply = await state.narrator.chat({
         ...context,
+        ...(attachments.length ? { attachments } : {}),
         graph,
         readFileLines: async (fileRelPath, startLine, endLine) => {
           try {
