@@ -660,6 +660,7 @@ export function buildSidebarShellHtml(initialState: unknown): string {
           '<div class="toolbar-compact">' +
             '<span class="status-inline ' + dotCls + '"><i class="dot" aria-hidden="true"></i>' + statusText + '</span>' +
             '<div class="utility-actions">' +
+              '<button type="button" class="quiet-btn" data-action="sendToNarrator" title="将左侧当前文件/选区/图片放入右侧拆解对话">放入拆解</button>' +
               '<button type="button" class="quiet-btn" data-action="importLogs" title="导入本地 Agent 日志">导入</button>' +
               '<button type="button" class="quiet-btn" data-action="openConfig" title="模型与资源配置">配置</button>' +
               (state.connected ? '<button type="button" class="quiet-btn' + liveCls + '" data-action="toggleLiveFollow" title="切换 Live 跟随">' + liveText + '</button>' : '') +
@@ -672,6 +673,7 @@ export function buildSidebarShellHtml(initialState: unknown): string {
           '<div class="utility-row">' +
             '<span class="status-inline ' + dotCls + '"><i class="dot" aria-hidden="true"></i>' + statusText + '</span>' +
             '<div class="utility-actions">' +
+              '<button type="button" class="quiet-btn" data-action="sendToNarrator" title="将左侧当前文件/选区/图片放入右侧拆解对话">放入拆解</button>' +
               '<button type="button" class="quiet-btn" data-action="importLogs">导入日志</button>' +
               '<button type="button" class="quiet-btn" data-action="openConfig">模型配置</button>' +
               (state.connected ? '<button type="button" class="quiet-btn' + liveCls + '" data-action="toggleLiveFollow">' + liveText + '</button>' : '') +

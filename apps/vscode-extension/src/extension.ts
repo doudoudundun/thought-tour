@@ -1,14 +1,19 @@
-import { realpath } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { readFile, realpath, stat } from "node:fs/promises";
+import * as path from "node:path";
 import * as vscode from "vscode";
-import type { TourStep } from "@thought-tour/shared";
+import type { ChatAttachment, ChatAttachmentSource, TourStep } from "@thought-tour/shared";
 import { EditorSyncController, repositoryRelative } from "./editor-sync";
 import { LocalServer, localEndpoint } from "./local-server";
 import { GuideWebviewProvider } from "./sidebar-webview";
 import {
   WorkbenchPanel,
   type AskSelection,
+  type AttachFilesMessage,
+  type CaptureLeftRequest,
   type HoverTarget,
   type OpenFile,
+  type PickAttachmentsRequest,
   type WorkbenchInboundMessage
 } from "./workbench";
 import {
@@ -19,10 +24,54 @@ import {
 
 let deactivateExtension: (() => void) | undefined;
 
+const MAX_EXTENSION_IMAGE_BYTES = 4 * 1024 * 1024;
+const MAX_EXTENSION_TEXT_BYTES = 160 * 1024;
+const MAX_EXTENSION_TEXT_CHARS = 60_000;
+const SECRET_SEGMENT_RE =
+  /^(?:\.(?:git|dsh|claude|codex|gemini|ssh|aws|gnupg)|\.env(?:\..*)?|\.?credentials(?:\..*)?|\.?secrets?(?:\.ya?ml|\.json|\.toml)?|id_(?:rsa|ed25519|ecdsa|dsa)(?:\..*)?|.*\.(?:pem|key|p12|pfx))$/i;
+const IMAGE_EXT_MIME: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif"
+};
+const BINARY_EXT_RE =
+  /\.(?:exe|dll|so|dylib|bin|pdf|zip|tar|gz|tgz|bz2|xz|7z|rar|woff2?|ttf|otf|eot|mp3|wav|ogg|mp4|mov|avi|mkv|webm|sqlite3?|db|class|jar|pyc|pyo|o|obj|a|lib|ico|icns|bmp|tiff?)$/i;
+
+function isSensitiveFsPath(fsPath: string): boolean {
+  return fsPath.split(/[/\\]/).some((part) => Boolean(part) && SECRET_SEGMENT_RE.test(part));
+}
+
 export function activate(context: vscode.ExtensionContext): void {
   let disposed = false;
   let clientState: SessionClientState = { session: null };
   let workbenchOperation: Promise<void> = Promise.resolve();
+  let lastLeftEditor: vscode.TextEditor | undefined =
+    vscode.window.activeTextEditor?.document.uri.scheme === "file"
+      ? vscode.window.activeTextEditor
+      : undefined;
+  let lastLeftUri: vscode.Uri | undefined = lastLeftEditor?.document.uri;
+
+  const updateTrackedLeftTab = () => {
+    const activeInput = vscode.window.tabGroups.activeTabGroup?.activeTab?.input;
+    if (activeInput instanceof vscode.TabInputText || activeInput instanceof vscode.TabInputCustom) {
+      if (activeInput.uri.scheme === "file") {
+        lastLeftUri = activeInput.uri;
+      }
+    }
+  };
+  updateTrackedLeftTab();
+
+  const activeEditorTracker = vscode.window.onDidChangeActiveTextEditor((editor) => {
+    if (editor?.document.uri.scheme === "file") {
+      lastLeftEditor = editor;
+      lastLeftUri = editor.document.uri;
+    }
+  });
+  const tabTracker = vscode.window.tabGroups.onDidChangeTabs(() => {
+    updateTrackedLeftTab();
+  });
 
   const output = vscode.window.createOutputChannel("ThoughtTour");
   const localServer = new LocalServer(output);
@@ -58,6 +107,12 @@ export function activate(context: vscode.ExtensionContext): void {
     },
     () => {
       updateUi(false);
+    },
+    (request: CaptureLeftRequest) => {
+      void sendToNarrator(request.target);
+    },
+    (request: PickAttachmentsRequest) => {
+      void handlePickAttachments(request);
     }
   );
 
@@ -129,12 +184,224 @@ export function activate(context: vscode.ExtensionContext): void {
         void editorSync.revealFile(step.primaryFile, line, endLine, undefined, msg.term);
       }
     } else if (msg.type === "openWorkbench") void showWorkbench();
+    else if (msg.type === "sendToNarrator") void sendToNarrator("narrator");
     else if (msg.type === "importLogs") void showWorkbench(vscode.window.activeTextEditor, false, "import");
     else if (msg.type === "openConfig") void showWorkbench(vscode.window.activeTextEditor, false, "config");
     else if (msg.type === "toggleLiveFollow") {
       wsClient.send({ type: "nav.liveFollow", liveFollow: !(session?.liveFollow ?? true) });
     }
   });
+
+  function resolveActiveLeftTarget(): { uri: vscode.Uri; editor?: vscode.TextEditor } | null {
+    const activeEditor = vscode.window.activeTextEditor;
+    if (activeEditor?.document.uri.scheme === "file") {
+      return { uri: activeEditor.document.uri, editor: activeEditor };
+    }
+
+    const activeInput = vscode.window.tabGroups.activeTabGroup?.activeTab?.input;
+    if (activeInput instanceof vscode.TabInputText || activeInput instanceof vscode.TabInputCustom) {
+      if (activeInput.uri.scheme === "file") {
+        const matched = vscode.window.visibleTextEditors.find(
+          (ed) => ed.document.uri.toString() === activeInput.uri.toString()
+        );
+        return { uri: activeInput.uri, editor: matched };
+      }
+    }
+
+    if (lastLeftEditor && !lastLeftEditor.document.isClosed && lastLeftEditor.document.uri.scheme === "file") {
+      return { uri: lastLeftEditor.document.uri, editor: lastLeftEditor };
+    }
+
+    if (lastLeftUri?.scheme === "file") {
+      const matched = vscode.window.visibleTextEditors.find(
+        (ed) => ed.document.uri.toString() === lastLeftUri!.toString()
+      );
+      return { uri: lastLeftUri, editor: matched };
+    }
+
+    const visible = vscode.window.visibleTextEditors.find((ed) => ed.document.uri.scheme === "file");
+    return visible ? { uri: visible.document.uri, editor: visible } : null;
+  }
+
+  async function readResourceAsAttachment(
+    uri: vscode.Uri,
+    root: string | undefined,
+    source: ChatAttachmentSource,
+    editor?: vscode.TextEditor
+  ): Promise<ChatAttachment> {
+    if (uri.scheme !== "file") {
+      throw new Error("仅支持将本地文件或图片放入对话附件。");
+    }
+    const fsPath = uri.fsPath;
+    const name = path.basename(fsPath);
+    if (isSensitiveFsPath(fsPath)) {
+      throw new Error(`出于安全策略，禁止附加敏感文件：${name}`);
+    }
+
+    const [canonicalRoot, canonicalFile] = await Promise.all([
+      root ? realpath(root).catch(() => undefined) : Promise.resolve(undefined),
+      realpath(fsPath).catch(() => undefined)
+    ]);
+    const relPath = canonicalRoot && canonicalFile ? repositoryRelative(canonicalRoot, canonicalFile) : undefined;
+    const ext = path.extname(fsPath).toLowerCase();
+    const imageMime = IMAGE_EXT_MIME[ext];
+
+    if (imageMime) {
+      const info = await stat(fsPath);
+      if (info.size > MAX_EXTENSION_IMAGE_BYTES) {
+        throw new Error(`图片过大（超过 4MB 限制）：${name}`);
+      }
+      const bytes = await readFile(fsPath);
+      return {
+        id: `att-${randomUUID().slice(0, 8)}`,
+        kind: "image",
+        name,
+        mimeType: imageMime,
+        size: info.size,
+        dataUrl: `data:${imageMime};base64,${bytes.toString("base64")}`,
+        ...(relPath ? { relPath } : {}),
+        source
+      };
+    }
+
+    if (BINARY_EXT_RE.test(ext)) {
+      throw new Error(`暂不支持将二进制文件作为文本附件：${name}`);
+    }
+
+    let rawText = "";
+    let startLine: number | undefined;
+    let endLine: number | undefined;
+    if (editor && editor.document.uri.toString() === uri.toString()) {
+      if (!editor.selection.isEmpty) {
+        startLine = editor.selection.start.line + 1;
+        endLine = editor.selection.end.line + (editor.selection.end.character === 0 ? 0 : 1);
+        rawText = editor.document.getText(editor.selection);
+      } else {
+        rawText = editor.document.getText();
+      }
+    } else {
+      const info = await stat(fsPath);
+      const buf = await readFile(fsPath);
+      rawText = buf.subarray(0, MAX_EXTENSION_TEXT_BYTES).toString("utf8");
+      if (rawText.includes("\0")) {
+        throw new Error(`已跳过二进制文件：${name}`);
+      }
+      if (info.size > MAX_EXTENSION_TEXT_BYTES) {
+        rawText = rawText.slice(0, MAX_EXTENSION_TEXT_CHARS);
+      }
+    }
+
+    const truncated = rawText.length > MAX_EXTENSION_TEXT_CHARS;
+    const textContent = rawText.slice(0, MAX_EXTENSION_TEXT_CHARS);
+    return {
+      id: `att-${randomUUID().slice(0, 8)}`,
+      kind: "file",
+      name,
+      mimeType: "text/plain",
+      size: Buffer.byteLength(rawText, "utf8"),
+      ...(relPath ? { relPath } : {}),
+      ...(startLine !== undefined ? { startLine, endLine } : {}),
+      textContent,
+      ...(truncated ? { truncated: true } : {}),
+      source
+    };
+  }
+
+  function workspaceRootForUri(uri: vscode.Uri | undefined, fallbackEditor?: vscode.TextEditor): string | undefined {
+    const uriFolder = uri ? vscode.workspace.getWorkspaceFolder(uri) : undefined;
+    if (uriFolder?.uri.scheme === "file") return uriFolder.uri.fsPath;
+    return workspaceRootFor(fallbackEditor, false);
+  }
+
+  async function sendToNarrator(
+    target: "narrator" | "actor",
+    resourceUri?: vscode.Uri,
+    selectedUris?: vscode.Uri[]
+  ): Promise<void> {
+    const uriList =
+      Array.isArray(selectedUris) && selectedUris.length > 0
+        ? selectedUris
+        : resourceUri
+          ? [resourceUri]
+          : [];
+    const tracked = uriList.length ? null : resolveActiveLeftTarget();
+    const finalTargets: Array<{ uri: vscode.Uri; editor?: vscode.TextEditor }> = uriList.length
+      ? uriList.map((uri) => ({
+          uri,
+          editor: vscode.window.visibleTextEditors.find((ed) => ed.document.uri.toString() === uri.toString())
+        }))
+      : tracked
+        ? [tracked]
+        : [];
+
+    if (!finalTargets.length) {
+      void vscode.window.showWarningMessage("请先在左侧打开或选中一个本地代码文件或图片。");
+      return;
+    }
+
+    const rootHint = workspaceRootForUri(finalTargets[0].uri, finalTargets[0].editor);
+    const warnings: string[] = [];
+    const attachments: ChatAttachment[] = [];
+    for (const item of finalTargets.slice(0, 8)) {
+      try {
+        attachments.push(await readResourceAsAttachment(item.uri, rootHint ?? currentRoot(), "vscode", item.editor));
+      } catch (error) {
+        warnings.push(error instanceof Error ? error.message : String(error));
+      }
+    }
+    if (!attachments.length) {
+      void vscode.window.showWarningMessage(warnings[0] || "未能读取左侧选中的文件。");
+      return;
+    }
+    if (warnings.length) {
+      void vscode.window.showWarningMessage(warnings[0]);
+    }
+
+    const message: AttachFilesMessage = {
+      type: "thought-tour:attach-files",
+      target,
+      attachments,
+      openChat: true
+    };
+    await showWorkbench(finalTargets[0].editor, false, undefined, message, rootHint);
+  }
+
+  async function handlePickAttachments(request: PickAttachmentsRequest): Promise<void> {
+    const rootHint = currentRoot() ?? workspaceRootFor(resolveActiveLeftTarget()?.editor, false);
+    const defaultUri = rootHint ? vscode.Uri.file(rootHint) : undefined;
+    const picked = await vscode.window.showOpenDialog({
+      canSelectFiles: true,
+      canSelectFolders: false,
+      canSelectMany: true,
+      defaultUri,
+      openLabel: request.kind === "image" ? "添加图片" : "添加到对话",
+      ...(request.kind === "image"
+        ? { filters: { 图片文件: ["png", "jpg", "jpeg", "webp", "gif"] } }
+        : {})
+    });
+    if (!picked?.length || disposed) return;
+
+    const warnings: string[] = [];
+    const attachments: ChatAttachment[] = [];
+    for (const uri of picked.slice(0, 8)) {
+      try {
+        attachments.push(await readResourceAsAttachment(uri, rootHint, "upload"));
+      } catch (error) {
+        warnings.push(error instanceof Error ? error.message : String(error));
+      }
+    }
+    if (warnings.length) {
+      void vscode.window.showWarningMessage(warnings[0]);
+    }
+    if (attachments.length) {
+      workbench.postMessage({
+        type: "thought-tour:attach-files",
+        target: request.target,
+        attachments,
+        openChat: false
+      });
+    }
+  }
 
   function workspaceRootFor(editor: vscode.TextEditor | undefined, ask: boolean): string | undefined {
     const activeFolder = editor && vscode.workspace.getWorkspaceFolder(editor.document.uri);
@@ -149,9 +416,11 @@ export function activate(context: vscode.ExtensionContext): void {
   function showWorkbench(
     editor = vscode.window.activeTextEditor,
     ask = false,
-    drawer?: "import" | "config"
+    drawer?: "import" | "config",
+    outboundOverride?: WorkbenchInboundMessage,
+    preferredRoot?: string
   ): Promise<void> {
-    const activeRoot = workspaceRootFor(editor, ask);
+    const activeRoot = preferredRoot ?? workspaceRootFor(editor, ask);
     const selection =
       ask && editor?.document.uri.scheme === "file" && !editor.selection.isEmpty
         ? {
@@ -179,8 +448,8 @@ export function activate(context: vscode.ExtensionContext): void {
         );
         if (disposed) return;
 
-        let outbound: WorkbenchInboundMessage | undefined;
-        if (selection) {
+        let outbound: WorkbenchInboundMessage | undefined = outboundOverride;
+        if (!outbound && selection) {
           const [canonicalRoot, canonicalFile] = await Promise.all([
             root && realpath(root).catch(() => undefined),
             realpath(selection.file).catch(() => undefined)
@@ -195,7 +464,7 @@ export function activate(context: vscode.ExtensionContext): void {
             selectedText: selection.selectedText
           };
           outbound = askPayload;
-        } else if (drawer) {
+        } else if (!outbound && drawer) {
           outbound = { type: "thought-tour:open-drawer", drawer };
         }
 
@@ -260,12 +529,17 @@ export function activate(context: vscode.ExtensionContext): void {
     output,
     editorSync,
     statusBar,
+    activeEditorTracker,
+    tabTracker,
     vscode.window.registerWebviewViewProvider("thoughtTour.guideView", provider, {
       webviewOptions: { retainContextWhenHidden: true }
     }),
     vscode.commands.registerCommand("thoughtTour.connect", () => wsClient.connect(localEndpoint().wsUrl, true)),
     vscode.commands.registerCommand("thoughtTour.disconnect", () => wsClient.disconnect(true)),
     vscode.commands.registerCommand("thoughtTour.openWorkbench", () => showWorkbench()),
+    vscode.commands.registerCommand("thoughtTour.sendToNarrator", (uri?: vscode.Uri, uris?: vscode.Uri[]) =>
+      sendToNarrator("narrator", uri, uris)
+    ),
     vscode.commands.registerCommand("thoughtTour.importLogs", () =>
       showWorkbench(vscode.window.activeTextEditor, false, "import")
     ),

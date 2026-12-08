@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import * as vscode from "vscode";
+import type { ChatAttachment } from "@thought-tour/shared";
 import type { LocalEndpoint } from "./local-server";
 
 type Theme = "light" | "dark";
@@ -21,7 +22,23 @@ export type AskSelection = {
   selectedText: string;
   prompt?: string;
 };
-export type WorkbenchInboundMessage = AskSelection | OpenDrawer;
+export type AttachFilesMessage = {
+  type: "thought-tour:attach-files";
+  target: "narrator" | "actor";
+  attachments: ChatAttachment[];
+  prompt?: string;
+  openChat?: boolean;
+};
+export type CaptureLeftRequest = {
+  type: "thought-tour:capture-left";
+  target: "narrator" | "actor";
+};
+export type PickAttachmentsRequest = {
+  type: "thought-tour:pick-attachments";
+  target: "narrator" | "actor";
+  kind: "image" | "file" | "any";
+};
+export type WorkbenchInboundMessage = AskSelection | AttachFilesMessage | OpenDrawer;
 
 function themeKind(theme = vscode.window.activeColorTheme): Theme {
   return theme.kind === vscode.ColorThemeKind.Light || theme.kind === vscode.ColorThemeKind.HighContrastLight
@@ -92,6 +109,8 @@ function shell(httpBase: string, theme: Theme): string {
         data.type === 'thought-tour:ready'
         || data.type === 'thought-tour:open-file'
         || data.type === 'thought-tour:hover-target'
+        || data.type === 'thought-tour:capture-left'
+        || data.type === 'thought-tour:pick-attachments'
       )) {
         if (data.type === 'thought-tour:ready') {
           pushTheme(inferDomTheme());
@@ -103,6 +122,7 @@ function shell(httpBase: string, theme: Theme): string {
     if ((source === null || source === window || source === window.parent || from === window.origin)
         && (data.type === 'thought-tour:theme'
           || data.type === 'thought-tour:ask-selection'
+          || data.type === 'thought-tour:attach-files'
           || data.type === 'thought-tour:open-drawer')) {
       if (data.type === 'thought-tour:theme') {
         const nextTheme = data.theme === 'light' || data.theme === 'dark' ? data.theme : inferDomTheme();
@@ -142,7 +162,9 @@ export class WorkbenchPanel implements vscode.Disposable {
   constructor(
     private readonly openFile: (message: OpenFile) => void,
     private readonly onHoverTarget?: (message: HoverTarget) => void,
-    private readonly onOpenChange?: (isOpen: boolean) => void
+    private readonly onOpenChange?: (isOpen: boolean) => void,
+    private readonly onCaptureLeft?: (message: CaptureLeftRequest) => void,
+    private readonly onPickAttachments?: (message: PickAttachmentsRequest) => void
   ) {
     this.themeListener = vscode.window.onDidChangeActiveColorTheme((theme) => this.postTheme(themeKind(theme)));
   }
@@ -189,6 +211,18 @@ export class WorkbenchPanel implements vscode.Disposable {
           this.openFile(received);
         } else if (received?.type === "thought-tour:hover-target") {
           this.onHoverTarget?.(received);
+        } else if (received?.type === "thought-tour:capture-left") {
+          this.onCaptureLeft?.({
+            type: "thought-tour:capture-left",
+            target: received.target === "actor" ? "actor" : "narrator"
+          });
+        } else if (received?.type === "thought-tour:pick-attachments") {
+          const kind = received.kind === "image" || received.kind === "file" ? received.kind : "any";
+          this.onPickAttachments?.({
+            type: "thought-tour:pick-attachments",
+            target: received.target === "actor" ? "actor" : "narrator",
+            kind
+          });
         }
       });
     } else {
@@ -197,6 +231,14 @@ export class WorkbenchPanel implements vscode.Disposable {
 
     if (reload) this.panel.webview.html = shell(endpoint.httpBase, themeKind());
     else this.flush();
+  }
+
+  postMessage(message: WorkbenchInboundMessage): void {
+    if (this.ready && this.panel) {
+      void this.panel.webview.postMessage(message);
+    } else {
+      this.pending.push(message);
+    }
   }
 
   private postTheme(theme = themeKind()): void {

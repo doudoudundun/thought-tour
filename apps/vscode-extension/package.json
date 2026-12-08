@@ -34,6 +34,11 @@
         "title": "ThoughtTour: 问拆解助手这段代码 (Ask Narrator)"
       },
       {
+        "command": "thoughtTour.sendToNarrator",
+        "title": "ThoughtTour: 放入右侧拆解对话 (Send to Narrator)",
+        "icon": "$(paperclip)"
+      },
+      {
         "command": "thoughtTour.connect",
         "title": "ThoughtTour: 连接工作台 (Connect)"
       },
@@ -55,10 +60,29 @@
       }
     ],
     "menus": {
+      "editor/title": [
+        {
+          "command": "thoughtTour.sendToNarrator",
+          "when": "resourceScheme == file",
+          "group": "navigation@90"
+        }
+      ],
       "editor/context": [
         {
           "command": "thoughtTour.askSelection",
           "when": "editorHasSelection",
+          "group": "navigation@50"
+        },
+        {
+          "command": "thoughtTour.sendToNarrator",
+          "when": "resourceScheme == file",
+          "group": "navigation@51"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "thoughtTour.sendToNarrator",
+          "when": "!explorerResourceIsFolder && resourceScheme == file",
           "group": "navigation@50"
         }
       ]
