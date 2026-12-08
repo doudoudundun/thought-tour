@@ -579,6 +579,22 @@ describe("read-only repository tools", () => {
     expect(matches.searchHits?.map(({ line }) => line)).toEqual([1, 2, 1]);
     expect((await observeTool("find_symbol", { name: "load", path: "nested", limit: 1 }, graph)).searchHits)
       .toMatchObject([{ file: "nested/index.ts", line: 2 }]);
+
+    // Core definitions must win primaryFile over tests/ files even when tests/ has more matching symbols.
+    await mkdir(join(repo, "tests"), { recursive: true });
+    await writeFile(
+      join(repo, "tests", "test_loader.ts"),
+      [
+        "export class TestLoadA {}",
+        "export class TestLoadB {}",
+        "export class TestLoadC {}"
+      ].join("\n")
+    );
+    const graphWithTests = await scanCodeGraph(repo);
+    const obsWithTests = await observeTool("find_symbol", { name: "load" }, graphWithTests);
+    const stepWithTests = makeStep(graphWithTests, 1, obsWithTests, { name: "find_symbol", args: { name: "load" } });
+    expect(stepWithTests.primaryFile).toBe("loader.ts");
+    expect(stepWithTests.targetFiles[0]).toBe("loader.ts");
   });
 
   it("supports get_repo_overview, read_symbol, and find_references with path guards", async () => {

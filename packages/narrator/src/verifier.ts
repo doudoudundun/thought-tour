@@ -400,6 +400,7 @@ export function verifyNarratorNote(
     note.title,
     note.why,
     note.whatFound,
+    ...(note.codeExplanation ?? []),
     note.nextStepUsage,
     note.focusHint,
     note.architectureNote,

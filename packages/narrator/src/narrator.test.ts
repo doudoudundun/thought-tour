@@ -179,6 +179,60 @@ describe("narrator", () => {
     expect(localRead.whatFound).toContain("load_request (L45)");
     expect(localRead.whatFound).toContain("TracePerf CLI 入口");
     expect(localRead.whatFound).toContain("Orchestrator");
+
+    const bridgedRead = generateHeuristicNarratorNote({
+      ...input,
+      stepIndex: 5,
+      phase: "read",
+      actionKind: "read",
+      toolName: "read_file",
+      primaryFile: "traceperf.py",
+      focusRange: { startLine: 1, endLine: 120, symbolName: "load_request" },
+      toolOutputPreview: "93: def cmd_skill(args):\n94:     from traceperf.orchestrator import Orchestrator, BatchOrchestrator",
+      nextStepContext: {
+        stepIndex: 6,
+        actionKind: "grep",
+        toolName: "find_symbol",
+        toolArgs: { name: "Orchestrator" },
+        toolSummary: "Find symbol Orchestrator",
+        primaryFile: "traceperf/orchestrator.py",
+        targetFileLineCount: 1230,
+        isParallelWithCurrent: true,
+        bridgeClues: ["L94: from traceperf.orchestrator import Orchestrator, BatchOrchestrator"],
+        usedSymbolsFromCurrentRange: [],
+        referencedSymbolsOutsideRange: []
+      }
+    });
+    expect(bridgedRead.whatFound).toContain("L94: from traceperf.orchestrator import Orchestrator");
+    expect(bridgedRead.nextStepUsage).toContain("1230 行");
+    expect(bridgedRead.nextStepUsage).toContain("#7");
+    expect(bridgedRead.nextStepUsage).toContain("并行");
+
+    // Meta-prompt boilerplate discardedHypothesis is stripped while real technical exclusions are kept.
+    const metaParsed = parseNarratorJson(
+      JSON.stringify({
+        title: "读 traceperf.py",
+        discardedHypothesis: "已排除“需提交代码修复或改动方案”的假设，确认本阶段聚焦只读梳理。"
+      }),
+      bridgedRead
+    );
+    expect(metaParsed.discardedHypothesis).toBeUndefined();
+    const realParsed = parseNarratorJson(
+      JSON.stringify({
+        title: "搜 Orchestrator",
+        discardedHypothesis: "排除了 tests/ 下 7 个 Test*/_FakeOrchestrator 测试与替身类。",
+        codeExplanation: [
+          "L261–294（算两版性能差值）：取出前两个待对比版本并计算帧耗时变化。",
+          "L329–383（历史基线复用）：命中旧基线时跳过重复真机采集。"
+        ]
+      }),
+      bridgedRead
+    );
+    expect(realParsed.discardedHypothesis).toContain("tests/");
+    expect(realParsed.codeExplanation).toHaveLength(2);
+    expect(
+      parseNarratorJson(JSON.stringify({ title: "目录扫描", codeExplanation: [] }), realParsed).codeExplanation
+    ).toBeUndefined();
   });
 
   it.each(["openai-completions", "openai-responses"] as const)(

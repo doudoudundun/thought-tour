@@ -1832,7 +1832,7 @@ export async function probeAcpAgentModels(options: AcpProbeModelsOptions): Promi
 }
 
 export async function runAcpTextPrompt(options: AcpTextPromptOptions): Promise<AcpTextPromptResult> {
-  const timeoutMs = options.timeoutMs ?? 90_000;
+  const timeoutMs = options.timeoutMs ?? 150_000;
   const startedAt = performance.now();
   const realRepoRoot = await realpath(options.cwd);
   const { command, args, transport } = await resolveAcpCommandConfig(options);

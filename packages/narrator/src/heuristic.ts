@@ -18,6 +18,14 @@ export interface NarratorSymbolRef {
   exported: boolean;
 }
 
+export interface NarratorRelatedSymbolDef {
+  name: string;
+  kind: SymbolKind;
+  file: string;
+  startLine: number;
+  signature?: string;
+}
+
 export interface NarratorPriorStepContext {
   stepIndex: number;
   actionKind: StepActionKind;
@@ -29,18 +37,25 @@ export interface NarratorPriorStepContext {
   topFiles?: string[];
   topSymbols?: string[];
   whatFound?: string;
+  discardedHypothesis?: string;
+  isParallelWithCurrent?: boolean;
 }
 
 export interface NarratorNextStepContext {
   stepIndex: number;
   actionKind: StepActionKind;
   toolName?: string;
+  toolArgs?: Record<string, unknown>;
   toolSummary: string;
   primaryFile?: string;
   focusRange?: FocusRange;
   usedSymbolsFromCurrentRange: NarratorSymbolRef[];
   referencedSymbolsOutsideRange: NarratorSymbolRef[];
   symbolCallEdges?: string[];
+  bridgeClues?: string[];
+  isParallelWithCurrent?: boolean;
+  nextReasoningHint?: string;
+  targetFileLineCount?: number;
   previewExcerpt?: string;
 }
 
@@ -71,6 +86,7 @@ export interface NarratorInput {
   assistantText?: string;
   targetFiles: string[];
   primaryFile?: string;
+  primaryFileLineCount?: number;
   focusRange?: FocusRange;
   searchHits?: SearchHit[];
   discoveredFiles?: DiscoveredFileSignal[];
@@ -82,6 +98,7 @@ export interface NarratorInput {
   dossier?: NarratorDossierContext;
   language?: "zh" | "en";
   definedSymbols?: NarratorSymbolRef[];
+  relatedSymbolDefs?: NarratorRelatedSymbolDef[];
   nextStepContext?: NarratorNextStepContext;
   repoMemories?: string[];
 }
@@ -91,7 +108,31 @@ const CHECKPOINT_RE = /\[Working Memory Checkpoint[^\]]*\]\s*/g;
 const BUDGET_NOTICE_RE = /\[Budget Notice:[^\]]*\]\s*/g;
 
 const META_REASONING_RE =
-  /(?:working memory checkpoint|the task is vague|system-style instruction|user'?s message is|user'?s prompt is|do not repeat this exact query|loop guard|read-only tools|cached identical|avoid repeating errors|folded \d+ earlier items)/i;
+  /(?:working memory checkpoint|the task is vague|system-style instruction|user'?s message is|user'?s prompt is|do not repeat this exact query|loop guard|read-only tools|cached identical|avoid repeating errors|folded \d+ earlier items|no explicit user question|produce a summary of architecture)/i;
+
+const META_DISCARDED_ONLY_RE =
+  /(?:只读探索|只读梳理|代码修复|改动方案|提交代码|不转向代码改动|无明确用户问题|working memory checkpoint|the task is vague|read-only tools|system-style instruction)/i;
+
+const REAL_CODE_EVIDENCE_RE =
+  /(?:[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,6}\b|(?:tests?|runs|scripts|fixtures|examples|artifacts|tmp|mocks?)\/|\b[A-Z][a-z]+[A-Z][A-Za-z0-9_]*\b|\b_[A-Za-z][A-Za-z0-9_]{2,}\b|\b[a-z]+_[a-z][a-z0-9_]*\b)/;
+
+/** Strip meta-checkpoint / tool-notice chatter and keep concrete technical reasoning lines. */
+export function cleanReasoningText(raw?: string, maxLen = 400): string | undefined {
+  if (!raw) return undefined;
+  const kept = splitSentences(raw).filter(
+    (s) => !META_REASONING_RE.test(s) && !GENERIC_EN_FILLER_RE.test(s)
+  );
+  if (!kept.length) return undefined;
+  return clip(kept.join(" "), maxLen);
+}
+
+/** Detect non-technical meta-prompt boilerplate masquerading as a discarded code hypothesis. */
+export function isMetaOnlyDiscardedHypothesis(text?: string): boolean {
+  const clean = text?.trim();
+  if (!clean) return true;
+  if (!META_DISCARDED_ONLY_RE.test(clean)) return false;
+  return !REAL_CODE_EVIDENCE_RE.test(clean);
+}
 
 const GENERIC_EN_FILLER_RE =
   /^(?:let me|let's|i'?ll|first,?\s*let me|now let'?s|next,?\s*let me)\s+(?:look at|check|see|inspect|read|explore|understand|get|list)\s+(?:the\s+)?(?:repo(?:sitory)?\s+overview|core\s+modules?\s+list|modules?|files?|code|structure|directory|this|it)\b[^a-z0-9_/.-]*$/i;
@@ -655,7 +696,7 @@ function summarizeReadCode(
   cleanPreview: string,
   graph: CodeGraph | null | undefined,
   nextStepContext?: NarratorNextStepContext
-): { titleSuffix: string; whatFound: string } {
+): { titleSuffix: string; whatFound: string; codeExplanation?: string[] } {
   const fileLabel = primaryFile ? basename(primaryFile) : "目标文件";
   const rangeText = focusRange ? `L${focusRange.startLine}–${focusRange.endLine}` : "当前片段";
   const insights = extractCodeExcerptInsights(cleanPreview, definedSymbols, graph);
@@ -690,7 +731,9 @@ function summarizeReadCode(
     points.push(`关键实现逻辑：${clip(insights.meaningfulLine, 88)}`);
   }
 
-  if (nextStepContext?.primaryFile && nextStepContext.primaryFile !== primaryFile) {
+  if (nextStepContext?.bridgeClues?.length) {
+    points.push(`关键接线：${clip(nextStepContext.bridgeClues[0], 110)}`);
+  } else if (nextStepContext?.primaryFile && nextStepContext.primaryFile !== primaryFile) {
     const used = nextStepContext.usedSymbolsFromCurrentRange.slice(0, 2).map((s) => s.name).join("、");
     points.push(
       used
@@ -699,7 +742,26 @@ function summarizeReadCode(
     );
   }
 
-  return { titleSuffix, whatFound: points.join("；") };
+  const codeExplanation: string[] = [];
+  if (insights.symbols.length > 0) {
+    for (const sym of insights.symbols.slice(0, 3)) {
+      const loc = sym.line ? `L${sym.line}` : rangeText;
+      codeExplanation.push(
+        `${loc} 定义了${symbolKindLabel(sym.kind)} ${sym.name}${insights.docstring && sym.name === topSym ? `（${insights.docstring}）` : ""}，是当前片段的核心逻辑入口。`
+      );
+    }
+  }
+  if (insights.keyCalls.length > 0) {
+    codeExplanation.push(
+      `这段代码执行时主要调用了 ${insights.keyCalls.join("、")} 来完成具体处理（点击行内名称可查看定义位置）。`
+    );
+  }
+
+  return {
+    titleSuffix,
+    whatFound: points.join("；"),
+    ...(codeExplanation.length ? { codeExplanation: codeExplanation.slice(0, 3) } : {})
+  };
 }
 
 export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNote {
@@ -732,6 +794,7 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
   let title = `步骤 ${stepNo}：${toolSummary}`;
   let why = "";
   let whatFound = "";
+  let codeExplanation: string[] | undefined;
   let focusHint: string | undefined;
   let socraticQuestion: string | undefined;
   let socraticHint: string | undefined;
@@ -832,6 +895,7 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
           ? `承接上一步线索${priorLead ? `（${priorLead}）` : ""}，打开 ${primaryFile ?? "目标文件"}${focusRange?.symbolName ? ` 的 ${focusRange.symbolName}` : ""}（${rangeText}），核对其核心接口与具体实现。`
           : `已经定位到关键文件 ${primaryFile ?? ""}，打开${rangeText}核对它的核心接口定义与内部实现逻辑。`);
       whatFound = readSummary.whatFound;
+      codeExplanation = readSummary.codeExplanation;
       focusHint = focusRange
         ? `在左侧代码视图阅读 ${rangeText}${focusRange.symbolName ? `（符号 ${focusRange.symbolName}）` : ""}。`
         : "重点关注该文件中的核心接口定义与内部调用链。";
@@ -928,20 +992,44 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
   if (next) {
     const formatSymbols = (symbols: NarratorSymbolRef[], limit: number) =>
       symbols.slice(0, limit).map((symbol) => `${symbol.name} (L${symbol.startLine})`).join("、");
-    const nextLabel = `#${next.stepIndex + 1}（${next.primaryFile || next.toolSummary}）`;
-    const used = actionKind === "read" ? formatSymbols(next.usedSymbolsFromCurrentRange, 6) : "";
-    const outside = actionKind === "read" ? formatSymbols(next.referencedSymbolsOutsideRange, 6) : "";
-    if (used) {
-      nextStepUsage = `${nextLabel} 用到了本步片段中的 ${used}。`;
-      if (outside) nextStepUsage += `这一步还引入或引用了同一文件当前片段之外的 ${outside}。`;
-    } else if (outside) {
-      nextStepUsage = `${nextLabel} 尚未直接使用本步片段中的符号，已引入或引用同一文件当前片段之外的 ${outside}。`;
-    } else if (next.primaryFile) {
-      nextStepUsage = `顺着本步线索，#${next.stepIndex + 1} 转到 ${next.primaryFile}（${next.toolName || next.actionKind}）继续核对局部实现。`;
+    const nextNo = next.stepIndex + 1;
+    const nextTarget = next.primaryFile || next.toolSummary;
+    const nextLabel = `#${nextNo}（${nextTarget}）`;
+    const nextQuery = stringArg(next.toolArgs, "name", "symbol", "pattern", "query");
+    const supportsRangeContracts =
+      actionKind === "read" || actionKind === "edit" || actionKind === "write";
+    const used = supportsRangeContracts ? formatSymbols(next.usedSymbolsFromCurrentRange, 6) : "";
+    const outside = supportsRangeContracts ? formatSymbols(next.referencedSymbolsOutsideRange, 6) : "";
+    const parts: string[] = [];
+    if (next.bridgeClues?.length) {
+      parts.push(`触发线索：${clip(next.bridgeClues[0], 110)}`);
     }
-    if (actionKind === "read" && outside && focusRange) {
+    if (used) {
+      let symText = `${nextLabel} 用到了本步片段中的 ${used}。`;
+      if (outside) symText += `这一步还引入或引用了同一文件当前片段之外的 ${outside}。`;
+      parts.push(symText);
+    } else if (outside) {
+      parts.push(`${nextLabel} 尚未直接使用本步片段中的符号，已引入或引用同一文件当前片段之外的 ${outside}。`);
+    } else if (next.toolName === "find_symbol" && nextQuery) {
+      const sizeReason =
+        next.targetFileLineCount && next.targetFileLineCount >= 250 && next.primaryFile
+          ? `因 ${next.primaryFile} 达 ${next.targetFileLineCount} 行，未从头硬读，而是先`
+          : "因此下一步先";
+      const parallelNote = next.isParallelWithCurrent ? `与 #${nextNo} 同轮并行发起：` : "";
+      parts.push(`${parallelNote}${sizeReason}在 #${nextNo} 调用 find_symbol「${nextQuery}」定位类/函数定义行号区间`);
+    } else if (next.primaryFile) {
+      const parallelNote = next.isParallelWithCurrent ? `与 #${nextNo} 同轮并行核对，` : "";
+      parts.push(`${parallelNote}顺着本步线索，#${nextNo} 转到 ${next.primaryFile}（${next.toolName || next.actionKind}）继续核对局部实现`);
+    }
+    if (next.isParallelWithCurrent && parts.length > 0 && !parts.some((p) => p.includes("并行"))) {
+      parts.push(`本步与 #${nextNo} 同轮并行发起，入口与目标定义互相印证`);
+    }
+    if (parts.length > 0) {
+      nextStepUsage = parts.join("；");
+    }
+    if (supportsRangeContracts && outside && focusRange) {
       pitfalls.push(
-        `本步只查看了 L${focusRange.startLine}–${focusRange.endLine}，#${next.stepIndex + 1} 已引用同一文件尚未读到的 ${formatSymbols(next.referencedSymbolsOutsideRange, 4)}。`
+        `本步只查看了 L${focusRange.startLine}–${focusRange.endLine}，#${nextNo} 已引用同一文件尚未读到的 ${formatSymbols(next.referencedSymbolsOutsideRange, 4)}。`
       );
     }
   }
@@ -962,6 +1050,7 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
     transitionLabel,
     why,
     whatFound,
+    ...(codeExplanation?.length ? { codeExplanation } : {}),
     focusHint,
     architectureNote: fileCtx.architectureNote,
     discardedHypothesis,

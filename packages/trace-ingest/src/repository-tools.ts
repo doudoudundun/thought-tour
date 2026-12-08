@@ -558,7 +558,14 @@ export async function observeTool(
             hit: { file: node.id, line: symbol.startLine, preview } }];
         });
       });
-      const searchHits = matches.sort((a, b) => a.rank - b.rank || a.hit.file.localeCompare(b.hit.file) || a.hit.line - b.hit.line)
+      const searchHits = matches
+        .sort((a, b) => {
+          if (a.rank !== b.rank) return a.rank - b.rank;
+          const noiseA = NOISE_CANDIDATE_PATH_RE.test(a.hit.file) ? 1 : 0;
+          const noiseB = NOISE_CANDIDATE_PATH_RE.test(b.hit.file) ? 1 : 0;
+          if (noiseA !== noiseB) return noiseA - noiseB;
+          return a.hit.file.localeCompare(b.hit.file) || a.hit.line - b.hit.line;
+        })
         .slice(0, integer(args.limit, 30, 1, 50)).map(({ hit }) => hit);
       return { phase: "search", actionKind: "grep", summary: "Find symbol " + query,
         output: searchHits.map((hit) => `${hit.file}:${hit.preview}`).join("\n") || "No matches", files: [], searchHits };
@@ -642,18 +649,33 @@ export async function observeTool(
   }
 }
 
-function searchCandidates(hits: SearchHit[]): DiscoveredFileSignal[] {
-  const matches = new Map<string, { count: number; line?: number }>();
-  for (const hit of hits) {
+const NOISE_CANDIDATE_PATH_RE =
+  /(?:^|\/)(?:tests?|__tests__|spec|specs|runs|scripts|fixtures|examples|artifacts|mocks?|bench|benchmarks|tmp|temp|build|dist|out|cache)\/|^(?:tests?|runs|tmp|temp)\/|(?:^|\/)(?:test_[^/]+|[^/]+(?:_test|\.test|\.spec)\.[^/]+)$/i;
+
+function searchCandidates(hits: SearchHit[], toolName?: string): DiscoveredFileSignal[] {
+  const matches = new Map<string, { count: number; line?: number; firstIndex: number }>();
+  for (let i = 0; i < hits.length; i++) {
+    const hit = hits[i];
     const match = matches.get(hit.file);
     if (match) {
       match.count++;
       match.line ??= hit.line;
     } else {
-      matches.set(hit.file, { count: 1, line: hit.line });
+      matches.set(hit.file, { count: 1, line: hit.line, firstIndex: i });
     }
   }
-  return [...matches].sort((a, b) => b[1].count - a[1].count).slice(0, MAX_DISCOVERED_CANDIDATES)
+  const preserveHitOrder = toolName === "find_symbol" || toolName === "pack_context";
+  return [...matches]
+    .sort((a, b) => {
+      const noiseA = NOISE_CANDIDATE_PATH_RE.test(a[0]) ? 1 : 0;
+      const noiseB = NOISE_CANDIDATE_PATH_RE.test(b[0]) ? 1 : 0;
+      if (noiseA !== noiseB) return noiseA - noiseB;
+      if (preserveHitOrder) {
+        return a[1].firstIndex - b[1].firstIndex || b[1].count - a[1].count;
+      }
+      return b[1].count - a[1].count || a[1].firstIndex - b[1].firstIndex;
+    })
+    .slice(0, MAX_DISCOVERED_CANDIDATES)
     .map(([file, match]) => ({ file, role: "candidate", line: match.line, reason: `命中 ${match.count} 处` }));
 }
 
@@ -707,7 +729,7 @@ export function describeExploration(
       };
     case "grep":
       return {
-        discoveredFiles: searchCandidates(searchHits ?? []),
+        discoveredFiles: searchCandidates(searchHits ?? [], toolName),
         transitionLabel:
           toolName === "pack_context"
             ? "图谱召回"

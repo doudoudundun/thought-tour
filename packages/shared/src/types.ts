@@ -446,6 +446,8 @@ export interface NarratorNote {
   transitionLabel?: string;
   why: string;
   whatFound: string;
+  /** Plain-language block-by-block walkthrough of the code excerpt read in this step (jargon-free). */
+  codeExplanation?: string[];
   nextStepUsage?: string;
   pitfalls?: string[];
   focusHint?: string;
@@ -454,6 +456,14 @@ export interface NarratorNote {
   socraticQuestion?: string;
   socraticHint?: string;
   grounding?: GroundingReport;
+}
+
+export interface StepPinnedNote {
+  id: string;
+  content: string;
+  question?: string;
+  createdAt: string;
+  sourceMessageId?: string;
 }
 
 export interface TourStep {
@@ -476,6 +486,7 @@ export interface TourStep {
   transitionLabel?: string;
   blastRadiusFiles: string[];
   narrator: NarratorNote;
+  pinnedNotes?: StepPinnedNote[];
 }
 
 export type AgentSourceId = "dsh" | "claude-code" | "codex" | "gemini-cli";
@@ -685,6 +696,18 @@ export interface TrajectoryDiffReport {
 
 export type StepNoiseReason = "loop-repeat" | "hallucination" | "empty-spin";
 
+export interface FilteredNoiseStepRecord {
+  originalIndex: number;
+  reason: StepNoiseReason;
+  detail: string;
+  actionKind: StepActionKind;
+  toolName?: string;
+  toolSummary: string;
+  primaryFile?: string;
+  timestamp?: string;
+  rawReasoningPreview?: string;
+}
+
 export interface TourSession {
   id: string;
   title: string;
@@ -710,6 +733,7 @@ export interface TourSession {
   narratorMessages?: ChatMessage[];
   filteredNoiseCount?: number;
   filteredNoiseBreakdown?: Partial<Record<StepNoiseReason, number>>;
+  filteredNoiseSteps?: FilteredNoiseStepRecord[];
 }
 
 export interface SavedSessionSummary {
@@ -798,6 +822,7 @@ export interface DualModelConfig {
   narrator: ModelEndpointConfig & {
     enabled: boolean;
     language: "zh" | "en";
+    stepReasoningEffort?: ReasoningEffort;
   };
 }
 
@@ -831,6 +856,7 @@ export interface DualModelConfigSummary {
   narrator: ModelEndpointConfigSummary & {
     enabled: boolean;
     language: "zh" | "en";
+    stepReasoningEffort?: ReasoningEffort;
   };
 }
 
@@ -934,6 +960,16 @@ export type ServerWsEvent =
       type: "step.narrated";
       stepIndex: number;
       narrator: NarratorNote;
+    }
+  | {
+      type: "step.narration_status";
+      stepIndex: number;
+      status: NarratorNote["status"];
+    }
+  | {
+      type: "step.notes";
+      stepIndex: number;
+      pinnedNotes: StepPinnedNote[];
     }
   | {
       type: "step.active";

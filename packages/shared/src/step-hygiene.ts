@@ -1,4 +1,4 @@
-import type { StepNoiseReason, TourStep } from "./types.js";
+import type { FilteredNoiseStepRecord, StepNoiseReason, TourStep } from "./types.js";
 
 export interface StepNoiseClassification {
   reason: StepNoiseReason;
@@ -9,8 +9,31 @@ export interface PruneNoiseStepsResult {
   steps: TourStep[];
   removedCount: number;
   removedByReason: Record<StepNoiseReason, number>;
+  /** Concise audit trail of filtered spinning/hallucination steps (bounded to 80 entries). */
+  removedSteps: FilteredNoiseStepRecord[];
   /** Maps original 0-based step index -> kept 0-based index (or nearest kept index). */
   indexMap: number[];
+}
+
+export function toFilteredNoiseRecord(
+  step: TourStep,
+  noise: StepNoiseClassification,
+  originalIndex: number
+): FilteredNoiseStepRecord {
+  const reasoning = (step.rawReasoning || step.assistantText || "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return {
+    originalIndex,
+    reason: noise.reason,
+    detail: noise.detail,
+    actionKind: step.actionKind,
+    ...(step.toolName ? { toolName: step.toolName } : {}),
+    toolSummary: step.toolSummary || step.toolName || step.actionKind,
+    ...(step.primaryFile ? { primaryFile: step.primaryFile } : {}),
+    ...(step.timestamp ? { timestamp: step.timestamp } : {}),
+    ...(reasoning ? { rawReasoningPreview: reasoning.slice(0, 140) } : {})
+  };
 }
 
 const READ_ONLY_TOOLS = new Set([
@@ -294,6 +317,7 @@ export function pruneNoiseSteps(steps: readonly TourStep[]): PruneNoiseStepsResu
     hallucination: 0,
     "empty-spin": 0
   };
+  const removedSteps: FilteredNoiseStepRecord[] = [];
   const keptOriginalIndices: number[] = [];
 
   for (let i = 0; i < steps.length; i++) {
@@ -301,6 +325,9 @@ export function pruneNoiseSteps(steps: readonly TourStep[]): PruneNoiseStepsResu
     const noise = tracker.classify(step);
     if (noise) {
       removedByReason[noise.reason] += 1;
+      if (removedSteps.length < 80) {
+        removedSteps.push(toFilteredNoiseRecord(step, noise, i));
+      }
       continue;
     }
     tracker.observeKept(step);
@@ -336,6 +363,7 @@ export function pruneNoiseSteps(steps: readonly TourStep[]): PruneNoiseStepsResu
     steps: kept,
     removedCount: steps.length - kept.length,
     removedByReason,
+    removedSteps,
     indexMap
   };
 }
