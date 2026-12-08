@@ -1006,6 +1006,12 @@ export type ServerWsEvent =
       telemetry: SessionTelemetrySummary;
     }
   | {
+      type: "session.noise";
+      filteredNoiseCount: number;
+      filteredNoiseBreakdown: Partial<Record<StepNoiseReason, number>>;
+      filteredNoiseSteps: FilteredNoiseStepRecord[];
+    }
+  | {
       type: "chat.tool";
       channel: ChatChannel;
       messageId: string;

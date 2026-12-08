@@ -3,6 +3,14 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import type { ChatAttachment, ChatAttachmentSource, TourStep } from "@thought-tour/shared";
+import {
+  BINARY_EXT_RE,
+  IMAGE_EXT_MIME,
+  MAX_EXTENSION_IMAGE_BYTES,
+  MAX_EXTENSION_TEXT_CHARS,
+  readBoundedTextFile,
+  resolveSafeAttachmentPath
+} from "./attachment-utils";
 import { EditorSyncController, repositoryRelative } from "./editor-sync";
 import { LocalServer, localEndpoint } from "./local-server";
 import { GuideWebviewProvider } from "./sidebar-webview";
@@ -23,25 +31,6 @@ import {
 } from "./ws-client";
 
 let deactivateExtension: (() => void) | undefined;
-
-const MAX_EXTENSION_IMAGE_BYTES = 4 * 1024 * 1024;
-const MAX_EXTENSION_TEXT_BYTES = 160 * 1024;
-const MAX_EXTENSION_TEXT_CHARS = 60_000;
-const SECRET_SEGMENT_RE =
-  /^(?:\.(?:git|dsh|claude|codex|gemini|ssh|aws|gnupg)|\.env(?:\..*)?|\.?credentials(?:\..*)?|\.?secrets?(?:\.ya?ml|\.json|\.toml)?|id_(?:rsa|ed25519|ecdsa|dsa)(?:\..*)?|.*\.(?:pem|key|p12|pfx))$/i;
-const IMAGE_EXT_MIME: Record<string, string> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".gif": "image/gif"
-};
-const BINARY_EXT_RE =
-  /\.(?:exe|dll|so|dylib|bin|pdf|zip|tar|gz|tgz|bz2|xz|7z|rar|woff2?|ttf|otf|eot|mp3|wav|ogg|mp4|mov|avi|mkv|webm|sqlite3?|db|class|jar|pyc|pyo|o|obj|a|lib|ico|icns|bmp|tiff?)$/i;
-
-function isSensitiveFsPath(fsPath: string): boolean {
-  return fsPath.split(/[/\\]/).some((part) => Boolean(part) && SECRET_SEGMENT_RE.test(part));
-}
 
 export function activate(context: vscode.ExtensionContext): void {
   let disposed = false;
@@ -234,24 +223,20 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const fsPath = uri.fsPath;
     const name = path.basename(fsPath);
-    if (isSensitiveFsPath(fsPath)) {
-      throw new Error(`出于安全策略，禁止附加敏感文件：${name}`);
-    }
-
     const [canonicalRoot, canonicalFile] = await Promise.all([
       root ? realpath(root).catch(() => undefined) : Promise.resolve(undefined),
-      realpath(fsPath).catch(() => undefined)
+      resolveSafeAttachmentPath(fsPath)
     ]);
-    const relPath = canonicalRoot && canonicalFile ? repositoryRelative(canonicalRoot, canonicalFile) : undefined;
-    const ext = path.extname(fsPath).toLowerCase();
+    const relPath = canonicalRoot ? repositoryRelative(canonicalRoot, canonicalFile) : undefined;
+    const ext = path.extname(canonicalFile).toLowerCase() || path.extname(fsPath).toLowerCase();
     const imageMime = IMAGE_EXT_MIME[ext];
 
     if (imageMime) {
-      const info = await stat(fsPath);
+      const info = await stat(canonicalFile);
       if (info.size > MAX_EXTENSION_IMAGE_BYTES) {
         throw new Error(`图片过大（超过 4MB 限制）：${name}`);
       }
-      const bytes = await readFile(fsPath);
+      const bytes = await readFile(canonicalFile);
       return {
         id: `att-${randomUUID().slice(0, 8)}`,
         kind: "image",
@@ -268,37 +253,38 @@ export function activate(context: vscode.ExtensionContext): void {
       throw new Error(`暂不支持将二进制文件作为文本附件：${name}`);
     }
 
-    let rawText = "";
+    let textContent = "";
+    let size = 0;
+    let truncated = false;
     let startLine: number | undefined;
     let endLine: number | undefined;
     if (editor && editor.document.uri.toString() === uri.toString()) {
+      const rawText = editor.selection.isEmpty
+        ? editor.document.getText()
+        : editor.document.getText(editor.selection);
       if (!editor.selection.isEmpty) {
         startLine = editor.selection.start.line + 1;
         endLine = editor.selection.end.line + (editor.selection.end.character === 0 ? 0 : 1);
-        rawText = editor.document.getText(editor.selection);
-      } else {
-        rawText = editor.document.getText();
       }
-    } else {
-      const info = await stat(fsPath);
-      const buf = await readFile(fsPath);
-      rawText = buf.subarray(0, MAX_EXTENSION_TEXT_BYTES).toString("utf8");
       if (rawText.includes("\0")) {
         throw new Error(`已跳过二进制文件：${name}`);
       }
-      if (info.size > MAX_EXTENSION_TEXT_BYTES) {
-        rawText = rawText.slice(0, MAX_EXTENSION_TEXT_CHARS);
-      }
+      size = Buffer.byteLength(rawText, "utf8");
+      truncated = rawText.length > MAX_EXTENSION_TEXT_CHARS;
+      textContent = rawText.slice(0, MAX_EXTENSION_TEXT_CHARS);
+    } else {
+      const bounded = await readBoundedTextFile(canonicalFile, name);
+      textContent = bounded.textContent;
+      size = bounded.size;
+      truncated = bounded.truncated;
     }
 
-    const truncated = rawText.length > MAX_EXTENSION_TEXT_CHARS;
-    const textContent = rawText.slice(0, MAX_EXTENSION_TEXT_CHARS);
     return {
       id: `att-${randomUUID().slice(0, 8)}`,
       kind: "file",
       name,
       mimeType: "text/plain",
-      size: Buffer.byteLength(rawText, "utf8"),
+      size,
       ...(relPath ? { relPath } : {}),
       ...(startLine !== undefined ? { startLine, endLine } : {}),
       textContent,

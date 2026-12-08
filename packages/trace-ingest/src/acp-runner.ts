@@ -12,6 +12,7 @@ import type {
   DshModelOption,
   FocusRange,
   LlmCallTelemetry,
+  ReasoningEffort,
   RemoteModelListResponse,
   SearchHit,
   StepActionKind,
@@ -56,6 +57,7 @@ export interface AcpTextPromptOptions {
   model?: string;
   cwd: string;
   permissionMode?: AcpPermissionMode;
+  reasoningEffort?: ReasoningEffort;
   messages: ReadonlyArray<{ role: "system" | "user" | "assistant"; content: string | ReadonlyArray<Record<string, unknown>> }>;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -63,6 +65,20 @@ export interface AcpTextPromptOptions {
   env?: NodeJS.ProcessEnv;
   onDelta?: (textDelta: string) => void;
   onTelemetry?: (telemetry: LlmCallTelemetry) => void;
+}
+
+function mapCodexReasoningEffort(effort?: ReasoningEffort): "low" | "medium" | "high" | "xhigh" {
+  switch (effort) {
+    case "medium":
+      return "medium";
+    case "high":
+      return "high";
+    case "xhigh":
+    case "max":
+      return "xhigh";
+    default:
+      return "low";
+  }
 }
 
 export interface AcpProbeModelsOptions {
@@ -1933,7 +1949,7 @@ export async function runAcpTextPrompt(options: AcpTextPromptOptions): Promise<A
     if (!cliArgs.includes("-C") && !cliArgs.includes("--cd")) cliArgs.push("-C", realRepoRoot);
     if (!cliArgs.includes("-s") && !cliArgs.includes("--sandbox")) cliArgs.push("-s", "read-only");
     if (!cliArgs.some((a) => a.includes("model_reasoning_effort"))) {
-      cliArgs.push("-c", 'model_reasoning_effort="low"');
+      cliArgs.push("-c", `model_reasoning_effort="${mapCodexReasoningEffort(options.reasoningEffort)}"`);
     }
     if (options.model?.trim() && !cliArgs.includes("-m") && !cliArgs.includes("--model")) cliArgs.push("-m", options.model.trim());
     const { dir: tempImgDir, paths: tempImgPaths } = await writeTempAttachmentImages(images);

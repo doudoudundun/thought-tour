@@ -1,10 +1,16 @@
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import type { TourSession, TourStep } from "@thought-tour/shared";
+import {
+  MAX_EXTENSION_TEXT_BYTES,
+  MAX_EXTENSION_TEXT_CHARS,
+  readBoundedTextFile,
+  resolveSafeAttachmentPath
+} from "../src/attachment-utils.js";
 import { extractStepTermLinks, findTermMatchesInLines, safeRelativePath } from "../src/highlight.js";
 import { reduceSessionEvent, type SessionClientState } from "../src/ws-client.js";
 
@@ -264,5 +270,52 @@ describe("VS Code companion helpers", () => {
     });
     expect(focus.shouldRevealEditor).toBe(false);
     expect(focus.focusTarget).toEqual({ relPath: "src/index.ts", startLine: 10, endLine: 20 });
+
+    const pending = reduceSessionEvent(focus.state, {
+      type: "step.narration_status",
+      stepIndex: 1,
+      status: "pending"
+    });
+    expect(pending.shouldRevealEditor).toBe(false);
+    expect(pending.state.session?.steps[1].narrator.status).toBe("pending");
+
+    const notes = reduceSessionEvent(pending.state, {
+      type: "step.notes",
+      stepIndex: 0,
+      pinnedNotes: [{ id: "n1", content: "Key insight", createdAt: "2026-12-08T00:00:00.000Z" }]
+    });
+    expect(notes.shouldRevealEditor).toBe(false);
+    expect(notes.state.session?.steps[0].pinnedNotes).toHaveLength(1);
+
+    const noise = reduceSessionEvent(notes.state, {
+      type: "session.noise",
+      filteredNoiseCount: 2,
+      filteredNoiseBreakdown: { "loop-repeat": 2 },
+      filteredNoiseSteps: []
+    });
+    expect(noise.shouldRevealEditor).toBe(false);
+    expect(noise.state.session?.filteredNoiseCount).toBe(2);
+    expect(noise.state.session?.filteredNoiseBreakdown).toEqual({ "loop-repeat": 2 });
+  });
+
+  it("blocks symlinks pointing to sensitive dotfiles and bounds large text file reads accurately", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "thought-tour-vscode-att-"));
+    try {
+      await writeFile(join(tempRoot, ".env"), "SECRET=123\n", "utf8");
+      await symlink(join(tempRoot, ".env"), join(tempRoot, "harmless-alias.txt"));
+      const largeContent = "a".repeat(MAX_EXTENSION_TEXT_BYTES + 10_000);
+      const largePath = join(tempRoot, "large.log");
+      await writeFile(largePath, largeContent, "utf8");
+
+      await expect(resolveSafeAttachmentPath(join(tempRoot, "harmless-alias.txt"))).rejects.toThrow("敏感文件");
+
+      const safeLarge = await resolveSafeAttachmentPath(largePath);
+      const bounded = await readBoundedTextFile(safeLarge, "large.log");
+      expect(bounded.truncated).toBe(true);
+      expect(bounded.size).toBe(largeContent.length);
+      expect(bounded.textContent.length).toBe(MAX_EXTENSION_TEXT_CHARS);
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
   });
 });

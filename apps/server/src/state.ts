@@ -64,6 +64,7 @@ import {
   type DualModelConfig,
   type LlmCallTelemetry,
   type ModelApiStyle,
+  type NarratorNote,
   type RemoteModelListResponse,
   type RepoMemoryEntry,
   type ServerWsEvent,
@@ -753,6 +754,22 @@ export class WorkbenchState {
               ? { from: mappedFrom, to: mappedTo }
               : undefined;
         }
+        for (const msg of session.narratorMessages ?? []) {
+          if (
+            typeof msg.contextStepIndex === "number" &&
+            Number.isSafeInteger(msg.contextStepIndex) &&
+            msg.contextStepIndex >= 0
+          ) {
+            const oldIdx = msg.contextStepIndex;
+            if (oldIdx < pruned.indexMap.length) {
+              const mappedIdx = pruned.indexMap[oldIdx];
+              msg.contextStepIndex =
+                mappedIdx >= 0 && mappedIdx < session.steps.length ? mappedIdx : undefined;
+            } else {
+              msg.contextStepIndex = session.steps.length ? session.steps.length - 1 : undefined;
+            }
+          }
+        }
         const mapped =
           selected >= 0 && selected < pruned.indexMap.length ? pruned.indexMap[selected] : selected;
         session.activeStepIndex = session.steps.length
@@ -777,6 +794,10 @@ export class WorkbenchState {
           }
         }
         for (const step of session.steps) {
+          if (step.narrator.status === "pending") {
+            step.narrator = { ...step.narrator, status: "ready" };
+            sessionMutated = true;
+          }
           const nextStep = session.steps[step.index + 1];
           const shouldRefreshHeuristic =
             step.narrator.source === "heuristic" &&
@@ -1104,6 +1125,7 @@ export class WorkbenchState {
               model: acp.model,
               cwd: this.graph?.repoRoot ?? process.cwd(),
               permissionMode: acp.permissionMode,
+              reasoningEffort,
               timeoutMs: 180_000,
               messages,
               signal: combined,
@@ -1228,6 +1250,12 @@ export class WorkbenchState {
     this.appendFilteredNoise(session, [toFilteredNoiseRecord(step, noise, step.index)]);
     session.updatedAt = new Date().toISOString();
     this.scheduleSessionSave();
+    this.broadcast({
+      type: "session.noise",
+      filteredNoiseCount: session.filteredNoiseCount,
+      filteredNoiseBreakdown: session.filteredNoiseBreakdown,
+      filteredNoiseSteps: session.filteredNoiseSteps ?? []
+    });
   }
 
   addStep(session: TourSession, input: TourStep, publish = true): TourStep | undefined {
@@ -1523,14 +1551,35 @@ export class WorkbenchState {
     const llmConfig = await this.narratorConfig(session, signal, "step");
     if (signal.aborted || this.session !== session) return;
     const input = this.narratorInput(session, step);
+    const prevStatus = step.narrator.status;
+    const restoredStatus = prevStatus === "pending" ? "ready" : prevStatus;
+    let markedPending = false;
     if (llmConfig.enabled) {
+      markedPending = true;
       step.narrator = { ...step.narrator, status: "pending" };
       this.broadcast({ type: "step.narration_status", stepIndex: index, status: "pending" });
     }
-    const narrator = llmConfig.enabled
-      ? await this.narrator.narrateWithLlm(this.safe(input), llmConfig, signal)
-      : this.narrator.narrateInstant(input);
-    if (signal.aborted || this.session !== session) return;
+    const resetPendingStatus = () => {
+      if (!markedPending || step.narrator.status !== "pending") return;
+      step.narrator = { ...step.narrator, status: restoredStatus };
+      if (this.session === session) {
+        this.scheduleSessionSave();
+        this.broadcast({ type: "step.narration_status", stepIndex: index, status: restoredStatus });
+      }
+    };
+    let narrator: NarratorNote;
+    try {
+      narrator = llmConfig.enabled
+        ? await this.narrator.narrateWithLlm(this.safe(input), llmConfig, signal)
+        : this.narrator.narrateInstant(input);
+    } catch (error) {
+      resetPendingStatus();
+      throw error;
+    }
+    if (signal.aborted || this.session !== session) {
+      resetPendingStatus();
+      return;
+    }
     step.narrator = narrator;
     session.updatedAt = new Date().toISOString();
     this.scheduleSessionSave();

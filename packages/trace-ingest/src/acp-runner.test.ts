@@ -632,4 +632,49 @@ rl.on("close", () => process.exit(0));
     expect(parsed.text).toContain("[附件文件: notes.txt (L1-2)]");
     expect(parsed.text).toContain("line one");
   });
+
+  it("passes mapped model_reasoning_effort to codex-exec-jsonl ACP prompts", async () => {
+    const { root, repoRoot } = await makeFixtureRepo();
+    const mockCodexScript = join(root, "mock-codex-effort.mjs");
+    await writeFile(
+      mockCodexScript,
+      `
+let stdin = "";
+process.stdin.on("data", (chunk) => { stdin += chunk.toString("utf8"); });
+process.stdin.on("end", () => {
+  console.log(JSON.stringify({
+    type: "item.completed",
+    item: { type: "agent_message", text: JSON.stringify({ argv: process.argv.slice(2), hasStdin: stdin.length > 0 }) }
+  }));
+});
+`,
+      "utf8"
+    );
+    const mockCodex = await makeCliWrapper(root, "mock-codex-effort", mockCodexScript);
+
+    const highRes = await runAcpTextPrompt({
+      agentId: "codex",
+      command: mockCodex,
+      args: [],
+      transport: "codex-exec-jsonl",
+      cwd: repoRoot,
+      reasoningEffort: "high",
+      messages: [{ role: "user", content: "Summarize step" }]
+    });
+    const highParsed = JSON.parse(highRes.text ?? "{}") as { argv: string[]; hasStdin: boolean };
+    expect(highParsed.hasStdin).toBe(true);
+    expect(highParsed.argv).toContain('model_reasoning_effort="high"');
+
+    const offRes = await runAcpTextPrompt({
+      agentId: "codex",
+      command: mockCodex,
+      args: [],
+      transport: "codex-exec-jsonl",
+      cwd: repoRoot,
+      reasoningEffort: "off",
+      messages: [{ role: "user", content: "Summarize step" }]
+    });
+    const offParsed = JSON.parse(offRes.text ?? "{}") as { argv: string[]; hasStdin: boolean };
+    expect(offParsed.argv).toContain('model_reasoning_effort="low"');
+  });
 });

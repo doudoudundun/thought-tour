@@ -7,6 +7,41 @@ import type { SavedSessionSummary, TourSession } from "@thought-tour/shared";
 export const SESSION_ID = /^[a-zA-Z0-9_-]{8,80}$/;
 const MAX_SESSIONS = 30;
 const INDEX_FILE = ".index.json";
+const MAX_PERSISTED_IMAGE_DATA_URL_CHARS = 256 * 1024;
+
+function compactMessagesForDisk(messages: TourSession["actorMessages"]): TourSession["actorMessages"] {
+  if (!messages?.length) return messages;
+  let changed = false;
+  const next = messages.map((msg) => {
+    if (!msg.attachments?.length) return msg;
+    let attChanged = false;
+    const nextAtts = msg.attachments.map((att) => {
+      if (att.kind === "image" && att.dataUrl && att.dataUrl.length > MAX_PERSISTED_IMAGE_DATA_URL_CHARS) {
+        attChanged = true;
+        const { dataUrl: _omitted, ...rest } = att;
+        return { ...rest, truncated: true };
+      }
+      return att;
+    });
+    if (!attChanged) return msg;
+    changed = true;
+    return { ...msg, attachments: nextAtts };
+  });
+  return changed ? next : messages;
+}
+
+export function compactSessionForDisk(session: TourSession): TourSession {
+  const actorMessages = compactMessagesForDisk(session.actorMessages);
+  const narratorMessages = compactMessagesForDisk(session.narratorMessages);
+  if (actorMessages === session.actorMessages && narratorMessages === session.narratorMessages) {
+    return session;
+  }
+  return {
+    ...session,
+    ...(actorMessages !== undefined ? { actorMessages } : {}),
+    ...(narratorMessages !== undefined ? { narratorMessages } : {})
+  };
+}
 
 interface SessionIndexEntry {
   mtimeMs: number;
@@ -258,7 +293,7 @@ export class SessionHistory {
       const temp = join(root, ".session-" + randomUUID() + ".tmp");
       const target = join(root, id + ".json");
       try {
-        await writeFile(temp, JSON.stringify(session) + "\n", { mode: 0o600, flag: "wx" });
+        await writeFile(temp, JSON.stringify(compactSessionForDisk(session)) + "\n", { mode: 0o600, flag: "wx" });
         if (await realpath(root) !== root) throw new Error("Session directory changed");
         await rename(temp, target);
       } finally {

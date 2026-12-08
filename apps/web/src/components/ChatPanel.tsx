@@ -21,6 +21,7 @@ import {
   FilePlus,
   FileUp,
   FolderSearch,
+  Image as ImageIcon,
   ImagePlus,
   Paperclip,
   Pin,
@@ -178,6 +179,28 @@ function MessageAttachmentsList({
           >
             <img src={att.dataUrl} alt={att.name} />
           </button>
+        ) : att.kind === "image" ? (
+          att.relPath ? (
+            <button
+              key={att.id}
+              type="button"
+              className="chat-msg-file-chip is-clickable"
+              onClick={() => onInspectFile(att.relPath!)}
+              title={`${att.name}（历史会话未保存大图原数据）· 点击查看 ${att.relPath}`}
+            >
+              <ImageIcon size={11} />
+              <span>{att.name}</span>
+            </button>
+          ) : (
+            <span
+              key={att.id}
+              className="chat-msg-file-chip"
+              title={`${att.name}（历史会话未保存大图原数据）`}
+            >
+              <ImageIcon size={11} />
+              <span>{att.name}</span>
+            </span>
+          )
         ) : att.relPath ? (
           <button
             key={att.id}

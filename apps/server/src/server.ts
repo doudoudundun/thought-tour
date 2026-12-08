@@ -463,7 +463,13 @@ function inside(root: string, path: string): boolean {
   return !!rel && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
 }
 
-async function serveWeb(pathname: string, root: string, res: ServerResponse, state: WorkbenchState): Promise<boolean> {
+async function serveWeb(
+  pathname: string,
+  root: string,
+  res: ServerResponse,
+  state: WorkbenchState,
+  headOnly = false
+): Promise<boolean> {
   const canonical = await realpath(root).catch(() => "");
   if (!canonical) return false;
   let urlPath: string;
@@ -484,13 +490,17 @@ async function serveWeb(pathname: string, root: string, res: ServerResponse, sta
         : urlPath.startsWith("/assets/")
           ? "public, max-age=31536000, immutable"
           : "no-cache";
-    const content = await readFile(filePath);
+    const content = headOnly ? undefined : await readFile(filePath);
     res.writeHead(200, {
       "Content-Type": type,
       "Cache-Control": cacheControl,
       "X-Content-Type-Options": "nosniff"
     });
-    res.end(type.includes("charset") || type === "image/svg+xml" ? state.redact(content.toString("utf8")) : content);
+    if (headOnly) {
+      res.end();
+    } else {
+      res.end(type.includes("charset") || type === "image/svg+xml" ? state.redact(content!.toString("utf8")) : content);
+    }
     return true;
   }
   return false;
@@ -1454,7 +1464,9 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       const indices: number[] = [];
       if (body.stepIndices !== undefined) {
         if (!Array.isArray(body.stepIndices)) throw new InputError("Invalid stepIndices");
+        if (body.stepIndices.length > 500) throw new InputError("Too many stepIndices");
         body.stepIndices.forEach((value, position) => {
+          if (value === undefined) throw new InputError(`Invalid stepIndices[${position}]`);
           indices.push(optionalInteger(value, `stepIndices[${position}]`, 0)!);
         });
       }
@@ -1510,8 +1522,8 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       await state.narrate(session, index);
       return json(200, { stepIndex: index, narrator: session.steps[index].narrator });
     }
-    if (method === "GET" && !/^\/(?:api|ws)(?:\/|$)/.test(path)
-      && await serveWeb(path, webDistDir, res, state)) return;
+    if ((method === "GET" || method === "HEAD") && !/^\/(?:api|ws)(?:\/|$)/.test(path)
+      && await serveWeb(path, webDistDir, res, state, method === "HEAD")) return;
     json(404, { error: "Not found" });
   }
 

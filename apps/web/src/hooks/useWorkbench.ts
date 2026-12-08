@@ -435,6 +435,18 @@ export function useWorkbench() {
               prev ? { ...prev, telemetry: parsed.telemetry } : prev
             );
             break;
+          case "session.noise":
+            setSession((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    filteredNoiseCount: parsed.filteredNoiseCount,
+                    filteredNoiseBreakdown: parsed.filteredNoiseBreakdown,
+                    filteredNoiseSteps: parsed.filteredNoiseSteps
+                  }
+                : prev
+            );
+            break;
           case "chat.tool":
             setSession((prev) => {
               if (!prev) return prev;

@@ -85,6 +85,48 @@ export function reduceSessionEvent(state: SessionClientState, evt: ServerWsEvent
         },
         shouldRevealEditor: session.activeStepIndex === evt.stepIndex
       };
+    case "step.narration_status":
+      if (!session) return { state, shouldRevealEditor: false };
+      return {
+        state: {
+          ...state,
+          session: {
+            ...session,
+            steps: session.steps.map((s, idx) =>
+              idx === evt.stepIndex ? { ...s, narrator: { ...s.narrator, status: evt.status } } : s
+            )
+          }
+        },
+        shouldRevealEditor: false
+      };
+    case "step.notes":
+      if (!session) return { state, shouldRevealEditor: false };
+      return {
+        state: {
+          ...state,
+          session: {
+            ...session,
+            steps: session.steps.map((s, idx) =>
+              idx === evt.stepIndex ? { ...s, pinnedNotes: evt.pinnedNotes } : s
+            )
+          }
+        },
+        shouldRevealEditor: false
+      };
+    case "session.noise":
+      if (!session) return { state, shouldRevealEditor: false };
+      return {
+        state: {
+          ...state,
+          session: {
+            ...session,
+            filteredNoiseCount: evt.filteredNoiseCount,
+            filteredNoiseBreakdown: evt.filteredNoiseBreakdown,
+            filteredNoiseSteps: evt.filteredNoiseSteps
+          }
+        },
+        shouldRevealEditor: false
+      };
     case "step.active":
       if (!session) return { state, shouldRevealEditor: false };
       return {

@@ -1,5 +1,5 @@
 import { EventEmitter, once } from "node:events";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -1503,6 +1503,24 @@ rl.on("close", () => process.exit(0));
           stepRange: { from: 3, to: 5 },
           timestamp: "2026-12-08T00:00:05.000Z"
         }
+      ],
+      narratorMessages: [
+        {
+          id: "nq1",
+          channel: "narrator",
+          role: "user",
+          content: "Explain search",
+          contextStepIndex: 2,
+          timestamp: "2026-12-08T00:00:02.500Z"
+        },
+        {
+          id: "na1",
+          channel: "narrator",
+          role: "assistant",
+          content: "Answer on step 6",
+          contextStepIndex: 5,
+          timestamp: "2026-12-08T00:00:05.500Z"
+        }
       ]
     };
     await writeFile(join(sessionsDir, `${sessionId}.json`), JSON.stringify(savedSession, null, 2), "utf8");
@@ -1531,10 +1549,186 @@ rl.on("close", () => process.exit(0));
         { id: "u2" },
         { id: "a2", stepRange: { from: 2, to: 3 } }
       ]);
+      expect(loaded.session.narratorMessages).toMatchObject([
+        { id: "nq1", contextStepIndex: 1 },
+        { id: "na1", contextStepIndex: 3 }
+      ]);
       // Active index 4 (pruned) snaps cleanly forward to kept index 3 ("step:5")
       expect(loaded.session.activeStepIndex).toBe(3);
     } finally {
       await srv.close();
+    }
+  });
+
+  it("resets pending narration status on abort/load, broadcasts session.noise, strips oversized disk images, handles HEAD /, and validates narrate-batch", async () => {
+    const dir = await mkdtemp(join(import.meta.dirname, ".state-hardening-"));
+    tempRoots.push(dir);
+    const repo = join(dir, "repo");
+    const sessionsDir = join(dir, "sessions");
+    const webDist = join(dir, "web");
+    await mkdir(join(repo, "src"), { recursive: true });
+    await mkdir(sessionsDir, { recursive: true });
+    await mkdir(webDist, { recursive: true });
+    await writeFile(join(repo, "src", "app.ts"), "export const x = 1;\n", "utf8");
+    await writeFile(join(webDist, "index.html"), "<!doctype html><main>ThoughtTour</main>", "utf8");
+
+    const pendingSessionId = "pending-heal-1";
+    const pendingSession: TourSession = {
+      id: pendingSessionId,
+      title: "Pending heal",
+      task: "Check app",
+      sourceKind: "local-guided",
+      repoRoot: repo,
+      status: "completed",
+      activeStepIndex: 0,
+      liveFollow: false,
+      createdAt: "2026-12-08T00:00:00.000Z",
+      updatedAt: "2026-12-08T00:00:01.000Z",
+      steps: [
+        makeStep({
+          id: "step:0",
+          index: 0,
+          toolName: "read_file",
+          toolArgs: { path: "src/app.ts", startLine: 1, limit: 10 },
+          toolOutputPreview: "1: export const x = 1;",
+          primaryFile: "src/app.ts",
+          targetFiles: ["src/app.ts"],
+          narrator: { source: "heuristic", status: "pending", title: "读取 app.ts", why: "检查", whatFound: "导出 x" }
+        })
+      ]
+    };
+    await writeFile(join(sessionsDir, `${pendingSessionId}.json`), JSON.stringify(pendingSession), "utf8");
+
+    const srv = await startServer({
+      port: 0,
+      repoRoot: repo,
+      configPath: join(dir, "config.json"),
+      dshHome: join(dir, "dsh"),
+      sessionsDir,
+      webDist
+    });
+    const wsEvents: ServerWsEvent[] = [];
+    let ws: WebSocket | undefined;
+    let serverClosed = false;
+    try {
+      // 1. HEAD / returns 200 with Cache-Control: no-store and empty body
+      const headRes = await fetch(`${srv.url}/`, { method: "HEAD" });
+      expect(headRes.status).toBe(200);
+      expect(headRes.headers.get("cache-control")).toBe("no-store");
+      expect(await headRes.text()).toBe("");
+
+      // Configure manual narrator for abort test
+      await fetch(srv.url + "/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          narrator: { source: "manual", baseUrl: "http://127.0.0.1:9/v1", apiKey: "sk-fixture-narrator-key", model: "m", enabled: true }
+        })
+      });
+
+      ws = new WebSocket(`${srv.url.replace("http://", "ws://")}/ws?role=web`);
+      await once(ws, "open");
+      ws.on("message", (raw) => {
+        wsEvents.push(JSON.parse(String(raw)) as ServerWsEvent);
+      });
+
+      // 2. loadSavedSession heals persisted "pending" narrator status -> "ready"
+      const loadRes = await fetch(`${srv.url}/api/sessions/${pendingSessionId}/load`, { method: "POST" });
+      expect(loadRes.status).toBe(200);
+      const loaded = (await loadRes.json()) as { session: TourSession };
+      expect(loaded.session.steps[0].narrator.status).toBe("ready");
+
+      // 3. Aborting in-flight narrate() resets status from "pending" back to "ready"
+      let releaseNarration!: () => void;
+      const hold = new Promise<void>((resolveHold) => {
+        releaseNarration = resolveHold;
+      });
+      vi.spyOn(srv.state.narrator, "narrateWithLlm").mockImplementation(async (_input, _cfg, signal) => {
+        await Promise.race([
+          hold,
+          new Promise<void>((resolveAbort) => signal?.addEventListener("abort", () => resolveAbort(), { once: true }))
+        ]);
+        return { ...pendingSession.steps[0].narrator, source: "llm", status: "ready" };
+      });
+      const abortController = new AbortController();
+      const pendingNarrate = srv.state.narrate(srv.state.session!, 0, abortController.signal);
+      await vi.waitFor(() => expect(srv.state.session?.steps[0].narrator.status).toBe("pending"));
+      abortController.abort();
+      releaseNarration();
+      await pendingNarrate;
+      expect(srv.state.session?.steps[0].narrator.status).toBe("ready");
+      await vi.waitFor(() =>
+        expect(wsEvents).toContainEqual({ type: "step.narration_status", stepIndex: 0, status: "ready" })
+      );
+
+      // 4. recordFilteredNoise broadcasts live session.noise
+      srv.state.recordFilteredNoise(
+        srv.state.session!,
+        makeStep({ id: "noise-1", index: 1, toolName: "read_file" }),
+        { reason: "loop-repeat", detail: "Repeated read" }
+      );
+      await vi.waitFor(() =>
+        expect(wsEvents).toContainEqual(
+          expect.objectContaining({
+            type: "session.noise",
+            filteredNoiseCount: 1,
+            filteredNoiseBreakdown: { "loop-repeat": 1 }
+          })
+        )
+      );
+
+      // 5. narrate-batch validation rejects invalid undefined entries and >500 stepIndices
+      const undefRes = await fetch(`${srv.url}/api/steps/narrate-batch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ stepIndices: [null] })
+      });
+      expect(undefRes.status).toBe(400);
+      const hugeRes = await fetch(`${srv.url}/api/steps/narrate-batch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ stepIndices: Array.from({ length: 501 }, (_, i) => i) })
+      });
+      expect(hugeRes.status).toBe(400);
+
+      // 6. Chat attachment persistence strips >256 KiB image dataUrl on disk while keeping memory & small images intact
+      vi.spyOn(srv.state.narrator, "chat").mockResolvedValue({ content: "Image analyzed", source: "heuristic" });
+      const bigDataUrl = "data:image/png;base64," + "A".repeat(270 * 1024);
+      const smallDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+      const chatRes = await fetch(`${srv.url}/api/chat/narrator`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: "Compare images",
+          attachments: [
+            { id: "big-img", kind: "image", name: "big.png", mimeType: "image/png", size: 200000, dataUrl: bigDataUrl },
+            { id: "small-img", kind: "image", name: "small.png", mimeType: "image/png", size: 100, dataUrl: smallDataUrl }
+          ]
+        })
+      });
+      expect(chatRes.status).toBe(200);
+      const chatJson = (await chatRes.json()) as { userMessage: ChatMessage };
+      expect(chatJson.userMessage.attachments?.[0]?.dataUrl).toBe(bigDataUrl);
+      expect(chatJson.userMessage.attachments?.[1]?.dataUrl).toBe(smallDataUrl);
+
+      ws.close();
+      ws = undefined;
+      await srv.close();
+      serverClosed = true;
+      const persisted = JSON.parse(
+        await readFile(join(sessionsDir, `${pendingSessionId}.json`), "utf8")
+      ) as TourSession;
+      const diskAtts = persisted.narratorMessages?.find((m) => m.id === chatJson.userMessage.id)?.attachments ?? [];
+      expect(diskAtts[0]?.kind).toBe("image");
+      expect(diskAtts[0]?.dataUrl).toBeUndefined();
+      expect(diskAtts[0]?.truncated).toBe(true);
+      expect(diskAtts[1]?.dataUrl).toBe(smallDataUrl);
+    } finally {
+      vi.restoreAllMocks();
+      ws?.close();
+      if (!serverClosed) {
+        await srv.close();
+      }
     }
   });
 });

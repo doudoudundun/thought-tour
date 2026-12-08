@@ -279,7 +279,7 @@ export async function generateLlmNarratorNote(
     if (needsRepair) {
       const feedback =
         note.source !== "llm"
-          ? "Your previous output was not a valid JSON object matching the schema. Output strictly one valid JSON object with fields: title, transitionLabel, why, whatFound, nextStepUsage, pitfalls, focusHint, architectureNote, socraticQuestion, socraticHint."
+          ? "Your previous output was not a valid JSON object matching the schema. Output strictly one valid JSON object with fields: title, transitionLabel, why, whatFound, codeExplanation, nextStepUsage, discardedHypothesis, pitfalls, focusHint, architectureNote, socraticQuestion, socraticHint."
           : formatRepairFeedback(report!);
 
       repairAttempts = 1;
