@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, type RefObject } from "react";
+import type { ChatAttachment } from "@thought-tour/shared";
 import type { CodeHoverTarget } from "../lib/stepPresentation.js";
 
 const HOST_TOKEN_VARS = [
@@ -37,6 +38,12 @@ export interface UseVsCodeBridgeOptions {
   sendEditorFocus: (relPath: string, startLine?: number, endLine?: number) => void;
   onSetTheme: (theme: "dark" | "light") => void;
   onAskSelection: (payload: AskSelectionPayload) => void;
+  onAttachFiles?: (
+    target: "narrator" | "actor",
+    attachments: ChatAttachment[],
+    prompt?: string,
+    openChatTab?: boolean
+  ) => void;
   onOpenDrawer: (drawer: "dsh" | "config") => void;
 }
 
@@ -54,12 +61,15 @@ export function useVsCodeBridge({
   sendEditorFocus,
   onSetTheme,
   onAskSelection,
+  onAttachFiles,
   onOpenDrawer
 }: UseVsCodeBridgeOptions) {
   const onSetThemeRef = useRef(onSetTheme);
   onSetThemeRef.current = onSetTheme;
   const onAskSelectionRef = useRef(onAskSelection);
   onAskSelectionRef.current = onAskSelection;
+  const onAttachFilesRef = useRef(onAttachFiles);
+  onAttachFilesRef.current = onAttachFiles;
   const onOpenDrawerRef = useRef(onOpenDrawer);
   onOpenDrawerRef.current = onOpenDrawer;
 
@@ -105,6 +115,14 @@ export function useVsCodeBridge({
         const selectedText = typeof msg.selectedText === "string" ? msg.selectedText : "";
         const customPrompt = typeof msg.prompt === "string" ? msg.prompt.trim() : "";
         onAskSelectionRef.current({ relPath, startLine, endLine, selectedText, customPrompt });
+      } else if (msg.type === "thought-tour:attach-files") {
+        const target = msg.target === "actor" ? "actor" : "narrator";
+        const attachments = Array.isArray(msg.attachments) ? (msg.attachments as ChatAttachment[]) : [];
+        const prompt = typeof msg.prompt === "string" ? msg.prompt : undefined;
+        const openChatTab = msg.openChat !== false;
+        if (attachments.length || prompt?.trim()) {
+          onAttachFilesRef.current?.(target, attachments, prompt, openChatTab);
+        }
       } else if (msg.type === "thought-tour:open-drawer") {
         if (msg.drawer === "import") {
           onOpenDrawerRef.current("dsh");
@@ -172,5 +190,23 @@ export function useVsCodeBridge({
     [codePaneRef, inspectFile, isVsCodeEmbed, sendEditorFocus, vscodeClients]
   );
 
-  return { focusCodeLocation };
+  const requestVsCodeLeftContext = useCallback(
+    (target: "narrator" | "actor" = "narrator"): boolean => {
+      if (!isVsCodeEmbed || !window.parent || window.parent === window) return false;
+      window.parent.postMessage({ type: "thought-tour:capture-left", target }, "*");
+      return true;
+    },
+    [isVsCodeEmbed]
+  );
+
+  const requestVsCodePickAttachments = useCallback(
+    (target: "narrator" | "actor", kind: "image" | "file" | "any" = "any"): boolean => {
+      if (!isVsCodeEmbed || !window.parent || window.parent === window) return false;
+      window.parent.postMessage({ type: "thought-tour:pick-attachments", target, kind }, "*");
+      return true;
+    },
+    [isVsCodeEmbed]
+  );
+
+  return { focusCodeLocation, requestVsCodeLeftContext, requestVsCodePickAttachments };
 }

@@ -65,12 +65,57 @@ function pickRepresentativeFile(files: string[]): string {
   );
 }
 
-export function parseGlobFiles(toolOutputPreview?: string): string[] {
-  if (!toolOutputPreview?.trim()) return [];
-  return toolOutputPreview
+const INTERNAL_TOOL_NOTICE_RE = /\[(?:Loop Guard|Budget Notice|Working Memory Checkpoint)[^\]]*\]\s*/g;
+
+function stripInternalNotices(raw?: string): string {
+  if (!raw) return "";
+  return raw.replace(INTERNAL_TOOL_NOTICE_RE, "").replace(/^\s*\n+/g, "").trim();
+}
+
+function isStructuredOverviewOutput(cleaned: string, toolName?: string): boolean {
+  if (toolName === "get_repo_overview") return true;
+  return /^(?:Repository:|Overview:|Architecture Layers|Module:|# RepoMap Context)/m.test(
+    cleaned.slice(0, 260)
+  );
+}
+
+export function parseGlobFiles(toolOutputPreview?: string, toolName?: string): string[] {
+  const cleaned = stripInternalNotices(toolOutputPreview);
+  if (!cleaned || isStructuredOverviewOutput(cleaned, toolName)) return [];
+  return cleaned
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .filter((line) => line.length > 0 && line !== "No files in the scanned graph");
+    .filter(
+      (line) =>
+        line.length > 0 &&
+        line !== "No files in the scanned graph" &&
+        !line.startsWith("-") &&
+        !line.startsWith("[") &&
+        !/^(?:Repository|Overview|Architecture|Module):/i.test(line)
+    );
+}
+
+function parseOverviewModuleChips(toolOutputPreview?: string): StepEvidenceChip[] {
+  const cleaned = stripInternalNotices(toolOutputPreview);
+  if (!cleaned) return [];
+  const chips: StepEvidenceChip[] = [];
+  const modLineRe = /^\s*-\s+([^\s(:]+)\s+\((\d+)\s+files?\)(?::\s*(.+))?$/gm;
+  for (const match of cleaned.matchAll(modLineRe)) {
+    const modName = match[1].trim();
+    const count = Number(match[2]);
+    const rest = match[3]?.trim() ?? "";
+    const entryMatch = /entries:\s*([^\s|,;]+)/i.exec(rest);
+    const entryFile = entryMatch?.[1]?.trim();
+    chips.push({
+      label: modName,
+      meta: `${count} 文件`,
+      file: entryFile,
+      tone: "teal",
+      tooltip: rest ? `${modName} (${count} 文件)\n${rest}` : `${modName} (${count} 文件)`
+    });
+    if (chips.length >= 6) break;
+  }
+  return chips;
 }
 
 function formatLineRange(startLine: number, endLine: number): string {
@@ -132,7 +177,7 @@ export function formatStepAction(step: TourStep): StepActionSummary {
         };
       }
       const scope = stringArg(args, "path");
-      const parsedFiles = parseGlobFiles(step.toolOutputPreview);
+      const parsedFiles = parseGlobFiles(step.toolOutputPreview, toolLabel);
       const count = step.toolOutputPreview?.trim()
         ? parsedFiles.length
         : step.targetFiles.length;
@@ -213,22 +258,30 @@ export function formatStepAction(step: TourStep): StepActionSummary {
 /** Extract concrete post-execution results and clickable evidence chips for a step. */
 export function extractStepEvidence(step: TourStep): StepEvidenceResult {
   const rawOutput = step.toolOutputPreview?.trim() || undefined;
+  const cleanedOutput = stripInternalNotices(rawOutput) || undefined;
   const rawLineCount = rawOutput ? rawOutput.split(/\r?\n/).length : 0;
-  const parsedGlobFiles = step.actionKind === "glob" ? parseGlobFiles(step.toolOutputPreview) : [];
+  const parsedGlobFiles =
+    step.actionKind === "glob" ? parseGlobFiles(step.toolOutputPreview, step.toolName) : [];
 
   const resultText =
-    step.narrator.whatFound.trim() ||
+    stripInternalNotices(step.narrator.whatFound) ||
     clipOneLine(step.assistantText, 240) ||
     (step.actionKind === "glob" && parsedGlobFiles.length > 0
       ? `共扫描到 ${parsedGlobFiles.length} 个文件`
       : undefined) ||
-    clipOneLine(rawOutput, 220) ||
+    clipOneLine(cleanedOutput, 220) ||
     step.toolSummary;
 
   const chips: StepEvidenceChip[] = [];
   let overflowCount = 0;
 
   if (step.actionKind === "glob") {
+    if (step.toolName === "get_repo_overview") {
+      const overviewChips = parseOverviewModuleChips(step.toolOutputPreview);
+      if (overviewChips.length > 0) {
+        return { resultText, chips: overviewChips, overflowCount: 0, rawOutput, rawLineCount };
+      }
+    }
     const files =
       parsedGlobFiles.length > 0
         ? parsedGlobFiles
@@ -887,7 +940,7 @@ export function parseGlobFileGroups(
   step: TourStep,
   graph: CodeGraph | null
 ): GlobFileGroup[] {
-  const parsed = parseGlobFiles(step.toolOutputPreview);
+  const parsed = parseGlobFiles(step.toolOutputPreview, step.toolName);
   const files = parsed.length > 0 ? parsed : [...new Set(step.targetFiles.filter(Boolean))];
   if (!files.length) return [];
 
@@ -1480,14 +1533,16 @@ export function buildFallbackNextStepUsage(
   )}。`;
 }
 
-/** Extract LLM-supplied pitfalls or derive grounded structural warnings from step scope, blast radius, and truncation. */
+/** Extract LLM-supplied pitfalls or derive grounded structural warnings from step scope and mutation blast radius. */
 export function extractStepPitfalls(
   activeStep: TourStep,
-  graph: CodeGraph | null,
+  _graph: CodeGraph | null,
   bridge: StepContractBridge | null
 ): string[] {
   const fromNarrator = dedupeStrings(
-    (activeStep.narrator.pitfalls ?? []).map((item) => item.trim()).filter(Boolean)
+    (activeStep.narrator.pitfalls ?? [])
+      .map((item) => item.trim())
+      .filter((item) => Boolean(item) && !item.includes("静态工作区依赖图已截断"))
   );
   if (fromNarrator.length > 0) {
     return fromNarrator.slice(0, 4);
@@ -1504,14 +1559,15 @@ export function extractStepPitfalls(
       )}，仅看当前片段容易遗漏关键契约定义。`
     );
   }
-  if (activeStep.blastRadiusFiles.length >= 10) {
+  const isMutationStep =
+    activeStep.actionKind === "edit" ||
+    activeStep.actionKind === "write" ||
+    activeStep.toolName?.toLowerCase() === "propose_edit";
+  if (isMutationStep && activeStep.blastRadiusFiles.length >= 10) {
     const subject = activeStep.primaryFile ? basename(activeStep.primaryFile) : "当前模块";
     out.push(
       `${subject} 属于高扇出契约/枢纽节点（下游影响 ${activeStep.blastRadiusFiles.length} 个文件），调整字段命名、可选性或导出签名时必须同步对齐上下游消费方。`
     );
-  }
-  if (graph?.truncated) {
-    out.push("当前代码依赖图因规模上限发生截断，静态统计到的上下游引用与波及文件数可能低于实际消费范围。");
   }
   return out.slice(0, 3);
 }

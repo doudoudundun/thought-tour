@@ -1,23 +1,24 @@
-import { lazy, Suspense } from "react";
+import { Suspense } from "react";
 import { Columns2, Terminal, X } from "lucide-react";
-import type { ChatChannel, SessionPhase } from "@thought-tour/shared";
+import type { ChatAttachment, ChatChannel, SessionPhase } from "@thought-tour/shared";
 import type { ChatLayoutMode } from "../components/ChatPanel.js";
 import { ToolResultPanel } from "../components/ToolResultPanel.js";
 import { IntentPanel } from "../features/intent/IntentPanel.js";
 import type { ActorRunMode, useWorkbench } from "../hooks/useWorkbench.js";
+import { lazyWithReload } from "../lib/lazyWithReload.js";
 import type { WorkbenchPaneId } from "../lib/workbenchLayout.js";
 import type { OverlayDrawerId } from "./overlayState.js";
 
-const LazyChatPanel = lazy(() =>
+const LazyChatPanel = lazyWithReload(() =>
   import("../components/ChatPanel.js").then((m) => ({ default: m.ChatPanel }))
 );
-const LazyDshDrawer = lazy(() =>
+const LazyDshDrawer = lazyWithReload(() =>
   import("../components/DshDrawer.js").then((m) => ({ default: m.DshDrawer }))
 );
-const LazyConfigDrawer = lazy(() =>
+const LazyConfigDrawer = lazyWithReload(() =>
   import("../components/ConfigDrawer.js").then((m) => ({ default: m.ConfigDrawer }))
 );
-const LazyConversationHandoffDrawer = lazy(() =>
+const LazyConversationHandoffDrawer = lazyWithReload(() =>
   import("../components/ConversationHandoffDrawer.js").then((m) => ({
     default: m.ConversationHandoffDrawer
   }))
@@ -33,12 +34,20 @@ export interface OverlayHostProps {
   runMode: ActorRunMode;
   actorMaxSteps: number;
   isStreaming: boolean;
+  isVsCodeEmbed?: boolean;
+  actorAttachments?: readonly ChatAttachment[];
+  narratorAttachments?: readonly ChatAttachment[];
   onChangeChatMode: (mode: ChatLayoutMode) => void;
   onChangeChatTab: (tab: ChatChannel) => void;
   onChangeRunMode: (mode: ActorRunMode) => void;
   onChangeActorMaxSteps: (steps: number) => void;
   onInspectFile: (relPath: string, line?: number) => void;
-  onSendNarrator: (question: string, skillId?: string) => Promise<void>;
+  onSendActor: (question: string, reset?: boolean, attachments?: ChatAttachment[]) => Promise<void>;
+  onSendNarrator: (question: string, skillId?: string, attachments?: ChatAttachment[]) => Promise<void>;
+  onAddAttachments?: (target: ChatChannel, incoming: readonly ChatAttachment[]) => void;
+  onRemoveAttachment?: (target: ChatChannel, id: string) => void;
+  onSendLeftToNarrator?: () => void;
+  onRequestVsCodePick?: (target: ChatChannel, kind: "image" | "file" | "any") => boolean;
   onContinueExplore: (area: string, suggestedFiles?: string[]) => void;
   onFocusStage: (phase: SessionPhase) => void;
   onAnalyzeStage: (phase: SessionPhase) => void;
@@ -64,12 +73,20 @@ export function OverlayHost({
   runMode,
   actorMaxSteps,
   isStreaming,
+  isVsCodeEmbed = false,
+  actorAttachments = [],
+  narratorAttachments = [],
   onChangeChatMode,
   onChangeChatTab,
   onChangeRunMode,
   onChangeActorMaxSteps,
   onInspectFile,
+  onSendActor,
   onSendNarrator,
+  onAddAttachments,
+  onRemoveAttachment,
+  onSendLeftToNarrator,
+  onRequestVsCodePick,
   onContinueExplore,
   onFocusStage,
   onAnalyzeStage,
@@ -211,6 +228,8 @@ export function OverlayHost({
               displayedFile={wb.activeFileToDisplay}
               inspectedLine={wb.inspectedLine}
               knownFiles={knownFiles}
+              workspaceFiles={wb.workspaceFiles}
+              isVsCodeEmbed={isVsCodeEmbed}
               hasGraph={!!wb.graph}
               actorModelName={wb.config?.actor.effectiveModel || wb.config?.actor.model}
               narratorModelName={
@@ -224,20 +243,24 @@ export function OverlayHost({
               sendingNarrator={wb.sendingNarrator}
               pendingNarratorQuestion={wb.pendingNarratorQuestion}
               analyzingDossier={wb.analyzingDossier}
+              actorAttachments={actorAttachments}
+              narratorAttachments={narratorAttachments}
               onChangeMode={onChangeChatMode}
               onChangeTab={onChangeChatTab}
               onDockAsPane={() => onDockFromDrawer("chat")}
               onClose={onClose}
-              onSendActor={(msg, reset) =>
-                wb.sendActorMessage(msg, runMode, { reset, maxSteps: actorMaxSteps })
-              }
+              onSendActor={onSendActor}
               onStopActor={wb.stopTask}
-              onSendNarrator={(msg, skillId) => onSendNarrator(msg, skillId)}
+              onSendNarrator={onSendNarrator}
               onAnalyzeSession={(skillId, forceLlm) => wb.analyzeSession(skillId, forceLlm)}
               onSelectStep={(idx) => void wb.selectStep(idx)}
               onInspectFile={onInspectFile}
               onResetSession={wb.clearSession}
               onOpenHandoffDrawer={onOpenHandoffDrawer}
+              onAddAttachments={onAddAttachments}
+              onRemoveAttachment={onRemoveAttachment}
+              onSendLeftToNarrator={onSendLeftToNarrator}
+              onRequestVsCodePick={onRequestVsCodePick}
             />
           </Suspense>
         </div>

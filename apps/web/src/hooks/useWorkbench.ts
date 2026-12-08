@@ -3,6 +3,7 @@ import type {
   AcpAgentPreset,
   AcpPermissionMode,
   ActorExecutionOverride,
+  ChatAttachment,
   ChatChannel,
   ChatMessage,
   ClientsStatus,
@@ -475,7 +476,7 @@ export function useWorkbench() {
     const candidateFiles = [
       ...workspaceFiles.map((f) => f.relPath),
       ...(graph?.nodes ?? []).map((n) => n.id),
-      ...(activeStep.actionKind === "glob" ? parseGlobFiles(activeStep.toolOutputPreview) : []),
+      ...(activeStep.actionKind === "glob" ? parseGlobFiles(activeStep.toolOutputPreview, activeStep.toolName) : []),
       ...activeStep.targetFiles
     ];
     return pickPreferredStepFile(session, activeStep, graph, candidateFiles);
@@ -719,10 +720,11 @@ export function useWorkbench() {
     async (
       message: string,
       mode: ActorRunMode,
-      options?: { reset?: boolean; maxSteps?: number }
+      options?: { reset?: boolean; maxSteps?: number; attachments?: ChatAttachment[] }
     ) => {
       const trimmed = message.trim();
-      if (!trimmed) return;
+      const attachments = options?.attachments;
+      if (!trimmed && !attachments?.length) return;
       setSendingActor(true);
       setRunningTask(true);
       setError(null);
@@ -737,7 +739,8 @@ export function useWorkbench() {
             message: trimmed,
             mode,
             reset: options?.reset,
-            ...(options?.maxSteps !== undefined ? { maxSteps: options.maxSteps } : {})
+            ...(options?.maxSteps !== undefined ? { maxSteps: options.maxSteps } : {}),
+            ...(attachments?.length ? { attachments } : {})
           })
         });
         setSession((prev) => mergeSessionFromHttp(prev, res.session));
@@ -759,14 +762,18 @@ export function useWorkbench() {
         stepIndex?: number;
         relPath?: string;
         focusLine?: number;
+        attachments?: ChatAttachment[];
       }
     ) => {
       const trimmed = message.trim();
-      if (!trimmed) return;
+      const attachments = context?.attachments;
+      if (!trimmed && !attachments?.length) return;
       const now = new Date().toISOString();
       const optimisticId = `optimistic:user:${Date.now()}`;
       setSendingNarrator(true);
-      setPendingNarratorQuestion(trimmed);
+      setPendingNarratorQuestion(
+        trimmed || (attachments?.length ? `[已附带 ${attachments.length} 个附件]` : "")
+      );
       setError(null);
       setSession((prev) => {
         if (!prev) return prev;
@@ -779,6 +786,7 @@ export function useWorkbench() {
           skillId: context?.skillId ?? prev.activeSkillId,
           contextStepIndex: context?.stepIndex,
           contextFile: context?.relPath,
+          ...(attachments?.length ? { attachments } : {}),
           status: "ready"
         };
         return {
@@ -799,7 +807,8 @@ export function useWorkbench() {
             skillId: context?.skillId,
             stepIndex: context?.stepIndex,
             relPath: context?.relPath,
-            focusLine: context?.focusLine
+            focusLine: context?.focusLine,
+            ...(attachments?.length ? { attachments } : {})
           })
         });
         setSession((prev) => {

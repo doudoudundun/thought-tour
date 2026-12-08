@@ -20,6 +20,7 @@ import {
   parseDependencyResult,
   parseDiffLines,
   parseGlobFileGroups,
+  parseGlobFiles,
   parseSearchResultGroups,
   pickPreferredStepFile,
   resolveAutoToolPaneLayout,
@@ -815,17 +816,23 @@ describe("stepPresentation", () => {
     expect(fallbackUsage).toContain("server.ts");
 
     const derivedPitfalls = extractStepPitfalls(step2, graph, bridge);
-    expect(derivedPitfalls).toHaveLength(3);
+    expect(derivedPitfalls).toHaveLength(1);
     expect(derivedPitfalls[0]).toContain("L1–120");
     expect(derivedPitfalls[0]).toContain("TourStep(L136)");
-    expect(derivedPitfalls[1]).toContain("12 个文件");
-    expect(derivedPitfalls[2]).toContain("截断");
+
+    const editDerivedPitfalls = extractStepPitfalls(
+      makeStep(2, { ...step2, actionKind: "edit", phase: "edit" }),
+      graph,
+      bridge
+    );
+    expect(editDerivedPitfalls).toHaveLength(2);
+    expect(editDerivedPitfalls[1]).toContain("12 个文件");
 
     const stepWithExplicitPitfalls = makeStep(2, {
       ...step2,
       narrator: {
         ...step2.narrator,
-        pitfalls: ["显式坑点 A", "显式坑点 B", "显式坑点 A"]
+        pitfalls: ["显式坑点 A", "显式坑点 B", "显式坑点 A", "静态工作区依赖图已截断，下游影响文件数可能不完整。"]
       }
     });
     expect(extractStepPitfalls(stepWithExplicitPitfalls, graph, bridge)).toEqual([
@@ -1107,5 +1114,37 @@ describe("stepPresentation", () => {
     );
     expect(astBridge?.usedInNext.map((s) => s.name)).toEqual(["computeGoal"]);
     expect(astBridge?.neededOutsideRange.map((s) => s.name)).toEqual(["ExtraType"]);
+  });
+
+  it("parses get_repo_overview module chips cleanly without leaking Loop Guard or prose lines", () => {
+    const preview = [
+      "[Loop Guard: cached identical get_repo_overview call #2 — do not repeat this exact query.]",
+      "Repository: traceperf (564 indexed files, 10 modules)",
+      "Overview: 帧级性能分析工具。",
+      "Architecture Layers & Modules:",
+      "  - traceperf (36 files): 核心领域 | entries: traceperf.py",
+      "  - web (6 files): 界面层 | entries: web/app.js"
+    ].join("\n");
+    expect(parseGlobFiles(preview, "get_repo_overview")).toEqual([]);
+    const overviewStep = makeStep(4, {
+      phase: "search",
+      actionKind: "glob",
+      toolName: "get_repo_overview",
+      toolArgs: {},
+      toolOutputPreview: preview,
+      narrator: {
+        source: "heuristic",
+        status: "ready",
+        title: "步骤 5：盘点 traceperf 模块全景",
+        why: "先建立项目模块全景。",
+        whatFound: "项目 traceperf 共索引 564 个文件、10 个模块；核心模块分布：traceperf (36 文件)、web (6 文件)"
+      }
+    });
+    const ev = extractStepEvidence(overviewStep);
+    expect(ev.chips).toEqual([
+      expect.objectContaining({ label: "traceperf", meta: "36 文件", file: "traceperf.py" }),
+      expect.objectContaining({ label: "web", meta: "6 文件", file: "web/app.js" })
+    ]);
+    expect(ev.resultText).not.toContain("Loop Guard");
   });
 });

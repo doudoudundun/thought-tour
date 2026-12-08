@@ -153,6 +153,26 @@ export function GuideStepBody({
             </span>
           )
         )}
+        {!grounding && activeStep.narrator.source === "heuristic" && (
+          <span
+            className="guide-grounding-pill is-heuristic"
+            title="当前展示即时规则摘要，后台解说模型精讲完成后将自动更新，也可点击下方「AI 精讲」立即刷新"
+          >
+            <span>快速摘要</span>
+          </span>
+        )}
+        {!grounding && activeStep.narrator.source === "llm" && (
+          <span
+            className="guide-grounding-pill is-verified"
+            title={
+              activeStep.narrator.model
+                ? `由解说模型 ${activeStep.narrator.model} 精讲生成`
+                : "由解说模型精讲生成"
+            }
+          >
+            <span>AI 精讲</span>
+          </span>
+        )}
         {action.statLabel && <span className="guide-action-stat input-mono">{action.statLabel}</span>}
       </div>
       {grounding?.status === "flagged" && groundingOpen && (

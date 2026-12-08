@@ -7,6 +7,7 @@ import {
   ExternalLink,
   FileCode2,
   Lightbulb,
+  Paperclip,
   Search,
   Sparkles
 } from "lucide-react";
@@ -51,6 +52,12 @@ interface CodeViewerProps {
     startLine: number;
     endLine: number;
     selectedText: string;
+  }) => void;
+  onSendToNarrator?: (payload: {
+    relPath: string;
+    startLine?: number;
+    endLine?: number;
+    text?: string;
   }) => void;
 }
 
@@ -112,7 +119,8 @@ export function CodeViewer({
   onSelectFile,
   onResetToStepFile,
   onSelectStep,
-  onAskSelection
+  onAskSelection,
+  onSendToNarrator
 }: CodeViewerProps) {
   const [focusMode, setFocusMode] = useState(true);
   const [focusSweepParity, setFocusSweepParity] = useState(false);
@@ -651,6 +659,23 @@ export function CodeViewer({
               )}
             </div>
           )}
+          {displayedFile && onSendToNarrator && (
+            <button
+              type="button"
+              className="code-external"
+              onClick={() =>
+                onSendToNarrator({
+                  relPath: displayedFile,
+                  text: fileContent?.content
+                })
+              }
+              title="将左侧当前文件放入右侧拆解对话附件"
+              aria-label="放入拆解对话"
+            >
+              <Paperclip size={12} />
+              <span>放入拆解</span>
+            </button>
+          )}
           {vscodeHref && (
             <a
               className="code-external"
@@ -886,31 +911,62 @@ export function CodeViewer({
         </div>
       )}
 
-      {selectionPrompt && displayedFile && onAskSelection && (
-        <button
-          type="button"
-          className="code-selection-ask-pill"
+      {selectionPrompt && displayedFile && (onAskSelection || onSendToNarrator) && (
+        <div
+          className="code-selection-actions"
           style={{ top: selectionPrompt.top, left: selectionPrompt.left }}
           onMouseDown={(e) => e.preventDefault()}
-          onClick={() => {
-            onAskSelection({
-              relPath: displayedFile,
-              startLine: selectionPrompt.startLine,
-              endLine: selectionPrompt.endLine,
-              selectedText: selectionPrompt.selectedText
-            });
-            setSelectionPrompt(null);
-            window.getSelection()?.removeAllRanges();
-          }}
         >
-          <Sparkles size={12} />
-          <span>
-            问拆解助手 L{selectionPrompt.startLine}
-            {selectionPrompt.endLine > selectionPrompt.startLine
-              ? `–${selectionPrompt.endLine}`
-              : ""}
-          </span>
-        </button>
+          {onAskSelection && (
+            <button
+              type="button"
+              className="code-selection-ask-pill"
+              onClick={() => {
+                onAskSelection({
+                  relPath: displayedFile,
+                  startLine: selectionPrompt.startLine,
+                  endLine: selectionPrompt.endLine,
+                  selectedText: selectionPrompt.selectedText
+                });
+                setSelectionPrompt(null);
+                window.getSelection()?.removeAllRanges();
+              }}
+            >
+              <Sparkles size={12} />
+              <span>
+                问拆解助手 L{selectionPrompt.startLine}
+                {selectionPrompt.endLine > selectionPrompt.startLine
+                  ? `–${selectionPrompt.endLine}`
+                  : ""}
+              </span>
+            </button>
+          )}
+          {onSendToNarrator && (
+            <button
+              type="button"
+              className="code-selection-ask-pill is-secondary"
+              onClick={() => {
+                onSendToNarrator({
+                  relPath: displayedFile,
+                  startLine: selectionPrompt.startLine,
+                  endLine: selectionPrompt.endLine,
+                  text: selectionPrompt.selectedText
+                });
+                setSelectionPrompt(null);
+                window.getSelection()?.removeAllRanges();
+              }}
+              title="仅将该选区加入拆解对话输入框附件，稍后再补充问题"
+            >
+              <Paperclip size={12} />
+              <span>
+                放入拆解 L{selectionPrompt.startLine}
+                {selectionPrompt.endLine > selectionPrompt.startLine
+                  ? `–${selectionPrompt.endLine}`
+                  : ""}
+              </span>
+            </button>
+          )}
+        </div>
       )}
 
       {touchingSteps.length > 0 && (

@@ -336,7 +336,7 @@ export function GuideDock({
 
   const globFileList = useMemo(() => {
     if (!activeStep || activeStep.actionKind !== "glob") return [];
-    const parsed = parseGlobFiles(activeStep.toolOutputPreview);
+    const parsed = parseGlobFiles(activeStep.toolOutputPreview, activeStep.toolName);
     return parsed.length > 0 ? parsed : [...new Set(activeStep.targetFiles.filter(Boolean))];
   }, [activeStep]);
 
@@ -486,7 +486,7 @@ export function GuideDock({
   const action = formatStepAction(activeStep);
   const priorAnchor = getPriorStepAnchor(session, activeIndex);
   const whyText = activeStep.narrator.why.trim();
-  const isContinuationWhy = activeIndex > 0 && whyText.length > 96;
+  const isContinuationWhy = activeIndex > 0 && whyText.length > 160;
   const isBucketedGlob = activeStep.actionKind === "glob" && globFileList.length > 6;
   const hideSinglePrimaryChip =
     activeStep.actionKind === "read" &&
@@ -752,18 +752,26 @@ export function GuideDock({
                   <span>原始思考</span>
                 </button>
 
-                {!activeStep.narrator.nextStepUsage && !activeStep.narrator.pitfalls?.length && (
-                  <button
-                    type="button"
-                    className="guide-chip-btn"
-                    disabled={renarrating}
-                    onClick={() => void handleRenarrate()}
-                    title="用最新版本解说词重析下一步用到的契约与易踩坑"
-                  >
-                    <RefreshCw size={12} className={renarrating ? "spin" : undefined} />
-                    <span>{renarrating ? "精讲中…" : "重新精讲"}</span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className={`guide-chip-btn${activeStep.narrator.source === "heuristic" ? " is-accent" : ""}`}
+                  disabled={renarrating}
+                  onClick={() => void handleRenarrate()}
+                  title={
+                    activeStep.narrator.source === "heuristic"
+                      ? "当前为快速本地摘要，点击立即用解说模型精讲这一步的因果与局部实现"
+                      : "用解说模型重新精讲这一步的因果与局部实现"
+                  }
+                >
+                  <RefreshCw size={12} className={renarrating ? "spin" : undefined} />
+                  <span>
+                    {renarrating
+                      ? "精讲中…"
+                      : activeStep.narrator.source === "heuristic"
+                        ? "AI 精讲"
+                        : "重新精讲"}
+                  </span>
+                </button>
 
                 {onAskStep && (
                   <button
@@ -806,6 +814,22 @@ export function GuideDock({
                   </button>
                 )}
               </div>
+
+              {Boolean(session?.filteredNoiseCount) && (
+                <span
+                  className="guide-noise-badge"
+                  title={(() => {
+                    const b = session?.filteredNoiseBreakdown;
+                    const parts: string[] = [];
+                    if (b?.["loop-repeat"]) parts.push(`重复打转 ${b["loop-repeat"]}`);
+                    if (b?.hallucination) parts.push(`幻觉报错 ${b.hallucination}`);
+                    if (b?.["empty-spin"]) parts.push(`无效空转 ${b["empty-spin"]}`);
+                    return `已自动精简 ${session?.filteredNoiseCount} 步无用打转${parts.length ? `（${parts.join(" · ")}）` : ""}，正常探索与排除错误答案的步骤均已保留`;
+                  })()}
+                >
+                  已精简 {session?.filteredNoiseCount} 步打转
+                </span>
+              )}
 
               {isStreaming && (
                 <button

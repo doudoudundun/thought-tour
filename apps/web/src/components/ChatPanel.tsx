@@ -1,5 +1,16 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+  type KeyboardEvent,
+  type ReactNode
+} from "react";
+import {
+  ArrowDown,
   Brain,
   Check,
   ChevronRight,
@@ -7,8 +18,13 @@ import {
   Compass,
   Copy,
   Download,
+  ExternalLink,
   FileCode2,
+  FilePlus,
   FileUp,
+  FolderSearch,
+  ImagePlus,
+  Paperclip,
   Play,
   Plus,
   RefreshCw,
@@ -18,19 +34,29 @@ import {
   ShieldCheck,
   Sparkles,
   Square,
+  Upload,
   Wrench,
   X
 } from "lucide-react";
 import type {
+  ChatAttachment,
   ChatChannel,
   ChatMessage,
   DissectionSkillSummary,
   LanguageKind,
   SessionDossier,
   TourSession,
-  TourStep
+  TourStep,
+  WorkspaceFileEntry
 } from "@thought-tour/shared";
-import { parseChatMarkdown, type ChatMdInline } from "../lib/chatMarkdown.js";
+import {
+  createCodeAttachment,
+  formatAttachmentSize,
+  MAX_CHAT_ATTACHMENTS,
+  readBrowserFilesAsAttachments
+} from "../lib/chatAttachments.js";
+import { useSmartAutoScroll } from "../lib/chatAutoScroll.js";
+import { parseChatMarkdown, type ChatMdBlock, type ChatMdInline } from "../lib/chatMarkdown.js";
 import { downloadTourMarkdown } from "../lib/exportTour.js";
 import { tokenizeDocumentCached } from "../lib/syntaxHighlight.js";
 
@@ -47,6 +73,8 @@ interface ChatPanelProps {
   displayedFile: string | null;
   inspectedLine: number | null;
   knownFiles?: ReadonlySet<string>;
+  workspaceFiles?: WorkspaceFileEntry[];
+  isVsCodeEmbed?: boolean;
   hasGraph: boolean;
   actorModelName?: string;
   narratorModelName?: string;
@@ -56,18 +84,24 @@ interface ChatPanelProps {
   sendingNarrator: boolean;
   pendingNarratorQuestion: string | null;
   analyzingDossier: boolean;
+  actorAttachments?: readonly ChatAttachment[];
+  narratorAttachments?: readonly ChatAttachment[];
   onChangeMode: (mode: ChatLayoutMode) => void;
   onChangeTab: (tab: ChatChannel) => void;
   onDockAsPane?: () => void;
   onClose: () => void;
-  onSendActor: (message: string, reset?: boolean) => Promise<void>;
+  onSendActor: (message: string, reset?: boolean, attachments?: ChatAttachment[]) => Promise<void>;
   onStopActor: () => Promise<void>;
-  onSendNarrator: (message: string, skillId: string) => Promise<void>;
+  onSendNarrator: (message: string, skillId: string, attachments?: ChatAttachment[]) => Promise<void>;
   onAnalyzeSession: (skillId: string, forceLlm?: boolean) => Promise<void>;
   onSelectStep: (stepIndex: number) => void;
   onInspectFile: (relPath: string, line?: number) => void;
   onResetSession: () => Promise<void>;
   onOpenHandoffDrawer?: () => void;
+  onAddAttachments?: (target: ChatChannel, incoming: readonly ChatAttachment[]) => void;
+  onRemoveAttachment?: (target: ChatChannel, attachmentId: string) => void;
+  onSendLeftToNarrator?: () => void;
+  onRequestVsCodePick?: (target: ChatChannel, kind: "image" | "file" | "any") => boolean;
 }
 
 function basename(path?: string | null): string {
@@ -148,12 +182,30 @@ function renderInlines(
   return inlines.map((item, idx) => {
     switch (item.type) {
       case "bold":
-        return <strong key={idx}>{item.text}</strong>;
+        return <strong key={idx}>{renderInlines(item.children, onInspectFile, onSelectStep)}</strong>;
+      case "italic":
+        return <em key={idx}>{renderInlines(item.children, onInspectFile, onSelectStep)}</em>;
+      case "strike":
+        return <del key={idx}>{renderInlines(item.children, onInspectFile, onSelectStep)}</del>;
       case "code":
         return (
           <code key={idx} className="chat-inline-code">
             {item.text}
           </code>
+        );
+      case "link":
+        return (
+          <a
+            key={idx}
+            className="chat-external-link"
+            href={item.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={item.url}
+          >
+            <span>{item.label}</span>
+            <ExternalLink size={10} />
+          </a>
         );
       case "fileRef":
         return (
@@ -187,12 +239,7 @@ function renderInlines(
 }
 
 function StreamingThinkingBox({ reasoning }: { reasoning: string }) {
-  const preRef = useRef<HTMLPreElement>(null);
-
-  useEffect(() => {
-    const el = preRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [reasoning]);
+  const scroll = useSmartAutoScroll<HTMLPreElement>({ contentKey: reasoning.length });
 
   return (
     <div className="chat-stream-thinking">
@@ -200,15 +247,134 @@ function StreamingThinkingBox({ reasoning }: { reasoning: string }) {
         <Brain size={11} />
         <span>实时思维链</span>
       </div>
-      <pre ref={preRef}>{reasoning}</pre>
+      <pre
+        ref={scroll.scrollRef}
+        onScroll={scroll.onScroll}
+        onWheel={scroll.onWheel}
+      >
+        {reasoning}
+      </pre>
     </div>
   );
+}
+
+function renderMarkdownBlocks(
+  blocks: ChatMdBlock[],
+  streaming: boolean,
+  onInspectFile: (relPath: string, line?: number) => void,
+  onSelectStep: (stepIndex: number) => void
+): ReactNode {
+  return blocks.map((block, i) => {
+    const isLastText = streaming && i === blocks.length - 1 && block.type !== "code";
+    const caret = isLastText ? <span className="chat-stream-caret" aria-hidden="true" /> : null;
+    switch (block.type) {
+      case "heading":
+        return (
+          <div key={i} className={`chat-md-h is-h${block.level}`}>
+            {renderInlines(block.inlines, onInspectFile, onSelectStep)}
+            {caret}
+          </div>
+        );
+      case "code":
+        return (
+          <CodeFenceBlock
+            key={i}
+            code={block.code}
+            language={block.language}
+            rawLang={block.rawLang}
+            closed={block.closed}
+          />
+        );
+      case "blockquote":
+        return (
+          <blockquote key={i} className="chat-md-quote">
+            {renderMarkdownBlocks(block.blocks, false, onInspectFile, onSelectStep)}
+            {caret}
+          </blockquote>
+        );
+      case "table":
+        return (
+          <div key={i} className="chat-md-table-wrap">
+            <table className="chat-md-table">
+              <thead>
+                <tr>
+                  {block.headers.map((cell, cIdx) => (
+                    <th key={cIdx} style={{ textAlign: block.alignments[cIdx] ?? "left" }}>
+                      {renderInlines(cell, onInspectFile, onSelectStep)}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {block.rows.map((row, rIdx) => (
+                  <tr key={rIdx}>
+                    {row.map((cell, cIdx) => (
+                      <td key={cIdx} style={{ textAlign: block.alignments[cIdx] ?? "left" }}>
+                        {renderInlines(cell, onInspectFile, onSelectStep)}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {caret}
+          </div>
+        );
+      case "bullet":
+        return (
+          <div
+            key={i}
+            className="chat-md-bullet"
+            style={block.indent ? { marginLeft: block.indent * 14 } : undefined}
+          >
+            {block.checked !== undefined ? (
+              <span
+                className={`chat-md-check${block.checked ? " is-checked" : ""}`}
+                aria-label={block.checked ? "已完成" : "待完成"}
+              >
+                {block.checked ? <Check size={9} /> : null}
+              </span>
+            ) : (
+              <span aria-hidden="true">·</span>
+            )}
+            <span>
+              {renderInlines(block.inlines, onInspectFile, onSelectStep)}
+              {caret}
+            </span>
+          </div>
+        );
+      case "numbered":
+        return (
+          <div
+            key={i}
+            className="chat-md-bullet"
+            style={block.indent ? { marginLeft: block.indent * 14 } : undefined}
+          >
+            <span className="chat-md-num">{block.num}</span>
+            <span>
+              {renderInlines(block.inlines, onInspectFile, onSelectStep)}
+              {caret}
+            </span>
+          </div>
+        );
+      case "hr":
+        return <hr key={i} className="chat-md-hr" />;
+      default:
+        return (
+          <p key={i} className="chat-md-p">
+            {renderInlines(block.inlines, onInspectFile, onSelectStep)}
+            {caret}
+          </p>
+        );
+    }
+  });
 }
 
 function ChatMarkdownBody({
   content,
   streaming,
   knownFiles,
+  repoRoot,
   stepCount,
   onInspectFile,
   onSelectStep
@@ -216,66 +382,458 @@ function ChatMarkdownBody({
   content: string;
   streaming?: boolean;
   knownFiles?: ReadonlySet<string>;
+  repoRoot?: string;
   stepCount: number;
   onInspectFile: (relPath: string, line?: number) => void;
   onSelectStep: (stepIndex: number) => void;
 }) {
-  const blocks = parseChatMarkdown(content, { knownFiles, stepCount });
+  const blocks = parseChatMarkdown(content, { knownFiles, stepCount, repoRoot });
   return (
     <div className="chat-md">
-      {blocks.map((block, i) => {
-        const isLastText = streaming && i === blocks.length - 1 && block.type !== "code";
-        const caret = isLastText ? <span className="chat-stream-caret" aria-hidden="true" /> : null;
-        switch (block.type) {
-          case "heading":
-            return (
-              <div key={i} className={`chat-md-h is-h${block.level}`}>
-                {renderInlines(block.inlines, onInspectFile, onSelectStep)}
-                {caret}
-              </div>
-            );
-          case "code":
-            return (
-              <CodeFenceBlock
-                key={i}
-                code={block.code}
-                language={block.language}
-                rawLang={block.rawLang}
-                closed={block.closed}
-              />
-            );
-          case "bullet":
-            return (
-              <div key={i} className="chat-md-bullet">
-                <span aria-hidden="true">·</span>
-                <span>
-                  {renderInlines(block.inlines, onInspectFile, onSelectStep)}
-                  {caret}
-                </span>
-              </div>
-            );
-          case "numbered":
-            return (
-              <div key={i} className="chat-md-bullet">
-                <span className="chat-md-num">{block.num}</span>
-                <span>
-                  {renderInlines(block.inlines, onInspectFile, onSelectStep)}
-                  {caret}
-                </span>
-              </div>
-            );
-          case "hr":
-            return <hr key={i} className="chat-md-hr" />;
-          default:
-            return (
-              <p key={i} className="chat-md-p">
-                {renderInlines(block.inlines, onInspectFile, onSelectStep)}
-                {caret}
-              </p>
-            );
-        }
-      })}
+      {renderMarkdownBlocks(blocks, Boolean(streaming), onInspectFile, onSelectStep)}
     </div>
+  );
+}
+
+function attachmentSourceBadge(source?: ChatAttachment["source"]): string | null {
+  switch (source) {
+    case "left-pane":
+      return "左侧";
+    case "vscode":
+      return "VS Code";
+    case "workspace":
+      return "工作区";
+    case "paste":
+      return "粘贴";
+    case "drop":
+      return "拖入";
+    default:
+      return null;
+  }
+}
+
+function attachmentLineLabel(att: ChatAttachment): string {
+  if (att.startLine === undefined) return "";
+  return att.endLine && att.endLine !== att.startLine
+    ? `:L${att.startLine}–${att.endLine}`
+    : `:L${att.startLine}`;
+}
+
+function MessageAttachmentsList({
+  attachments,
+  onInspectFile,
+  onPreviewImage
+}: {
+  attachments?: readonly ChatAttachment[];
+  onInspectFile: (relPath: string, line?: number) => void;
+  onPreviewImage: (src: string, name: string) => void;
+}) {
+  if (!attachments?.length) return null;
+  return (
+    <div className="chat-msg-attachments">
+      {attachments.map((att) =>
+        att.kind === "image" && att.dataUrl ? (
+          <button
+            key={att.id}
+            type="button"
+            className="chat-msg-img-thumb"
+            onClick={() => onPreviewImage(att.dataUrl!, att.name)}
+            title={`查看大图：${att.name}`}
+          >
+            <img src={att.dataUrl} alt={att.name} />
+          </button>
+        ) : att.relPath ? (
+          <button
+            key={att.id}
+            type="button"
+            className="chat-msg-file-chip is-clickable"
+            onClick={() => onInspectFile(att.relPath!, att.startLine)}
+            title={`打开 ${att.relPath}${attachmentLineLabel(att)}`}
+          >
+            <FileCode2 size={11} />
+            <span>
+              {att.name}
+              {attachmentLineLabel(att)}
+            </span>
+          </button>
+        ) : (
+          <span key={att.id} className="chat-msg-file-chip" title={att.name}>
+            <Paperclip size={11} />
+            <span>{att.name}</span>
+          </span>
+        )
+      )}
+    </div>
+  );
+}
+
+function useChatAttachmentsController(options: {
+  channel: ChatChannel;
+  disabled: boolean;
+  workspaceFiles: readonly WorkspaceFileEntry[];
+  exploredFiles: ReadonlySet<string>;
+  isVsCodeEmbed: boolean;
+  onAddAttachments?: (target: ChatChannel, incoming: readonly ChatAttachment[]) => void;
+  onRequestVsCodePick?: (target: ChatChannel, kind: "image" | "file" | "any") => boolean;
+}) {
+  const {
+    channel,
+    disabled,
+    workspaceFiles,
+    exploredFiles,
+    isVsCodeEmbed,
+    onAddAttachments,
+    onRequestVsCodePick
+  } = options;
+  const [dragActive, setDragActive] = useState(false);
+  const [warning, setWarning] = useState<string | null>(null);
+  const [wsOpen, setWsOpen] = useState(false);
+  const [wsQuery, setWsQuery] = useState("");
+  const [wsScope, setWsScope] = useState<"all" | "unseen">("all");
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragDepthRef = useRef(0);
+
+  const showWarning = useCallback((msg: string) => {
+    setWarning(msg);
+    window.setTimeout(() => {
+      setWarning((prev) => (prev === msg ? null : prev));
+    }, 3500);
+  }, []);
+
+  const addBrowserFiles = useCallback(
+    async (files: FileList | readonly File[], source: "upload" | "paste" | "drop") => {
+      if (disabled || !onAddAttachments) return;
+      const { attachments, warnings } = await readBrowserFilesAsAttachments(files, source);
+      if (warnings.length) showWarning(warnings[0]);
+      if (attachments.length) onAddAttachments(channel, attachments);
+    },
+    [channel, disabled, onAddAttachments, showWarning]
+  );
+
+  const handlePaste = useCallback(
+    (e: ClipboardEvent<HTMLTextAreaElement>) => {
+      if (disabled) return;
+      const clipboardFiles = Array.from(e.clipboardData?.files ?? []);
+      const itemFiles: File[] = [];
+      if (!clipboardFiles.length && e.clipboardData?.items) {
+        for (const item of Array.from(e.clipboardData.items)) {
+          if (item.kind === "file") {
+            const file = item.getAsFile();
+            if (file) itemFiles.push(file);
+          }
+        }
+      }
+      const files = clipboardFiles.length ? clipboardFiles : itemFiles;
+      if (files.length > 0) {
+        e.preventDefault();
+        void addBrowserFiles(files, "paste");
+      }
+    },
+    [addBrowserFiles, disabled]
+  );
+
+  const handleDragEnter = useCallback(
+    (e: DragEvent<HTMLElement>) => {
+      if (disabled || !e.dataTransfer?.types.includes("Files")) return;
+      e.preventDefault();
+      dragDepthRef.current += 1;
+      setDragActive(true);
+    },
+    [disabled]
+  );
+
+  const handleDragOver = useCallback(
+    (e: DragEvent<HTMLElement>) => {
+      if (disabled || !e.dataTransfer?.types.includes("Files")) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+    },
+    [disabled]
+  );
+
+  const handleDragLeave = useCallback((e: DragEvent<HTMLElement>) => {
+    if (!e.dataTransfer?.types.includes("Files")) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragActive(false);
+  }, []);
+
+  const handleDrop = useCallback(
+    (e: DragEvent<HTMLElement>) => {
+      if (disabled || !e.dataTransfer?.files?.length) {
+        dragDepthRef.current = 0;
+        setDragActive(false);
+        return;
+      }
+      e.preventDefault();
+      dragDepthRef.current = 0;
+      setDragActive(false);
+      void addBrowserFiles(e.dataTransfer.files, "drop");
+    },
+    [addBrowserFiles, disabled]
+  );
+
+  const pickImages = useCallback(() => {
+    if (disabled) return;
+    if (isVsCodeEmbed && onRequestVsCodePick?.(channel, "image")) return;
+    imageInputRef.current?.click();
+  }, [channel, disabled, isVsCodeEmbed, onRequestVsCodePick]);
+
+  const pickFiles = useCallback(() => {
+    if (disabled) return;
+    if (isVsCodeEmbed && onRequestVsCodePick?.(channel, "file")) return;
+    fileInputRef.current?.click();
+  }, [channel, disabled, isVsCodeEmbed, onRequestVsCodePick]);
+
+  const unseenCount = useMemo(
+    () => workspaceFiles.filter((f) => !exploredFiles.has(f.relPath)).length,
+    [exploredFiles, workspaceFiles]
+  );
+
+  const filteredWorkspaceFiles = useMemo(() => {
+    const q = wsQuery.trim().toLowerCase();
+    const out: WorkspaceFileEntry[] = [];
+    for (const file of workspaceFiles) {
+      if (wsScope === "unseen" && exploredFiles.has(file.relPath)) continue;
+      if (q && !file.relPath.toLowerCase().includes(q)) continue;
+      out.push(file);
+      if (out.length >= 60) break;
+    }
+    return out;
+  }, [exploredFiles, workspaceFiles, wsQuery, wsScope]);
+
+  const addWorkspaceFile = useCallback(
+    (entry: WorkspaceFileEntry) => {
+      onAddAttachments?.(
+        channel,
+        [createCodeAttachment({ relPath: entry.relPath, size: entry.size, source: "workspace" })]
+      );
+      setWsOpen(false);
+    },
+    [channel, onAddAttachments]
+  );
+
+  return {
+    dragActive,
+    warning,
+    wsOpen,
+    setWsOpen,
+    wsQuery,
+    setWsQuery,
+    wsScope,
+    setWsScope,
+    imageInputRef,
+    fileInputRef,
+    unseenCount,
+    filteredWorkspaceFiles,
+    isUnseenFile: (relPath: string) => !exploredFiles.has(relPath),
+    addBrowserFiles,
+    addWorkspaceFile,
+    handlePaste,
+    handleDragEnter,
+    handleDragOver,
+    handleDragLeave,
+    handleDrop,
+    pickImages,
+    pickFiles
+  };
+}
+
+function ComposerAttachmentControls({
+  ctrl,
+  channel,
+  drafts,
+  disabled,
+  workspaceFilesCount,
+  hasLeftButton,
+  onRemoveAttachment,
+  onPreviewImage,
+  onSendLeftToNarrator
+}: {
+  ctrl: ReturnType<typeof useChatAttachmentsController>;
+  channel: ChatChannel;
+  drafts: readonly ChatAttachment[];
+  disabled: boolean;
+  workspaceFilesCount: number;
+  hasLeftButton?: boolean;
+  onRemoveAttachment?: (target: ChatChannel, id: string) => void;
+  onPreviewImage: (src: string, name: string) => void;
+  onSendLeftToNarrator?: () => void;
+}) {
+  return (
+    <>
+      <input
+        ref={ctrl.imageInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/gif"
+        multiple
+        hidden
+        onChange={(e) => {
+          if (e.target.files?.length) void ctrl.addBrowserFiles(e.target.files, "upload");
+          e.target.value = "";
+        }}
+      />
+      <input
+        ref={ctrl.fileInputRef}
+        type="file"
+        multiple
+        hidden
+        onChange={(e) => {
+          if (e.target.files?.length) void ctrl.addBrowserFiles(e.target.files, "upload");
+          e.target.value = "";
+        }}
+      />
+
+      {ctrl.wsOpen && (
+        <div className="chat-ws-picker-popover" role="dialog" aria-label="选择工作区文件">
+          <div className="chat-ws-picker-head">
+            <input
+              type="search"
+              className="input input-mono"
+              placeholder="筛选工作区文件（含未探索目录/脚本）…"
+              value={ctrl.wsQuery}
+              autoFocus
+              onChange={(e) => ctrl.setWsQuery(e.target.value)}
+            />
+            <div className="chat-ws-picker-tabs">
+              <button
+                type="button"
+                className={`chat-tool-btn${ctrl.wsScope === "all" ? " active" : ""}`}
+                onClick={() => ctrl.setWsScope("all")}
+              >
+                全部 ({workspaceFilesCount})
+              </button>
+              <button
+                type="button"
+                className={`chat-tool-btn${ctrl.wsScope === "unseen" ? " active" : ""}`}
+                onClick={() => ctrl.setWsScope("unseen")}
+              >
+                未探索 ({ctrl.unseenCount})
+              </button>
+            </div>
+            <button
+              type="button"
+              className="btn-icon"
+              onClick={() => ctrl.setWsOpen(false)}
+              aria-label="关闭文件选择器"
+            >
+              <X size={13} />
+            </button>
+          </div>
+          <div className="chat-ws-picker-list">
+            {ctrl.filteredWorkspaceFiles.map((file) => {
+              const unseen = ctrl.isUnseenFile(file.relPath);
+              return (
+                <button
+                  key={file.relPath}
+                  type="button"
+                  className="chat-ws-picker-row"
+                  onClick={() => ctrl.addWorkspaceFile(file)}
+                  title={file.relPath}
+                >
+                  <span className="chat-ws-picker-path">{file.relPath}</span>
+                  {unseen && <span className="chat-ws-picker-badge is-unseen">未探索</span>}
+                </button>
+              );
+            })}
+            {!ctrl.filteredWorkspaceFiles.length && (
+              <div className="symbol-empty">没有匹配的工作区文件</div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {drafts.length > 0 && (
+        <div className="chat-attachment-strip" aria-label="待发送附件">
+          {drafts.map((att) => {
+            const badge = attachmentSourceBadge(att.source);
+            const size = formatAttachmentSize(att.size);
+            return (
+              <div key={att.id} className="chat-draft-att" title={att.relPath || att.name}>
+                {att.kind === "image" && att.dataUrl ? (
+                  <img
+                    className="chat-draft-att-thumb"
+                    src={att.dataUrl}
+                    alt={att.name}
+                    onClick={() => onPreviewImage(att.dataUrl!, att.name)}
+                    style={{ cursor: "zoom-in" }}
+                  />
+                ) : (
+                  <FileCode2 size={12} />
+                )}
+                <span className="chat-draft-att-name">
+                  {att.name}
+                  {attachmentLineLabel(att)}
+                </span>
+                {badge ? (
+                  <span className="chat-draft-att-tag">{badge}</span>
+                ) : size ? (
+                  <span className="chat-draft-att-tag">{size}</span>
+                ) : null}
+                {onRemoveAttachment && (
+                  <button
+                    type="button"
+                    className="chat-draft-att-rm"
+                    onClick={() => onRemoveAttachment(channel, att.id)}
+                    aria-label={`移除附件 ${att.name}`}
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <div className="chat-composer-toolbar">
+        <button
+          type="button"
+          className="chat-tool-btn"
+          disabled={disabled || drafts.length >= MAX_CHAT_ATTACHMENTS}
+          onClick={ctrl.pickImages}
+          title="上传或截图粘贴图片（也支持直接粘贴/拖拽）"
+        >
+          <ImagePlus size={11} />
+          <span>图片</span>
+        </button>
+        <button
+          type="button"
+          className="chat-tool-btn"
+          disabled={disabled || drafts.length >= MAX_CHAT_ATTACHMENTS}
+          onClick={ctrl.pickFiles}
+          title="上传本地代码/文本文件（或拖入对话框）"
+        >
+          <FilePlus size={11} />
+          <span>文件</span>
+        </button>
+        {workspaceFilesCount > 0 && (
+          <button
+            type="button"
+            className={`chat-tool-btn${ctrl.wsOpen ? " active" : ""}`}
+            disabled={disabled || drafts.length >= MAX_CHAT_ATTACHMENTS}
+            onClick={() => ctrl.setWsOpen((v) => !v)}
+            title="从工作区选取文件（包括未被模型探索到的文件）"
+          >
+            <FolderSearch size={11} />
+            <span>工作区</span>
+          </button>
+        )}
+        {hasLeftButton && onSendLeftToNarrator && (
+          <button
+            type="button"
+            className="chat-tool-btn"
+            disabled={disabled || drafts.length >= MAX_CHAT_ATTACHMENTS}
+            onClick={onSendLeftToNarrator}
+            title="一键把左侧当前文件/选区/打开的图片放入拆解附件"
+          >
+            <Paperclip size={11} />
+            <span>引入左侧</span>
+          </button>
+        )}
+        {ctrl.warning && <span className="chat-att-warn">{ctrl.warning}</span>}
+      </div>
+    </>
   );
 }
 
@@ -289,6 +847,8 @@ export function ChatPanel({
   activeStep,
   displayedFile,
   knownFiles,
+  workspaceFiles = [],
+  isVsCodeEmbed = false,
   hasGraph,
   actorModelName,
   narratorModelName,
@@ -298,6 +858,8 @@ export function ChatPanel({
   sendingNarrator,
   pendingNarratorQuestion,
   analyzingDossier,
+  actorAttachments = [],
+  narratorAttachments = [],
   onChangeMode,
   onChangeTab,
   onDockAsPane,
@@ -309,12 +871,35 @@ export function ChatPanel({
   onSelectStep,
   onInspectFile,
   onResetSession,
-  onOpenHandoffDrawer
+  onOpenHandoffDrawer,
+  onAddAttachments,
+  onRemoveAttachment,
+  onSendLeftToNarrator,
+  onRequestVsCodePick
 }: ChatPanelProps) {
   const [selectedSkillId, setSelectedSkillId] = useState<string>(
     session?.activeSkillId || skills[0]?.id || "intent-dissector"
   );
   const [dossierOpen, setDossierOpen] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; name: string } | null>(null);
+
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") setLightboxImage(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightboxImage]);
+
+  const exploredFiles = useMemo(() => {
+    const set = new Set<string>();
+    for (const step of session?.steps ?? []) {
+      if (step.primaryFile) set.add(step.primaryFile);
+      for (const file of step.targetFiles) set.add(file);
+    }
+    return set;
+  }, [session?.steps]);
 
   useEffect(() => {
     if (session?.activeSkillId) {
@@ -405,16 +990,24 @@ export function ChatPanel({
             session={session}
             messages={actorMessages}
             knownFiles={knownFiles}
+            workspaceFiles={workspaceFiles}
+            exploredFiles={exploredFiles}
+            isVsCodeEmbed={isVsCodeEmbed}
             hasGraph={hasGraph}
             isRunning={isRunning}
             sending={sendingActor}
             modelName={session?.actorModel || actorModelName}
+            draftAttachments={actorAttachments}
             onSend={onSendActor}
             onStop={onStopActor}
             onSelectStep={onSelectStep}
             onInspectFile={onInspectFile}
             onResetSession={onResetSession}
             onOpenHandoffDrawer={onOpenHandoffDrawer}
+            onAddAttachments={onAddAttachments}
+            onRemoveAttachment={onRemoveAttachment}
+            onRequestVsCodePick={onRequestVsCodePick}
+            onPreviewImage={(src, name) => setLightboxImage({ src, name })}
           />
         )}
 
@@ -424,6 +1017,9 @@ export function ChatPanel({
             activeStep={activeStep}
             displayedFile={displayedFile}
             knownFiles={knownFiles}
+            workspaceFiles={workspaceFiles}
+            exploredFiles={exploredFiles}
+            isVsCodeEmbed={isVsCodeEmbed}
             messages={narratorMessages}
             hasGraph={hasGraph}
             skills={skills}
@@ -435,6 +1031,7 @@ export function ChatPanel({
             pendingQuestion={pendingNarratorQuestion}
             modelName={session?.narratorModel || narratorModelName}
             focusTrigger={focusTrigger}
+            draftAttachments={narratorAttachments}
             onChangeSkill={(id) => {
               setSelectedSkillId(id);
               if (session?.steps.length) {
@@ -449,12 +1046,37 @@ export function ChatPanel({
               }
             }}
             onReanalyze={() => void onAnalyzeSession(selectedSkillId, true)}
-            onSend={(text) => onSendNarrator(text, selectedSkillId)}
+            onSend={(text, attachments) => onSendNarrator(text, selectedSkillId, attachments)}
             onSelectStep={onSelectStep}
             onInspectFile={onInspectFile}
+            onAddAttachments={onAddAttachments}
+            onRemoveAttachment={onRemoveAttachment}
+            onSendLeftToNarrator={onSendLeftToNarrator}
+            onRequestVsCodePick={onRequestVsCodePick}
+            onPreviewImage={(src, name) => setLightboxImage({ src, name })}
           />
         )}
       </div>
+
+      {lightboxImage && (
+        <div
+          className="chat-image-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`预览图片 ${lightboxImage.name}`}
+          onClick={() => setLightboxImage(null)}
+        >
+          <div className="chat-image-lightbox-card" onClick={(e) => e.stopPropagation()}>
+            <img src={lightboxImage.src} alt={lightboxImage.name} />
+            <div className="chat-image-lightbox-bar">
+              <span>{lightboxImage.name}</span>
+              <button type="button" className="btn btn-sm" onClick={() => setLightboxImage(null)}>
+                关闭 (Esc)
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </aside>
   );
 }
@@ -463,49 +1085,70 @@ function ActorBox({
   session,
   messages,
   knownFiles,
+  workspaceFiles,
+  exploredFiles,
+  isVsCodeEmbed,
   hasGraph,
   isRunning,
   sending,
   modelName,
+  draftAttachments,
   onSend,
   onStop,
   onSelectStep,
   onInspectFile,
   onResetSession,
-  onOpenHandoffDrawer
+  onOpenHandoffDrawer,
+  onAddAttachments,
+  onRemoveAttachment,
+  onRequestVsCodePick,
+  onPreviewImage
 }: {
   session: TourSession | null;
   messages: ChatMessage[];
   knownFiles?: ReadonlySet<string>;
+  workspaceFiles: readonly WorkspaceFileEntry[];
+  exploredFiles: ReadonlySet<string>;
+  isVsCodeEmbed: boolean;
   hasGraph: boolean;
   isRunning: boolean;
   sending: boolean;
   modelName?: string;
-  onSend: (message: string, reset?: boolean) => Promise<void>;
+  draftAttachments: readonly ChatAttachment[];
+  onSend: (message: string, reset?: boolean, attachments?: ChatAttachment[]) => Promise<void>;
   onStop: () => Promise<void>;
   onSelectStep: (stepIndex: number) => void;
   onInspectFile: (relPath: string, line?: number) => void;
   onResetSession: () => Promise<void>;
   onOpenHandoffDrawer?: () => void;
+  onAddAttachments?: (target: ChatChannel, incoming: readonly ChatAttachment[]) => void;
+  onRemoveAttachment?: (target: ChatChannel, id: string) => void;
+  onRequestVsCodePick?: (target: ChatChannel, kind: "image" | "file" | "any") => boolean;
+  onPreviewImage: (src: string, name: string) => void;
 }) {
   const [input, setInput] = useState("");
-  const scrollRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [
-    messages.length,
-    messages[messages.length - 1]?.status,
-    messages[messages.length - 1]?.content,
-    messages[messages.length - 1]?.reasoning
-  ]);
+  const lastMsg = messages[messages.length - 1];
+  const scroll = useSmartAutoScroll({
+    contentKey: `${messages.length}:${lastMsg?.status ?? ""}:${lastMsg?.content.length ?? 0}:${lastMsg?.reasoning?.length ?? 0}`,
+    resetKey: session?.id
+  });
+  const attCtrl = useChatAttachmentsController({
+    channel: "actor",
+    disabled: !hasGraph || isRunning || sending,
+    workspaceFiles,
+    exploredFiles,
+    isVsCodeEmbed,
+    onAddAttachments,
+    onRequestVsCodePick
+  });
 
   const submit = () => {
     const trimmed = input.trim();
-    if (!trimmed || !hasGraph || isRunning || sending) return;
+    if ((!trimmed && !draftAttachments.length) || !hasGraph || isRunning || sending) return;
+    const toSend = draftAttachments.length ? [...draftAttachments] : undefined;
     setInput("");
-    void onSend(trimmed, false);
+    scroll.jumpToBottom("auto");
+    void onSend(trimmed, false, toSend);
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -516,7 +1159,20 @@ function ActorBox({
   };
 
   return (
-    <section className="chat-channel-box" aria-label="干活模型聊天框">
+    <section
+      className="chat-channel-box"
+      aria-label="干活模型聊天框"
+      onDragEnter={attCtrl.handleDragEnter}
+      onDragOver={attCtrl.handleDragOver}
+      onDragLeave={attCtrl.handleDragLeave}
+      onDrop={attCtrl.handleDrop}
+    >
+      {attCtrl.dragActive && (
+        <div className="chat-drop-overlay">
+          <Upload size={22} />
+          <span>松开即可添加图片或文件给干活模型</span>
+        </div>
+      )}
       <div className="chat-subbar">
         <div className="chat-subbar-meta">
           <Wrench size={12} />
@@ -551,8 +1207,19 @@ function ActorBox({
         </div>
       </div>
 
-      <div className="chat-scroll" ref={scrollRef}>
-        {messages.length === 0 ? (
+      <div className="chat-scroll-host">
+        <div
+          className="chat-scroll"
+          ref={scroll.scrollRef}
+          tabIndex={-1}
+          onScroll={scroll.onScroll}
+          onWheel={scroll.onWheel}
+          onPointerDown={scroll.onPointerDown}
+          onTouchStart={scroll.onTouchStart}
+          onTouchMove={scroll.onTouchMove}
+          onKeyDown={scroll.onKeyDown}
+        >
+          {messages.length === 0 ? (
           <div className="chat-empty-hint">
             <p>向执行模型下达探索或排查指令。</p>
             <span>在同一会话继续追问，右侧探索图会沿着既有发现继续向外生长。</span>
@@ -570,6 +1237,11 @@ function ActorBox({
                 }${msg.status === "error" ? " is-error" : ""}`}
               >
                 <div className="chat-bubble-body">
+                  <MessageAttachmentsList
+                    attachments={msg.attachments}
+                    onInspectFile={onInspectFile}
+                    onPreviewImage={onPreviewImage}
+                  />
                   {msg.status === "pending" && msg.reasoning && (
                     <StreamingThinkingBox reasoning={msg.reasoning} />
                   )}
@@ -582,6 +1254,7 @@ function ActorBox({
                       content={msg.content}
                       streaming={msg.status === "pending"}
                       knownFiles={knownFiles}
+                      repoRoot={session?.repoRoot}
                       stepCount={session?.steps.length ?? 0}
                       onInspectFile={onInspectFile}
                       onSelectStep={onSelectStep}
@@ -640,47 +1313,72 @@ function ActorBox({
             );
           })
         )}
-      </div>
-
-      <div className="chat-composer">
-        <textarea
-          className="chat-textarea"
-          rows={2}
-          value={input}
-          disabled={!hasGraph}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={onKeyDown}
-          placeholder={
-            !hasGraph
-              ? "请先在左上角选择本地仓库…"
-              : session?.steps.length
-                ? "继续追问或下达下一步探索要求 (Enter 发送)…"
-                : "输入探索任务 (Enter 发送)…"
-          }
-          aria-label="向干活模型发送消息"
-        />
-        {isRunning ? (
+        </div>
+        {!scroll.isPinned && scroll.isScrollable && (
           <button
             type="button"
-            className="btn btn-danger chat-send-btn"
-            onClick={() => void onStop()}
-            title="停止当前执行"
-            aria-label="停止执行"
+            className="chat-jump-bottom-btn"
+            onClick={() => scroll.jumpToBottom("smooth")}
+            title="恢复自动滚动并回到底部"
           >
-            <Square size={12} />
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="btn btn-primary chat-send-btn"
-            disabled={!hasGraph || !input.trim() || sending}
-            onClick={submit}
-            title="发送给干活模型 (Enter)"
-            aria-label="发送给干活模型"
-          >
-            <Play size={12} />
+            {scroll.hasNewContentBelow && <span className="chat-jump-dot" />}
+            <ArrowDown size={11} />
+            <span>{scroll.hasNewContentBelow ? "有新输出 · 回到底部" : "回到底部"}</span>
           </button>
         )}
+      </div>
+
+      <div className="chat-composer-wrap">
+        <ComposerAttachmentControls
+          ctrl={attCtrl}
+          channel="actor"
+          drafts={draftAttachments}
+          disabled={!hasGraph || isRunning || sending}
+          workspaceFilesCount={workspaceFiles.length}
+          onRemoveAttachment={onRemoveAttachment}
+          onPreviewImage={onPreviewImage}
+        />
+        <div className="chat-composer">
+          <textarea
+            className="chat-textarea"
+            rows={2}
+            value={input}
+            disabled={!hasGraph}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={onKeyDown}
+            onPaste={attCtrl.handlePaste}
+            placeholder={
+              !hasGraph
+                ? "请先在左上角选择本地仓库…"
+                : session?.steps.length
+                  ? "继续追问或下达下一步探索要求（可粘贴/拖入图片或文件，Enter 发送）…"
+                  : "输入探索任务（可粘贴/拖入图片或文件，Enter 发送）…"
+            }
+            aria-label="向干活模型发送消息"
+          />
+          {isRunning ? (
+            <button
+              type="button"
+              className="btn btn-danger chat-send-btn"
+              onClick={() => void onStop()}
+              title="停止当前执行"
+              aria-label="停止执行"
+            >
+              <Square size={12} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-primary chat-send-btn"
+              disabled={!hasGraph || (!input.trim() && !draftAttachments.length) || sending}
+              onClick={submit}
+              title="发送给干活模型 (Enter)"
+              aria-label="发送给干活模型"
+            >
+              <Play size={12} />
+            </button>
+          )}
+        </div>
       </div>
     </section>
   );
@@ -691,6 +1389,9 @@ function NarratorBox({
   activeStep,
   displayedFile,
   knownFiles,
+  workspaceFiles,
+  exploredFiles,
+  isVsCodeEmbed,
   messages,
   hasGraph,
   skills,
@@ -702,17 +1403,26 @@ function NarratorBox({
   pendingQuestion,
   modelName,
   focusTrigger,
+  draftAttachments,
   onChangeSkill,
   onToggleDossier,
   onReanalyze,
   onSend,
   onSelectStep,
-  onInspectFile
+  onInspectFile,
+  onAddAttachments,
+  onRemoveAttachment,
+  onSendLeftToNarrator,
+  onRequestVsCodePick,
+  onPreviewImage
 }: {
   session: TourSession | null;
   activeStep: TourStep | null;
   displayedFile: string | null;
   knownFiles?: ReadonlySet<string>;
+  workspaceFiles: readonly WorkspaceFileEntry[];
+  exploredFiles: ReadonlySet<string>;
+  isVsCodeEmbed: boolean;
   messages: ChatMessage[];
   hasGraph: boolean;
   skills: DissectionSkillSummary[];
@@ -724,16 +1434,35 @@ function NarratorBox({
   pendingQuestion: string | null;
   modelName?: string;
   focusTrigger: number;
+  draftAttachments: readonly ChatAttachment[];
   onChangeSkill: (skillId: string) => void;
   onToggleDossier: () => void;
   onReanalyze: () => void;
-  onSend: (message: string) => Promise<void>;
+  onSend: (message: string, attachments?: ChatAttachment[]) => Promise<void>;
   onSelectStep: (stepIndex: number) => void;
   onInspectFile: (relPath: string, line?: number) => void;
+  onAddAttachments?: (target: ChatChannel, incoming: readonly ChatAttachment[]) => void;
+  onRemoveAttachment?: (target: ChatChannel, id: string) => void;
+  onSendLeftToNarrator?: () => void;
+  onRequestVsCodePick?: (target: ChatChannel, kind: "image" | "file" | "any") => boolean;
+  onPreviewImage: (src: string, name: string) => void;
 }) {
   const [input, setInput] = useState("");
-  const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const lastMsg = messages[messages.length - 1];
+  const scroll = useSmartAutoScroll({
+    contentKey: `${messages.length}:${lastMsg?.status ?? ""}:${lastMsg?.content.length ?? 0}:${lastMsg?.toolTraces?.length ?? 0}:${pendingQuestion ?? ""}:${sending ? 1 : 0}`,
+    resetKey: session?.id
+  });
+  const attCtrl = useChatAttachmentsController({
+    channel: "narrator",
+    disabled: !hasGraph || sending,
+    workspaceFiles,
+    exploredFiles,
+    isVsCodeEmbed,
+    onAddAttachments,
+    onRequestVsCodePick
+  });
 
   useEffect(() => {
     if (focusTrigger > 0) {
@@ -741,22 +1470,13 @@ function NarratorBox({
     }
   }, [focusTrigger]);
 
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [
-    messages.length,
-    messages[messages.length - 1]?.content,
-    messages[messages.length - 1]?.status,
-    pendingQuestion,
-    sending
-  ]);
-
   const submit = () => {
     const trimmed = input.trim();
-    if (!trimmed || !hasGraph || sending) return;
+    if ((!trimmed && !draftAttachments.length) || !hasGraph || sending) return;
+    const toSend = draftAttachments.length ? [...draftAttachments] : undefined;
     setInput("");
-    void onSend(trimmed);
+    scroll.jumpToBottom("auto");
+    void onSend(trimmed, toSend);
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -943,7 +1663,30 @@ function NarratorBox({
         </div>
       )}
 
-      <div className="chat-scroll" ref={scrollRef}>
+      <div
+        className="chat-scroll-host"
+        onDragEnter={attCtrl.handleDragEnter}
+        onDragOver={attCtrl.handleDragOver}
+        onDragLeave={attCtrl.handleDragLeave}
+        onDrop={attCtrl.handleDrop}
+      >
+        {attCtrl.dragActive && (
+          <div className="chat-drop-overlay">
+            <Upload size={22} />
+            <span>松开即可添加图片或文件给拆解模型</span>
+          </div>
+        )}
+        <div
+          className="chat-scroll"
+          ref={scroll.scrollRef}
+          tabIndex={-1}
+          onScroll={scroll.onScroll}
+          onWheel={scroll.onWheel}
+          onPointerDown={scroll.onPointerDown}
+          onTouchStart={scroll.onTouchStart}
+          onTouchMove={scroll.onTouchMove}
+          onKeyDown={scroll.onKeyDown}
+        >
         {messages.length === 0 && !showOrphanPending ? (
           <div className="chat-empty-hint">
             <p>{activeSkill?.description ?? "随时追问任何步骤动机、依赖或代码细节。"}</p>
@@ -972,6 +1715,11 @@ function NarratorBox({
                 }${msg.status === "error" ? " is-error" : ""}`}
               >
                 <div className="chat-bubble-body">
+                  <MessageAttachmentsList
+                    attachments={msg.attachments}
+                    onInspectFile={onInspectFile}
+                    onPreviewImage={onPreviewImage}
+                  />
                   {msg.role === "assistant" && msg.toolTraces && msg.toolTraces.length > 0 && (
                     <details className="chat-tool-traces">
                       <summary className="chat-tool-traces-summary">
@@ -996,6 +1744,7 @@ function NarratorBox({
                       content={msg.content}
                       streaming={msg.status === "pending"}
                       knownFiles={knownFiles}
+                      repoRoot={session?.repoRoot}
                       stepCount={session?.steps.length ?? 0}
                       onInspectFile={onInspectFile}
                       onSelectStep={onSelectStep}
@@ -1064,34 +1813,61 @@ function NarratorBox({
             )}
           </>
         )}
+        </div>
+        {!scroll.isPinned && scroll.isScrollable && (
+          <button
+            type="button"
+            className="chat-jump-bottom-btn"
+            onClick={() => scroll.jumpToBottom("smooth")}
+            title="恢复自动滚动并回到底部"
+          >
+            {scroll.hasNewContentBelow && <span className="chat-jump-dot" />}
+            <ArrowDown size={11} />
+            <span>{scroll.hasNewContentBelow ? "有新输出 · 回到底部" : "回到底部"}</span>
+          </button>
+        )}
       </div>
 
-      <div className="chat-composer">
-        <textarea
-          ref={textareaRef}
-          className="chat-textarea"
-          rows={2}
-          value={input}
-          disabled={!hasGraph}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={onKeyDown}
-          placeholder={
-            !hasGraph
-              ? "请先选择本地仓库…"
-              : "问拆解助手：模型为什么这么做 / 某行代码的作用 (Enter)…"
-          }
-          aria-label="向拆解助手提问"
+      <div className="chat-composer-wrap">
+        <ComposerAttachmentControls
+          ctrl={attCtrl}
+          channel="narrator"
+          drafts={draftAttachments}
+          disabled={!hasGraph || sending}
+          workspaceFilesCount={workspaceFiles.length}
+          hasLeftButton={Boolean(onSendLeftToNarrator && (isVsCodeEmbed || displayedFile))}
+          onRemoveAttachment={onRemoveAttachment}
+          onPreviewImage={onPreviewImage}
+          onSendLeftToNarrator={onSendLeftToNarrator}
         />
-        <button
-          type="button"
-          className="btn btn-primary chat-send-btn"
-          disabled={!hasGraph || !input.trim() || sending}
-          onClick={submit}
-          title="发送问题 (Enter)"
-          aria-label="发送给拆解助手"
-        >
-          <Send size={12} />
-        </button>
+        <div className="chat-composer">
+          <textarea
+            ref={textareaRef}
+            className="chat-textarea"
+            rows={2}
+            value={input}
+            disabled={!hasGraph}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={onKeyDown}
+            onPaste={attCtrl.handlePaste}
+            placeholder={
+              !hasGraph
+                ? "请先选择本地仓库…"
+                : "问拆解助手：支持粘贴/拖入图片或代码，或点左侧「放入拆解」(Enter)…"
+            }
+            aria-label="向拆解助手提问"
+          />
+          <button
+            type="button"
+            className="btn btn-primary chat-send-btn"
+            disabled={!hasGraph || (!input.trim() && !draftAttachments.length) || sending}
+            onClick={submit}
+            title="发送问题 (Enter)"
+            aria-label="发送给拆解助手"
+          >
+            <Send size={12} />
+          </button>
+        </div>
       </div>
     </section>
   );

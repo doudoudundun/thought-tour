@@ -1,6 +1,6 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
-import type { ChatChannel, SessionPhase } from "@thought-tour/shared";
+import type { ChatAttachment, ChatChannel, SessionPhase } from "@thought-tour/shared";
 import { useWorkbench, type ActorRunMode } from "./hooks/useWorkbench.js";
 import { TopBar } from "./components/TopBar.js";
 import { CodeGraphView } from "./components/CodeGraphView.js";
@@ -13,6 +13,8 @@ import { NextStepDirectionBar, ToolResultPanel } from "./components/ToolResultPa
 import { DockWorkspace, type DockPaneDescriptor } from "./components/DockWorkspace.js";
 import { IntentPanel } from "./features/intent/IntentPanel.js";
 import { buildExplorationGraph, type ExplorationRevealScope } from "./lib/explorationGraph.js";
+import { createCodeAttachment, mergeAttachments } from "./lib/chatAttachments.js";
+import { lazyWithReload } from "./lib/lazyWithReload.js";
 import {
   analyzeStepContractBridge,
   getNextStepDirection,
@@ -24,10 +26,10 @@ import { useOverlayManager } from "./shell/useOverlayManager.js";
 import { type AskSelectionPayload, useVsCodeBridge } from "./shell/useVsCodeBridge.js";
 import { useWorkbenchLayout } from "./shell/useWorkbenchLayout.js";
 
-const LazyCodeViewer = lazy(() =>
+const LazyCodeViewer = lazyWithReload(() =>
   import("./components/CodeViewer.js").then((m) => ({ default: m.CodeViewer }))
 );
-const LazyChatPanel = lazy(() =>
+const LazyChatPanel = lazyWithReload(() =>
   import("./components/ChatPanel.js").then((m) => ({ default: m.ChatPanel }))
 );
 
@@ -64,6 +66,8 @@ export function App() {
   const [chatMode, setChatMode] = useState<ChatLayoutMode>("tabs");
   const [chatTab, setChatTab] = useState<ChatChannel>("actor");
   const [chatFocusTrigger, setChatFocusTrigger] = useState(0);
+  const [actorAttachments, setActorAttachments] = useState<ChatAttachment[]>([]);
+  const [narratorAttachments, setNarratorAttachments] = useState<ChatAttachment[]>([]);
   const [hoverTarget, setHoverTarget] = useState<CodeHoverTarget | null>(null);
   const [pinnedTarget, setPinnedTarget] = useState<CodeHoverTarget | null>(null);
   const [forkDraft, setForkDraft] = useState<{ stepIndex: number; defaultGuidance?: string } | null>(null);
@@ -164,7 +168,31 @@ export function App() {
     [openChat]
   );
 
-  const { focusCodeLocation } = useVsCodeBridge({
+  const addChatAttachments = useCallback(
+    (target: ChatChannel, incoming: readonly ChatAttachment[], shouldOpenChat = false) => {
+      if (!incoming.length) return;
+      if (target === "actor") {
+        setActorAttachments((prev) => mergeAttachments(prev, incoming).next);
+      } else {
+        setNarratorAttachments((prev) => mergeAttachments(prev, incoming).next);
+      }
+      if (shouldOpenChat) {
+        openChat(target);
+        setChatFocusTrigger((n) => n + 1);
+      }
+    },
+    [openChat]
+  );
+
+  const removeChatAttachment = useCallback((target: ChatChannel, attachmentId: string) => {
+    if (target === "actor") {
+      setActorAttachments((prev) => prev.filter((item) => item.id !== attachmentId));
+    } else {
+      setNarratorAttachments((prev) => prev.filter((item) => item.id !== attachmentId));
+    }
+  }, []);
+
+  const { focusCodeLocation, requestVsCodeLeftContext, requestVsCodePickAttachments } = useVsCodeBridge({
     isVsCodeEmbed: embedParams.isVsCodeEmbed,
     vscodeClients: wb.clients.vscode,
     hoverTarget,
@@ -174,6 +202,9 @@ export function App() {
     sendEditorFocus: wb.sendEditorFocus,
     onSetTheme: setTheme,
     onAskSelection: askSelection,
+    onAttachFiles: (target, attachments, _prompt, shouldOpenChat) => {
+      addChatAttachments(target, attachments, shouldOpenChat !== false);
+    },
     onOpenDrawer: overlays.openDrawer
   });
 
@@ -241,9 +272,26 @@ export function App() {
     [actorMaxSteps, openChat, runMode, wb]
   );
 
+  const handleSendActor = useCallback(
+    async (question: string, reset?: boolean, attachments?: ChatAttachment[]) => {
+      if (attachments?.length) {
+        setActorAttachments([]);
+      }
+      await wb.sendActorMessage(question, runMode, {
+        reset,
+        maxSteps: actorMaxSteps,
+        attachments
+      });
+    },
+    [actorMaxSteps, runMode, wb]
+  );
+
   const handleSendNarrator = useCallback(
-    async (question: string, skillId?: string) => {
+    async (question: string, skillId?: string, attachments?: ChatAttachment[]) => {
       openChat("narrator");
+      if (attachments?.length) {
+        setNarratorAttachments([]);
+      }
       await wb.sendNarratorMessage(question, {
         skillId,
         stepIndex: wb.activeStep?.index,
@@ -252,10 +300,50 @@ export function App() {
           wb.inspectedLine ??
           (wb.activeFileToDisplay === wb.activeStep?.primaryFile
             ? wb.activeStep?.focusRange?.startLine
-            : undefined)
+            : undefined),
+        attachments
       });
     },
     [openChat, wb]
+  );
+
+  const handleSendLeftToNarrator = useCallback(
+    (payload?: { relPath: string; startLine?: number; endLine?: number; text?: string }) => {
+      if (payload?.relPath) {
+        const attachment = createCodeAttachment({
+          relPath: payload.relPath,
+          startLine: payload.startLine,
+          endLine: payload.endLine,
+          textContent: payload.text,
+          source: "left-pane"
+        });
+        addChatAttachments("narrator", [attachment], true);
+        return;
+      }
+      if (embedParams.isVsCodeEmbed && requestVsCodeLeftContext("narrator")) {
+        openChat("narrator");
+        setChatFocusTrigger((n) => n + 1);
+        return;
+      }
+      if (wb.activeFileToDisplay) {
+        const currentText =
+          wb.fileContent?.relPath === wb.activeFileToDisplay ? wb.fileContent.content : undefined;
+        const attachment = createCodeAttachment({
+          relPath: wb.activeFileToDisplay,
+          textContent: currentText,
+          source: "left-pane"
+        });
+        addChatAttachments("narrator", [attachment], true);
+      }
+    },
+    [
+      addChatAttachments,
+      embedParams.isVsCodeEmbed,
+      openChat,
+      requestVsCodeLeftContext,
+      wb.activeFileToDisplay,
+      wb.fileContent
+    ]
   );
 
   const handleAskStep = useCallback(() => {
@@ -378,6 +466,7 @@ export function App() {
                         void wb.selectStep(index, wb.activeFileToDisplay ?? undefined)
                       }
                       onAskSelection={askSelection}
+                      onSendToNarrator={(payload) => handleSendLeftToNarrator(payload)}
                     />
                   </Suspense>
                 </div>
@@ -519,6 +608,8 @@ export function App() {
                   displayedFile={wb.activeFileToDisplay}
                   inspectedLine={wb.inspectedLine}
                   knownFiles={knownFiles}
+                  workspaceFiles={wb.workspaceFiles}
+                  isVsCodeEmbed={embedParams.isVsCodeEmbed}
                   hasGraph={!!wb.graph}
                   actorModelName={wb.config?.actor.effectiveModel || wb.config?.actor.model}
                   narratorModelName={
@@ -532,19 +623,23 @@ export function App() {
                   sendingNarrator={wb.sendingNarrator}
                   pendingNarratorQuestion={wb.pendingNarratorQuestion}
                   analyzingDossier={wb.analyzingDossier}
+                  actorAttachments={actorAttachments}
+                  narratorAttachments={narratorAttachments}
                   onChangeMode={setChatMode}
                   onChangeTab={setChatTab}
                   onClose={() => layoutCtrl.togglePane("chat")}
-                  onSendActor={(msg, reset) =>
-                    wb.sendActorMessage(msg, runMode, { reset, maxSteps: actorMaxSteps })
-                  }
+                  onSendActor={handleSendActor}
                   onStopActor={wb.stopTask}
-                  onSendNarrator={(msg, skillId) => handleSendNarrator(msg, skillId)}
+                  onSendNarrator={handleSendNarrator}
                   onAnalyzeSession={(skillId, forceLlm) => wb.analyzeSession(skillId, forceLlm)}
                   onSelectStep={(idx) => void wb.selectStep(idx)}
                   onInspectFile={handleInspectFile}
                   onResetSession={wb.clearSession}
                   onOpenHandoffDrawer={() => overlays.openDrawer("handoff")}
+                  onAddAttachments={addChatAttachments}
+                  onRemoveAttachment={removeChatAttachment}
+                  onSendLeftToNarrator={() => handleSendLeftToNarrator()}
+                  onRequestVsCodePick={requestVsCodePickAttachments}
                 />
               </Suspense>
             )
@@ -613,6 +708,13 @@ export function App() {
       pinnedTarget,
       runMode,
       toolDocked,
+      actorAttachments,
+      narratorAttachments,
+      addChatAttachments,
+      removeChatAttachment,
+      handleSendActor,
+      handleSendLeftToNarrator,
+      requestVsCodePickAttachments,
       wb
     ]
   );
@@ -695,12 +797,20 @@ export function App() {
         runMode={runMode}
         actorMaxSteps={actorMaxSteps}
         isStreaming={isStreaming}
+        isVsCodeEmbed={embedParams.isVsCodeEmbed}
+        actorAttachments={actorAttachments}
+        narratorAttachments={narratorAttachments}
         onChangeChatMode={setChatMode}
         onChangeChatTab={setChatTab}
         onChangeRunMode={setRunMode}
         onChangeActorMaxSteps={setActorMaxSteps}
         onInspectFile={handleInspectFile}
+        onSendActor={handleSendActor}
         onSendNarrator={handleSendNarrator}
+        onAddAttachments={addChatAttachments}
+        onRemoveAttachment={removeChatAttachment}
+        onSendLeftToNarrator={() => handleSendLeftToNarrator()}
+        onRequestVsCodePick={requestVsCodePickAttachments}
         onContinueExplore={handleContinueExplore}
         onFocusStage={handleFocusStage}
         onAnalyzeStage={handleAnalyzeStage}

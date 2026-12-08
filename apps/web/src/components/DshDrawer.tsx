@@ -129,8 +129,8 @@ export function DshDrawer({
     "gemini-cli": 0
   };
   for (const session of sessions) {
-    const agent = session.agent ?? "dsh";
-    agentCounts[agent] += 1;
+    const agent = (session.agent ?? "dsh") as AgentSourceId;
+    agentCounts[agent] = (agentCounts[agent] ?? 0) + 1;
   }
 
   const filteredSaved = savedSessions.filter((s) => {
@@ -138,28 +138,29 @@ export function DshDrawer({
       if (!s.repoRoot || normalizePath(s.repoRoot) !== normalizedRepo) return false;
     }
     if (!lower) return true;
-    const agentLabel = s.agentSource ? AGENT_LABELS[s.agentSource].toLowerCase() : "";
+    const agentLabel = s.agentSource ? (AGENT_LABELS[s.agentSource] ?? String(s.agentSource)).toLowerCase() : "";
     return (
-      s.title.toLowerCase().includes(lower) ||
-      s.task.toLowerCase().includes(lower) ||
-      s.repoRoot.toLowerCase().includes(lower) ||
+      (s.title ?? "").toLowerCase().includes(lower) ||
+      (s.task ?? "").toLowerCase().includes(lower) ||
+      (s.repoRoot ?? "").toLowerCase().includes(lower) ||
       (s.actorModel ?? "").toLowerCase().includes(lower) ||
       agentLabel.includes(lower)
     );
   });
 
   const filteredAgents = sessions.filter((s) => {
-    const agent = s.agent ?? "dsh";
+    const agent = (s.agent ?? "dsh") as AgentSourceId;
     if (agentFilter !== "all" && agent !== agentFilter) return false;
     if (effectiveRepoFilter === "current" && normalizedRepo) {
       if (!s.cwd || normalizePath(s.cwd) !== normalizedRepo) return false;
     }
     if (!lower) return true;
+    const agentLabel = (AGENT_LABELS[agent] ?? String(agent)).toLowerCase();
     return (
-      s.title.toLowerCase().includes(lower) ||
-      s.cwd.toLowerCase().includes(lower) ||
+      (s.title ?? "").toLowerCase().includes(lower) ||
+      (s.cwd ?? "").toLowerCase().includes(lower) ||
       (s.model ?? "").toLowerCase().includes(lower) ||
-      AGENT_LABELS[agent].toLowerCase().includes(lower)
+      agentLabel.includes(lower)
     );
   });
 
@@ -421,11 +422,11 @@ export function DshDrawer({
                   const pathParts = item.repoRoot ? splitCompactPath(item.repoRoot) : null;
                   const agentLabel =
                     item.agentSource && item.agentSource !== "dsh"
-                      ? AGENT_LABELS[item.agentSource]
+                      ? (AGENT_LABELS[item.agentSource] ?? String(item.agentSource))
                       : null;
                   const metaParts = [
                     `${item.stepCount} 步`,
-                    SOURCE_LABELS[item.sourceKind],
+                    SOURCE_LABELS[item.sourceKind] ?? String(item.sourceKind),
                     agentLabel,
                     item.actorModel || null,
                     formatRelativeTime(item.updatedAt)
@@ -554,7 +555,7 @@ export function DshDrawer({
                 );
                 const pathParts = item.cwd ? splitCompactPath(item.cwd) : null;
                 const metaParts = [
-                  AGENT_LABELS[agent],
+                  AGENT_LABELS[agent] ?? String(agent),
                   item.model || null,
                   formatBytes(item.fileSize),
                   item.stepCountHint ? `${item.stepCountHint} 步` : null,

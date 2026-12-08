@@ -1245,9 +1245,16 @@
   color: var(--text-dim);
 }
 
-.code-selection-ask-pill {
+.code-selection-actions {
   position: absolute;
   z-index: var(--z-pane-popover);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  animation: fadeSlideUp 130ms ease-out;
+}
+
+.code-selection-ask-pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -1261,7 +1268,11 @@
   box-shadow: var(--shadow-float);
   cursor: pointer;
   white-space: nowrap;
-  animation: fadeSlideUp 130ms ease-out;
+}
+
+.code-selection-ask-pill.is-secondary {
+  border-color: var(--border-strong);
+  color: var(--text-strong);
 }
 
 .code-selection-ask-pill:hover {
