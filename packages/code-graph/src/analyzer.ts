@@ -19,7 +19,7 @@ import {
   loadGraphCache,
   writeGraphCache
 } from "./graph-cache.js";
-import { scanRepositoryFiles, type ScannedFile } from "./scanner.js";
+import { readGradleIncludedModules, scanRepositoryFiles, type ScannedFile } from "./scanner.js";
 
 const MODULE_PALETTE = [
   "#38bdf8", // sky
@@ -52,7 +52,18 @@ const RESOLVE_EXTENSIONS = [
   "/index.cjs"
 ];
 
-function deriveModuleId(relPath: string): string {
+const GRADLE_MANIFEST_RE = /(?:^|\/)(?:settings|build)\.gradle(?:\.kts)?$/i;
+
+function deriveModuleId(relPath: string, gradleModules?: ReadonlySet<string>): string {
+  if (gradleModules?.size) {
+    let current = posix.dirname(relPath);
+    while (current && current !== ".") {
+      if (gradleModules.has(current)) return current;
+      const next = posix.dirname(current);
+      if (next === current) break;
+      current = next;
+    }
+  }
   const parts = relPath.split("/");
   if (parts.length <= 1) {
     return "root";
@@ -225,6 +236,48 @@ function resolveImportTarget(
   }
 
   return workspacePkgMap.get(specifier) ?? null;
+}
+
+function resolveCCppInclude(
+  fromRelPath: string,
+  specifier: string,
+  fileSet: ReadonlySet<string>,
+  cppFiles: readonly string[],
+  declaredModules?: ReadonlySet<string>
+): string | null {
+  const normalizedSpec = specifier.replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!normalizedSpec || normalizedSpec.startsWith("/")) return null;
+
+  const fromDir = posix.dirname(fromRelPath);
+  const fromMod = deriveModuleId(fromRelPath, declaredModules);
+  const directCandidates = [
+    posix.normalize(posix.join(fromDir === "." ? "" : fromDir, specifier)),
+    normalizedSpec,
+    `include/${normalizedSpec}`,
+    `src/${normalizedSpec}`,
+    ...(fromMod !== "root"
+      ? [
+          `${fromMod}/include/${normalizedSpec}`,
+          `${fromMod}/src/${normalizedSpec}`,
+          `${fromMod}/${normalizedSpec}`
+        ]
+      : [])
+  ];
+
+  for (const candidate of directCandidates) {
+    if (candidate !== fromRelPath && fileSet.has(candidate)) {
+      return candidate;
+    }
+  }
+
+  const suffix = "/" + normalizedSpec;
+  const suffixMatches = cppFiles.filter(
+    (candidate) => candidate !== fromRelPath && (candidate === normalizedSpec || candidate.endsWith(suffix))
+  );
+  if (!suffixMatches.length) return null;
+  if (suffixMatches.length === 1) return suffixMatches[0];
+  const sameModule = suffixMatches.find((candidate) => deriveModuleId(candidate, declaredModules) === fromMod);
+  return sameModule ?? suffixMatches[0];
 }
 
 function computePageRank(
@@ -452,10 +505,26 @@ export async function scanCodeGraph(
       : undefined
   });
   repoRoot = scan.repoRoot;
+  const declaredModules = await readGradleIncludedModules(realRoot);
+  for (const manifest of scan.manifests) {
+    if (manifest.relPath.toLowerCase().endsWith(".csproj")) {
+      const dir = posix.dirname(manifest.relPath);
+      if (dir && dir !== ".") {
+        declaredModules.add(dir);
+      }
+    }
+  }
   const codeFiles = scan.files.filter(
-    (f) => f.language !== "json" && f.language !== "markdown" && f.language !== "other"
+    (f) =>
+      f.language !== "json" &&
+      f.language !== "markdown" &&
+      f.language !== "other" &&
+      !GRADLE_MANIFEST_RE.test(f.relPath)
   );
-  const targetFiles = codeFiles.length > 0 ? codeFiles : scan.files.filter((f) => f.language !== "other");
+  const targetFiles =
+    codeFiles.length > 0
+      ? codeFiles
+      : scan.files.filter((f) => f.language !== "other" && !GRADLE_MANIFEST_RE.test(f.relPath));
   const fileSet = new Set(targetFiles.map((f) => f.relPath));
   const workspacePkgMap = buildWorkspacePackageMap([...scan.manifests, ...targetFiles]);
   const importConfigs = buildImportConfigs(repoRoot, scan.manifests);
@@ -537,6 +606,44 @@ export async function scanCodeGraph(
     metadataByFile.set(file.relPath, meta);
   }
 
+  const jvmFqcnMap = new Map<string, string[]>();
+  const jvmPackageFiles = new Map<string, string[]>();
+  const cppFiles: string[] = [];
+  const addJvmFqcn = (fqcn: string, relPath: string) => {
+    if (!fqcn) return;
+    const list = jvmFqcnMap.get(fqcn) ?? [];
+    if (!list.includes(relPath)) list.push(relPath);
+    jvmFqcnMap.set(fqcn, list);
+  };
+
+  for (const file of targetFiles) {
+    if (file.language === "c" || file.language === "cpp") {
+      cppFiles.push(file.relPath);
+      continue;
+    }
+    if (file.language !== "kotlin" && file.language !== "java" && file.language !== "csharp") continue;
+    const meta = metadataByFile.get(file.relPath);
+    if (!meta?.packageName) continue;
+
+    const pkgList = jvmPackageFiles.get(meta.packageName) ?? [];
+    pkgList.push(file.relPath);
+    jvmPackageFiles.set(meta.packageName, pkgList);
+
+    const fileName = basename(file.relPath);
+    const stem = fileName.replace(/\.(?:kt|kts|java|cs)$/i, "");
+    if (stem) {
+      addJvmFqcn(`${meta.packageName}.${stem}`, file.relPath);
+      if (file.language === "kotlin") {
+        addJvmFqcn(`${meta.packageName}.${stem}Kt`, file.relPath);
+      }
+    }
+    for (const sym of meta.symbols) {
+      if (sym.kind !== "method") {
+        addJvmFqcn(`${meta.packageName}.${sym.name}`, file.relPath);
+      }
+    }
+  }
+
   let removedFiles = 0;
   if (useCache) {
     for (const prevPath of Object.keys(cachedEntries)) {
@@ -568,6 +675,33 @@ export async function scanCodeGraph(
           ? posix.join(module.directory, imp.specifier.slice(module.prefix.length).replace(/^\//, ""))
           : imp.specifier.startsWith(".") ? posix.join(posix.dirname(file.relPath), imp.specifier) : "";
         targets = goPackages.get(directory) ?? [];
+      } else if (file.language === "c" || file.language === "cpp") {
+        const resolved = resolveCCppInclude(file.relPath, imp.specifier, fileSet, cppFiles, declaredModules);
+        targets = resolved ? [resolved] : [];
+      } else if (file.language === "kotlin" || file.language === "java" || file.language === "csharp") {
+        if (imp.specifier.endsWith(".*")) {
+          const pkg = imp.specifier.slice(0, -2);
+          const pkgFiles = (jvmPackageFiles.get(pkg) ?? []).filter((candidate) => candidate !== file.relPath);
+          const fileMod = deriveModuleId(file.relPath, declaredModules);
+          const sortedPkgFiles = [...pkgFiles].sort((a, b) => {
+            const aCross = deriveModuleId(a, declaredModules) !== fileMod ? 0 : 1;
+            const bCross = deriveModuleId(b, declaredModules) !== fileMod ? 0 : 1;
+            return aCross - bCross || a.localeCompare(b);
+          });
+          targets = sortedPkgFiles.slice(0, 3);
+        } else {
+          let resolvedTargets = jvmFqcnMap.get(imp.specifier);
+          if (!resolvedTargets?.length) {
+            const lastDot = imp.specifier.lastIndexOf(".");
+            if (lastDot > 0) {
+              const parent = imp.specifier.slice(0, lastDot);
+              if (parent.includes(".")) {
+                resolvedTargets = jvmFqcnMap.get(parent);
+              }
+            }
+          }
+          targets = resolvedTargets ?? [];
+        }
       } else {
         const resolve = (specifier: string) => resolveImportTarget(file.relPath, specifier, fileSet, workspacePkgMap, file.language, config);
         const resolved = resolve(imp.specifier) ?? (imp.fallback ? resolve(imp.fallback) : null);
@@ -724,14 +858,16 @@ export async function scanCodeGraph(
     const rank = pageRanks.get(file.relPath) ?? 0;
     const lowerName = basename(file.relPath).toLowerCase();
     const looksLikeEntry =
-      /^(index|main|cli|server|app|extension)\./.test(lowerName) ||
+      /^(index|main|cli|server|app|extension|program|startup)\./.test(lowerName) ||
+      /(?:^|\/)(?:MainActivity|Application)\.(?:kt|java)$/i.test(file.relPath) ||
+      /(?:^|\/)main\.(?:c|cc|cpp|cxx)$/i.test(file.relPath) ||
       (inDeg === 0 && outDeg > 0);
     const meta = metadataByFile.get(file.relPath);
 
     return {
       id: file.relPath,
       label: basename(file.relPath),
-      moduleId: deriveModuleId(file.relPath),
+      moduleId: deriveModuleId(file.relPath, declaredModules),
       language: file.language,
       lineCount: file.lineCount,
       inDegree: inDeg,

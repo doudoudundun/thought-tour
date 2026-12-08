@@ -6,7 +6,7 @@ import type { LanguageKind } from "@thought-tour/shared";
 import type { FileMetadata } from "./extractors.js";
 
 export const GRAPH_CACHE_VERSION = 1;
-export const EXTRACTOR_VERSION = 2;
+export const EXTRACTOR_VERSION = 4;
 const MAX_CACHE_FILE_BYTES = 20 * 1024 * 1024;
 
 export interface CachedFileMetadataEntry {
@@ -51,7 +51,8 @@ function isValidEntry(value: unknown): value is CachedFileMetadataEntry {
     Boolean(entry.metadata) &&
     typeof entry.metadata === "object" &&
     Array.isArray(entry.metadata.imports) &&
-    Array.isArray(entry.metadata.symbols)
+    Array.isArray(entry.metadata.symbols) &&
+    (entry.metadata.packageName === undefined || typeof entry.metadata.packageName === "string")
   );
 }
 

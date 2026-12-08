@@ -96,48 +96,67 @@ function classifyModuleLayer(
   dependsOn: string[],
   dependedBy: string[]
 ): ArchitectureLayerId {
-  const identity = `${moduleId} ${moduleName}`;
+  const identity = `${moduleId} ${moduleName}`.replace(/([a-z0-9])([A-Z])/g, "$1 $2");
   if (
-    /(?:^|[/_-])(?:shared|types|contracts?|schemas?|protocol|common|models?)(?:$|[/_-])/i.test(identity) ||
+    /(?:^|[\s/_.-])(?:shared|types|contracts?|schemas?|protocol|common|models?|themes?|tokens?|core|base|foundation)(?:$|[\s/_.-])/i.test(
+      identity
+    ) ||
     (dependedBy.length >= 2 && dependsOn.length === 0)
   ) {
     return "shared";
   }
 
+  if (/^app$/i.test(moduleId) && dependedBy.length === 0) {
+    return "entry";
+  }
+
+  if (
+    /(?:^|[\s/_.-])(?:scripts?|tools?|config|infra|db|storage|store|tests?|privacy\w*|gdpr|compliance)(?:$|[\s/_.-])/i.test(
+      identity
+    ) ||
+    /gdpr$/i.test(moduleId)
+  ) {
+    return "infra";
+  }
+
+  if (
+    /(?:^|[\s/_.-])(?:server|api|gateway|orchestrat\w*|controller|router|workflow|runtime|bridge)(?:$|[\s/_.-])/i.test(
+      identity
+    ) ||
+    /\w*bridge$/i.test(moduleId)
+  ) {
+    return "orchestration";
+  }
+
   const tsxCount = modNodes.filter((n) => /\.(?:tsx|jsx)$/i.test(n.id)).length;
   if (
-    /(?:^|[/_-])(?:web|ui|frontend|client|vscode|extension|webview)(?:$|[/_-])/i.test(identity) ||
+    /(?:^|[\s/_.-])(?:web|ui|frontend|client|vscode|extension|webview|appcompat|material|compose|widgets?|design|bottomsheet|listitem|animations?|blur|guide)(?:$|[\s/_.-])/i.test(
+      identity
+    ) ||
     (modNodes.length > 0 && tsxCount / modNodes.length >= 0.3)
   ) {
     return "ui";
   }
 
-  if (
-    /(?:^|[/_-])(?:server|api|gateway|orchestrat\w*|controller|router|workflow|runtime)(?:$|[/_-])/i.test(identity) ||
-    dependsOn.length >= 2
-  ) {
+  if (dependsOn.length >= 2) {
     return "orchestration";
   }
 
   const hasEntryLike = modNodes.some(
     (n) =>
       n.isEntryPoint &&
-      /(?:^|\/)(?:cli|main|index|server)\.[^/]+$/i.test(n.id)
+      (/(?:^|\/)(?:cli|main|index|server|Program|Startup)\.[^/]+$/i.test(n.id) ||
+        /(?:^|\/)(?:MainActivity|Application)\.(?:kt|java)$/i.test(n.id) ||
+        /(?:^|\/)main\.(?:c|cc|cpp|cxx)$/i.test(n.id))
   );
   if (hasEntryLike && dependedBy.length === 0) {
     return "entry";
   }
 
-  if (
-    /(?:^|[/_-])(?:scripts?|tools?|config|infra|db|storage|store|tests?)(?:$|[/_-])/i.test(identity)
-  ) {
-    return "infra";
-  }
-
   return "domain";
 }
 
-const TEST_FILE_RE = /(?:\.test\.|\.spec\.|__tests__)/i;
+const TEST_FILE_RE = /(?:\.test\.|\.spec\.|__tests__|\/(?:test|androidTest|unitTest)\/|Test\.(?:kt|java)$|Tests?\.cs$)/i;
 
 function isTestFile(path: string): boolean {
   return TEST_FILE_RE.test(path);

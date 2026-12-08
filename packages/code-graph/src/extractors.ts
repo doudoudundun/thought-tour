@@ -26,6 +26,7 @@ export interface FileMetadata {
   imports: ExtractedImport[];
   symbols: SymbolInfo[];
   symbolRefs?: ExtractedSymbolRef[];
+  packageName?: string;
 }
 
 const MAX_SIGNATURE_LEN = 120;
@@ -707,6 +708,465 @@ function extractGoMetadata(content: string): FileMetadata {
   return { imports, symbols };
 }
 
+const MAX_JVM_SYMBOLS = 40;
+const JAVA_CONTROL_KEYWORDS = new Set([
+  "if",
+  "for",
+  "while",
+  "switch",
+  "catch",
+  "return",
+  "new",
+  "throw",
+  "synchronized",
+  "else",
+  "try",
+  "assert",
+  "super",
+  "this"
+]);
+
+function findBlockEndLine(lines: readonly string[], startIndex: number): number {
+  let braces = 0;
+  let parens = 0;
+  let seenOpenBrace = false;
+
+  for (let j = startIndex; j < Math.min(lines.length, startIndex + 1200); j++) {
+    const line = lines[j];
+    for (const ch of line) {
+      if (ch === "(") parens++;
+      else if (ch === ")") parens = Math.max(0, parens - 1);
+      else if (ch === "{") {
+        braces++;
+        seenOpenBrace = true;
+      } else if (ch === "}") {
+        braces--;
+        if (seenOpenBrace && braces <= 0) {
+          return j + 1;
+        }
+      }
+    }
+    if (!seenOpenBrace && parens === 0 && j > startIndex) {
+      return startIndex + 1;
+    }
+    if (!seenOpenBrace && parens === 0 && !line.trimEnd().endsWith(")")) {
+      // Single-expression or interface declaration without a body block.
+      const next = lines[j + 1]?.trimStart() ?? "";
+      if (!next.startsWith("{")) {
+        return j + 1;
+      }
+    }
+  }
+  return startIndex + 1;
+}
+
+function extractParenSignature(lines: readonly string[], startIndex: number): string | undefined {
+  let collected = "";
+  let depth = 0;
+  let started = false;
+  for (let j = startIndex; j < Math.min(lines.length, startIndex + 8); j++) {
+    for (const ch of lines[j]) {
+      if (!started) {
+        if (ch === "(") {
+          started = true;
+          depth = 1;
+          collected += ch;
+        }
+      } else {
+        collected += ch;
+        if (ch === "(") depth++;
+        else if (ch === ")") {
+          depth--;
+          if (depth === 0) {
+            return collapseSignature(collected);
+          }
+        }
+      }
+    }
+    if (started) collected += " ";
+  }
+  return undefined;
+}
+
+function extractJvmMetadata(content: string, language: "kotlin" | "java"): FileMetadata {
+  const cleaned = content.replace(
+    /"""[\s\S]*?"""|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g,
+    mask
+  );
+
+  const pkgMatch = /^[ \t]*package[ \t]+([A-Za-z_][A-Za-z0-9_.]*)[ \t]*;?/m.exec(cleaned);
+  const packageName = pkgMatch?.[1];
+
+  const imports: ExtractedImport[] = [];
+  const importRe =
+    /^[ \t]*import[ \t]+(?:static[ \t]+)?([A-Za-z_][A-Za-z0-9_.*]*)(?:[ \t]+as[ \t]+([A-Za-z_][A-Za-z0-9_]*))?[ \t]*;?/gm;
+  for (const match of cleaned.matchAll(importRe)) {
+    const specifier = match[1].replace(/\s+/g, "");
+    const alias = match[2];
+    if (!specifier) continue;
+    if (specifier.endsWith(".*")) {
+      imports.push({ specifier, kind: "import" });
+    } else {
+      const lastDot = specifier.lastIndexOf(".");
+      const importedName = lastDot >= 0 ? specifier.slice(lastDot + 1) : specifier;
+      const fallback = lastDot >= 0 ? specifier.slice(0, lastDot) : undefined;
+      imports.push({
+        specifier,
+        ...(fallback ? { fallback } : {}),
+        kind: "import",
+        bindings: [{ localName: alias ?? importedName, importedName }]
+      });
+    }
+  }
+
+  const symbols: SymbolInfo[] = [];
+  const lines = cleaned.split(/\r?\n/);
+  const ktTypeRe =
+    /^[ \t]*((?:(?:public|private|protected|internal|open|abstract|final|sealed|data|inner|enum|annotation|value|companion)[ \t]+)*)(class|interface|object|typealias)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b/;
+  const ktFunRe =
+    /^[ \t]*((?:(?:public|private|protected|internal|override|open|abstract|final|suspend|inline|noinline|crossinline|operator|infix|tailrec|external|actual|expect)[ \t]+)*)fun[ \t]+(?:<[^>{]+>[ \t]+)?(?:[A-Za-z_][A-Za-z0-9_<>,.?*\s]*\.)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(/;
+  const javaTypeRe =
+    /^[ \t]*((?:(?:public|protected|private|abstract|static|final|sealed|non-sealed|strictfp)[ \t]+)*)(class|interface|enum|record|@interface)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b/;
+  const javaMethodRe =
+    /^[ \t]*((?:(?:public|protected|private|static|final|abstract|synchronized|native|default|strictfp)[ \t]+)*)(?:<[^>{]+>[ \t]+)?(?:(?:[A-Za-z_][A-Za-z0-9_.<>\[\], ?]*)[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*\([^;]*\)(?:[ \t]+throws[ \t]+[^{;]+)?[ \t]*\{/;
+
+  let braceDepth = 0;
+  for (let i = 0; i < lines.length && symbols.length < MAX_JVM_SYMBOLS; i++) {
+    const line = lines[i];
+    const depthBefore = braceDepth;
+
+    if (language === "kotlin") {
+      const typeMatch = ktTypeRe.exec(line);
+      if (typeMatch) {
+        const mods = typeMatch[1] ?? "";
+        const kw = typeMatch[2];
+        const name = typeMatch[3];
+        const kind: SymbolKind =
+          kw === "interface" ? "interface" : kw === "typealias" ? "type" : "class";
+        symbols.push({
+          name,
+          kind,
+          startLine: i + 1,
+          endLine: findBlockEndLine(lines, i),
+          exported: !/\b(?:private|internal)\b/.test(mods),
+          signature: kw === "typealias" ? collapseSignature(line.trim()) : kw
+        });
+      } else if (line.includes("(")) {
+        const funMatch = ktFunRe.exec(line);
+        if (funMatch) {
+          const mods = funMatch[1] ?? "";
+          const name = funMatch[2];
+          const sig = extractParenSignature(lines, i);
+          symbols.push({
+            name,
+            kind: depthBefore > 0 ? "method" : "function",
+            startLine: i + 1,
+            endLine: findBlockEndLine(lines, i),
+            exported: !/\b(?:private|internal)\b/.test(mods),
+            ...(sig ? { signature: sig } : {})
+          });
+        }
+      }
+    } else {
+      const typeMatch = javaTypeRe.exec(line);
+      if (typeMatch) {
+        const mods = typeMatch[1] ?? "";
+        const kw = typeMatch[2];
+        const name = typeMatch[3];
+        const kind: SymbolKind = kw === "interface" || kw === "@interface" ? "interface" : "class";
+        symbols.push({
+          name,
+          kind,
+          startLine: i + 1,
+          endLine: findBlockEndLine(lines, i),
+          exported: !/\bprivate\b/.test(mods),
+          signature: kw
+        });
+      } else if (depthBefore > 0 && line.includes("(")) {
+        const methodMatch = javaMethodRe.exec(line);
+        if (methodMatch) {
+          const mods = methodMatch[1] ?? "";
+          const name = methodMatch[2];
+          if (!JAVA_CONTROL_KEYWORDS.has(name)) {
+            const sig = extractParenSignature(lines, i);
+            symbols.push({
+              name,
+              kind: "method",
+              startLine: i + 1,
+              endLine: findBlockEndLine(lines, i),
+              exported: !/\bprivate\b/.test(mods),
+              ...(sig ? { signature: sig } : {})
+            });
+          }
+        }
+      }
+    }
+
+    for (const ch of line) {
+      if (ch === "{") braceDepth++;
+      else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+    }
+  }
+
+  return {
+    imports,
+    symbols,
+    ...(packageName ? { packageName } : {})
+  };
+}
+
+const MAX_NATIVE_SYMBOLS = 40;
+const CPP_CONTROL_KEYWORDS = new Set([
+  "if",
+  "for",
+  "while",
+  "switch",
+  "catch",
+  "return",
+  "sizeof",
+  "decltype",
+  "alignof",
+  "static_assert",
+  "else",
+  "do",
+  "try",
+  "delete",
+  "new"
+]);
+const CS_CONTROL_KEYWORDS = new Set([
+  "if",
+  "for",
+  "foreach",
+  "while",
+  "switch",
+  "catch",
+  "lock",
+  "using",
+  "fixed",
+  "return",
+  "throw",
+  "new",
+  "typeof",
+  "nameof",
+  "sizeof",
+  "when",
+  "else",
+  "try"
+]);
+
+function hasBraceBody(lines: readonly string[], startIndex: number): boolean {
+  let parens = 0;
+  for (let j = startIndex; j < Math.min(lines.length, startIndex + 5); j++) {
+    for (const ch of lines[j]) {
+      if (ch === "(") parens++;
+      else if (ch === ")") parens = Math.max(0, parens - 1);
+      else if (ch === ";" && parens === 0) return false;
+      else if (ch === "{" && parens === 0) return true;
+    }
+  }
+  return false;
+}
+
+function extractCCppMetadata(content: string): FileMetadata {
+  const tokenPattern =
+    /R"([^(\s]{0,16})\([\s\S]*?\)\1"|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g;
+  const uncommented = content.replace(tokenPattern, (token) => (token.startsWith("/") ? mask(token) : token));
+  const cleaned = content.replace(tokenPattern, mask);
+
+  const imports: ExtractedImport[] = [];
+  for (const match of uncommented.matchAll(/^[ \t]*#[ \t]*include[ \t]*(?:"([^"\r\n]+)"|<([^>\r\n]+)>)/gm)) {
+    const specifier = (match[1] ?? match[2] ?? "").trim().replace(/\\/g, "/");
+    if (specifier) {
+      imports.push({ specifier, kind: "import" });
+    }
+  }
+
+  const symbols: SymbolInfo[] = [];
+  const lines = cleaned.split(/\r?\n/);
+  const cTypeRe =
+    /^[ \t]*(?:template[ \t]*<[^>{]+>[ \t]*)?(class|struct|union|enum(?:[ \t]+(?:class|struct))?)[ \t]+(?:(?:__declspec\([^)]*\)|alignas\([^)]*\)|[A-Z_][A-Z0-9_]*_(?:API|EXPORT))[ \t]+)*([A-Za-z_][A-Za-z0-9_]*)\b/;
+  const cTypedefRe = /^[ \t]*typedef[ \t]+[^;{}\r\n]+?\b([A-Za-z_][A-Za-z0-9_]*)[ \t]*;/;
+  const cppUsingAliasRe = /^[ \t]*using[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*=/;
+  const cppFuncRe =
+    /^[ \t]*((?:(?:static|inline|constexpr|consteval|virtual|explicit|extern|friend|typename|unsigned|signed|long|short|const|volatile)[ \t]+)*)(?:(?:[A-Za-z_~][A-Za-z0-9_:<>*&\s]*?)[ \t*&]+)?((?:[A-Za-z_][A-Za-z0-9_]*::)*~?[A-Za-z_][A-Za-z0-9_]*)[ \t]*\(/;
+
+  let braceDepth = 0;
+  const typeEndDepths: number[] = [];
+
+  for (let i = 0; i < lines.length && symbols.length < MAX_NATIVE_SYMBOLS; i++) {
+    const line = lines[i];
+    const trimmed = line.trimStart();
+    const inTypeBody = typeEndDepths.length > 0;
+
+    if (!trimmed.startsWith("#")) {
+      const typeMatch = cTypeRe.exec(line);
+      if (typeMatch && hasBraceBody(lines, i)) {
+        const kw = typeMatch[1];
+        const name = typeMatch[2];
+        const isEnum = kw.startsWith("enum");
+        symbols.push({
+          name,
+          kind: isEnum ? "type" : "class",
+          startLine: i + 1,
+          endLine: findBlockEndLine(lines, i),
+          exported: true,
+          signature: kw
+        });
+        if (!isEnum) {
+          typeEndDepths.push(braceDepth);
+        }
+      } else {
+        const aliasMatch = cTypedefRe.exec(line) ?? cppUsingAliasRe.exec(line);
+        if (aliasMatch) {
+          symbols.push({
+            name: aliasMatch[1],
+            kind: "type",
+            startLine: i + 1,
+            endLine: i + 1,
+            exported: true,
+            signature: collapseSignature(line.trim())
+          });
+        } else if (line.includes("(")) {
+          const fnMatch = cppFuncRe.exec(line);
+          if (fnMatch && hasBraceBody(lines, i)) {
+            const mods = fnMatch[1] ?? "";
+            const fullName = fnMatch[2];
+            const bareName = fullName.includes("::") ? fullName.slice(fullName.lastIndexOf("::") + 2) : fullName;
+            if (!CPP_CONTROL_KEYWORDS.has(bareName) && !bareName.startsWith("~")) {
+              const sig = extractParenSignature(lines, i);
+              symbols.push({
+                name: fullName,
+                kind: inTypeBody || fullName.includes("::") ? "method" : "function",
+                startLine: i + 1,
+                endLine: findBlockEndLine(lines, i),
+                exported: !/\bstatic\b/.test(mods),
+                ...(sig ? { signature: sig } : {})
+              });
+            }
+          }
+        }
+      }
+    }
+
+    for (const ch of line) {
+      if (ch === "{") braceDepth++;
+      else if (ch === "}") {
+        braceDepth = Math.max(0, braceDepth - 1);
+        while (typeEndDepths.length > 0 && typeEndDepths[typeEndDepths.length - 1] >= braceDepth) {
+          typeEndDepths.pop();
+        }
+      }
+    }
+  }
+
+  return { imports, symbols };
+}
+
+function extractCSharpMetadata(content: string): FileMetadata {
+  const cleaned = content.replace(
+    /"""[\s\S]*?"""|(?:@\$|\$@|@)"(?:""|[^"])*"|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g,
+    mask
+  );
+
+  const nsMatch = /^[ \t]*namespace[ \t]+([A-Za-z_][A-Za-z0-9_.]*)[ \t]*(?:\{|;)/m.exec(cleaned);
+  const packageName = nsMatch?.[1];
+
+  const imports: ExtractedImport[] = [];
+  const usingRe =
+    /^[ \t]*(?:global[ \t]+)?using[ \t]+(?:(static)[ \t]+)?(?:([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*)?([A-Za-z_][A-Za-z0-9_.]*)[ \t]*;/gm;
+  for (const match of cleaned.matchAll(usingRe)) {
+    const isStatic = Boolean(match[1]);
+    const alias = match[2];
+    const target = match[3]?.trim();
+    if (!target) continue;
+    if (isStatic || alias) {
+      const lastDot = target.lastIndexOf(".");
+      const importedName = lastDot >= 0 ? target.slice(lastDot + 1) : target;
+      const fallback = lastDot >= 0 ? target.slice(0, lastDot) : undefined;
+      imports.push({
+        specifier: target,
+        ...(fallback ? { fallback } : {}),
+        kind: "import",
+        bindings: [{ localName: alias ?? importedName, importedName }]
+      });
+    } else {
+      imports.push({ specifier: `${target}.*`, kind: "import" });
+    }
+  }
+
+  const symbols: SymbolInfo[] = [];
+  const lines = cleaned.split(/\r?\n/);
+  const csTypeRe =
+    /^[ \t]*((?:(?:public|private|protected|internal|static|abstract|sealed|partial|readonly|ref|unsafe|new|file)[ \t]+)*)(class|interface|struct|record(?:[ \t]+(?:class|struct))?|enum|delegate)[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b/;
+  const csMethodRe =
+    /^[ \t]*((?:(?:public|private|protected|internal|static|virtual|override|abstract|sealed|async|extern|unsafe|new|partial)[ \t]+)*)(?:(?:[A-Za-z_][A-Za-z0-9_.<>?, \[\]]*)[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?:<[^>{]+>[ \t]*)?\([^;{}]*\)?(?:[ \t]+where[ \t]+[^{;]+)?[ \t]*(?:\{|=>|$)/;
+
+  let braceDepth = 0;
+  const typeEndDepths: number[] = [];
+
+  for (let i = 0; i < lines.length && symbols.length < MAX_NATIVE_SYMBOLS; i++) {
+    const line = lines[i];
+    const inTypeBody = typeEndDepths.length > 0;
+
+    const typeMatch = csTypeRe.exec(line);
+    if (
+      typeMatch &&
+      (typeMatch[2] === "delegate" || typeMatch[2].startsWith("record") || hasBraceBody(lines, i))
+    ) {
+      const mods = typeMatch[1] ?? "";
+      const kw = typeMatch[2].replace(/\s+/g, " ");
+      const name = typeMatch[3];
+      const kind: SymbolKind =
+        kw === "interface" ? "interface" : kw === "enum" || kw === "delegate" ? "type" : "class";
+      const hasBody = kw !== "delegate" && hasBraceBody(lines, i);
+      symbols.push({
+        name,
+        kind,
+        startLine: i + 1,
+        endLine: hasBody ? findBlockEndLine(lines, i) : i + 1,
+        exported: !/\b(?:private|file)\b/.test(mods),
+        signature: kw
+      });
+      if (hasBody) {
+        typeEndDepths.push(braceDepth);
+      }
+    } else if (inTypeBody && line.includes("(")) {
+      const methodMatch = csMethodRe.exec(line);
+      if (methodMatch && (line.includes("=>") || hasBraceBody(lines, i))) {
+        const mods = methodMatch[1] ?? "";
+        const name = methodMatch[2];
+        if (!CS_CONTROL_KEYWORDS.has(name)) {
+          const sig = extractParenSignature(lines, i);
+          symbols.push({
+            name,
+            kind: "method",
+            startLine: i + 1,
+            endLine: findBlockEndLine(lines, i),
+            exported: !/\bprivate\b/.test(mods),
+            ...(sig ? { signature: sig } : {})
+          });
+        }
+      }
+    }
+
+    for (const ch of line) {
+      if (ch === "{") braceDepth++;
+      else if (ch === "}") {
+        braceDepth = Math.max(0, braceDepth - 1);
+        while (typeEndDepths.length > 0 && typeEndDepths[typeEndDepths.length - 1] >= braceDepth) {
+          typeEndDepths.pop();
+        }
+      }
+    }
+  }
+
+  return {
+    imports,
+    symbols,
+    ...(packageName ? { packageName } : {})
+  };
+}
+
 export function extractFileMetadata(
   relPath: string,
   language: LanguageKind,
@@ -720,6 +1180,15 @@ export function extractFileMetadata(
   }
   if (language === "go") {
     return extractGoMetadata(content);
+  }
+  if (language === "kotlin" || language === "java") {
+    return extractJvmMetadata(content, language);
+  }
+  if (language === "c" || language === "cpp") {
+    return extractCCppMetadata(content);
+  }
+  if (language === "csharp") {
+    return extractCSharpMetadata(content);
   }
   return { imports: [], symbols: [] };
 }
