@@ -123,4 +123,55 @@ describe("syntaxHighlight tokenizer", () => {
     const second = tokenizeDocumentCached(src, "typescript");
     expect(second).toBe(first);
   });
+
+  it("tokenizes Kotlin and Java annotations, declarations, types, and literals", () => {
+    const ktLines = tokenizeDocument(
+      "@Composable\nfun WidgetCard(count: Int): Unit {\n  val ok = true\n}",
+      "kotlin"
+    );
+    expect(pairs(ktLines[0])).toEqual(["tag:@Composable"]);
+    expect(pairs(ktLines[1])).toContain("kw:fun");
+    expect(pairs(ktLines[1])).toContain("fn:WidgetCard");
+    expect(pairs(ktLines[1])).toContain("type:Int");
+    expect(pairs(ktLines[1])).toContain("type:Unit");
+    expect(pairs(ktLines[2])).toContain("kw:val");
+    expect(pairs(ktLines[2])).toContain("num:true");
+
+    const javaLines = tokenizeDocument(
+      "public class MainActivity {\n  public String load() { return null; }\n}",
+      "java"
+    );
+    expect(pairs(javaLines[0])).toContain("kw:public");
+    expect(pairs(javaLines[0])).toContain("kw:class");
+    expect(pairs(javaLines[0])).toContain("type:MainActivity");
+    expect(pairs(javaLines[1])).toContain("type:String");
+    expect(pairs(javaLines[1])).toContain("num:null");
+  });
+
+  it("tokenizes C, C++, and C# preprocessor directives, types, and literals", () => {
+    const cppLines = tokenizeDocument(
+      '#include <vector>\nstruct Vec2 { int x; };\nconstexpr auto ok = nullptr;',
+      "cpp"
+    );
+    expect(pairs(cppLines[0])).toContain("kw:#include");
+    expect(pairs(cppLines[0])).toContain("type:vector");
+    expect(pairs(cppLines[1])).toContain("kw:struct");
+    expect(pairs(cppLines[1])).toContain("type:Vec2");
+    expect(pairs(cppLines[1])).toContain("type:int");
+    expect(pairs(cppLines[2])).toContain("kw:constexpr");
+    expect(pairs(cppLines[2])).toContain("num:nullptr");
+
+    const csLines = tokenizeDocument(
+      '#region Models\nusing MyApp.Core;\nnamespace MyApp.Api;\npublic record Status(Task<string> Work) { }\n#endregion',
+      "csharp"
+    );
+    expect(pairs(csLines[0])).toContain("kw:#region");
+    expect(pairs(csLines[1])).toContain("kw:using");
+    expect(pairs(csLines[2])).toContain("kw:namespace");
+    expect(pairs(csLines[3])).toContain("kw:record");
+    expect(pairs(csLines[3])).toContain("type:Status");
+    expect(pairs(csLines[3])).toContain("type:Task");
+    expect(pairs(csLines[3])).toContain("type:string");
+    expect(pairs(csLines[4])).toContain("kw:#endregion");
+  });
 });

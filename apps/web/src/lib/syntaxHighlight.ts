@@ -231,8 +231,397 @@ const GO_BUILTIN_TYPES = new Set([
   "complex128"
 ]);
 
-const FN_DECL_KWS = new Set(["function", "def", "func"]);
-const TYPE_DECL_KWS = new Set(["interface", "class", "type", "enum", "struct"]);
+const KOTLIN_KEYWORDS = new Set([
+  "package",
+  "import",
+  "as",
+  "class",
+  "interface",
+  "object",
+  "typealias",
+  "fun",
+  "val",
+  "var",
+  "return",
+  "if",
+  "else",
+  "when",
+  "for",
+  "while",
+  "do",
+  "break",
+  "continue",
+  "try",
+  "catch",
+  "finally",
+  "throw",
+  "in",
+  "is",
+  "by",
+  "get",
+  "set",
+  "where",
+  "init",
+  "constructor",
+  "companion",
+  "data",
+  "sealed",
+  "open",
+  "abstract",
+  "final",
+  "override",
+  "private",
+  "protected",
+  "public",
+  "internal",
+  "lateinit",
+  "suspend",
+  "inline",
+  "noinline",
+  "crossinline",
+  "reified",
+  "enum",
+  "annotation",
+  "inner",
+  "vararg",
+  "operator",
+  "infix",
+  "tailrec",
+  "const",
+  "this",
+  "super"
+]);
+
+const KOTLIN_LITERALS = new Set(["true", "false", "null"]);
+
+const KOTLIN_BUILTIN_TYPES = new Set([
+  "Unit",
+  "Nothing",
+  "Any",
+  "Boolean",
+  "Byte",
+  "Short",
+  "Int",
+  "Long",
+  "Float",
+  "Double",
+  "Char",
+  "String",
+  "List",
+  "MutableList",
+  "Set",
+  "MutableSet",
+  "Map",
+  "MutableMap",
+  "Pair",
+  "Triple",
+  "Result",
+  "Flow",
+  "StateFlow",
+  "Modifier",
+  "Composable",
+  "Context"
+]);
+
+const JAVA_KEYWORDS = new Set([
+  "package",
+  "import",
+  "class",
+  "interface",
+  "enum",
+  "record",
+  "extends",
+  "implements",
+  "permits",
+  "sealed",
+  "non-sealed",
+  "public",
+  "protected",
+  "private",
+  "static",
+  "final",
+  "abstract",
+  "synchronized",
+  "volatile",
+  "transient",
+  "native",
+  "default",
+  "void",
+  "return",
+  "if",
+  "else",
+  "switch",
+  "case",
+  "for",
+  "while",
+  "do",
+  "break",
+  "continue",
+  "try",
+  "catch",
+  "finally",
+  "throw",
+  "throws",
+  "new",
+  "instanceof",
+  "this",
+  "super",
+  "var"
+]);
+
+const JAVA_LITERALS = new Set(["true", "false", "null"]);
+
+const JAVA_BUILTIN_TYPES = new Set([
+  "boolean",
+  "byte",
+  "short",
+  "int",
+  "long",
+  "float",
+  "double",
+  "char",
+  "Boolean",
+  "Integer",
+  "Long",
+  "Float",
+  "Double",
+  "String",
+  "Object",
+  "Class",
+  "List",
+  "ArrayList",
+  "Set",
+  "Map",
+  "HashMap",
+  "Optional",
+  "Stream",
+  "Context",
+  "View",
+  "Bundle"
+]);
+
+const CPP_KEYWORDS = new Set([
+  "auto",
+  "break",
+  "case",
+  "catch",
+  "class",
+  "concept",
+  "const",
+  "consteval",
+  "constexpr",
+  "constinit",
+  "continue",
+  "co_await",
+  "co_return",
+  "co_yield",
+  "default",
+  "delete",
+  "do",
+  "else",
+  "enum",
+  "explicit",
+  "export",
+  "extern",
+  "final",
+  "for",
+  "friend",
+  "goto",
+  "if",
+  "inline",
+  "mutable",
+  "namespace",
+  "new",
+  "noexcept",
+  "operator",
+  "override",
+  "private",
+  "protected",
+  "public",
+  "register",
+  "requires",
+  "return",
+  "sizeof",
+  "static",
+  "static_assert",
+  "static_cast",
+  "dynamic_cast",
+  "const_cast",
+  "reinterpret_cast",
+  "struct",
+  "switch",
+  "template",
+  "this",
+  "throw",
+  "try",
+  "typedef",
+  "typename",
+  "union",
+  "using",
+  "virtual",
+  "volatile",
+  "while"
+]);
+
+const CPP_LITERALS = new Set(["true", "false", "nullptr", "NULL"]);
+
+const CPP_BUILTIN_TYPES = new Set([
+  "void",
+  "bool",
+  "char",
+  "short",
+  "int",
+  "long",
+  "float",
+  "double",
+  "signed",
+  "unsigned",
+  "size_t",
+  "ssize_t",
+  "ptrdiff_t",
+  "int8_t",
+  "int16_t",
+  "int32_t",
+  "int64_t",
+  "uint8_t",
+  "uint16_t",
+  "uint32_t",
+  "uint64_t",
+  "string",
+  "wstring",
+  "string_view",
+  "vector",
+  "map",
+  "unordered_map",
+  "set",
+  "optional",
+  "variant",
+  "unique_ptr",
+  "shared_ptr",
+  "weak_ptr",
+  "span"
+]);
+
+const CSHARP_KEYWORDS = new Set([
+  "abstract",
+  "as",
+  "async",
+  "await",
+  "base",
+  "break",
+  "case",
+  "catch",
+  "checked",
+  "class",
+  "const",
+  "continue",
+  "default",
+  "delegate",
+  "do",
+  "else",
+  "enum",
+  "event",
+  "explicit",
+  "extern",
+  "file",
+  "finally",
+  "fixed",
+  "for",
+  "foreach",
+  "get",
+  "global",
+  "goto",
+  "if",
+  "implicit",
+  "in",
+  "init",
+  "interface",
+  "internal",
+  "is",
+  "lock",
+  "namespace",
+  "new",
+  "not",
+  "operator",
+  "or",
+  "out",
+  "override",
+  "params",
+  "partial",
+  "private",
+  "protected",
+  "public",
+  "readonly",
+  "record",
+  "ref",
+  "required",
+  "return",
+  "sealed",
+  "set",
+  "sizeof",
+  "static",
+  "struct",
+  "switch",
+  "this",
+  "throw",
+  "try",
+  "typeof",
+  "unchecked",
+  "unsafe",
+  "using",
+  "var",
+  "virtual",
+  "void",
+  "volatile",
+  "when",
+  "where",
+  "while",
+  "with",
+  "yield"
+]);
+
+const CSHARP_LITERALS = new Set(["true", "false", "null"]);
+
+const CSHARP_BUILTIN_TYPES = new Set([
+  "bool",
+  "byte",
+  "sbyte",
+  "char",
+  "decimal",
+  "double",
+  "float",
+  "int",
+  "uint",
+  "nint",
+  "nuint",
+  "long",
+  "ulong",
+  "short",
+  "ushort",
+  "object",
+  "string",
+  "dynamic",
+  "String",
+  "Object",
+  "Task",
+  "ValueTask",
+  "List",
+  "IList",
+  "IEnumerable",
+  "IReadOnlyList",
+  "Dictionary",
+  "IDictionary",
+  "HashSet",
+  "CancellationToken",
+  "Span",
+  "ReadOnlySpan",
+  "Guid",
+  "DateTime",
+  "TimeSpan"
+]);
+
+const FN_DECL_KWS = new Set(["function", "def", "func", "fun"]);
+const TYPE_DECL_KWS = new Set(["interface", "class", "type", "enum", "struct", "union", "object", "record", "typealias"]);
 const PROP_CTX_BEFORE = new Set(["", "{", ",", ";", "(", "readonly", "public", "private", "protected"]);
 const JSX_BEFORE = new Set(["", "return", "=>", "(", "[", "{", "}", ">", ",", "?", ":", "=", "&&", "||", "!", ";"]);
 
@@ -346,7 +735,7 @@ function lookaheadJsxOpen(line: string, ltIndex: number, prevSig: string): boole
 
 function scanScriptLine(
   line: string,
-  lang: "ts" | "py" | "go" | "other",
+  lang: "ts" | "py" | "go" | "kt" | "java" | "cpp" | "cs" | "other",
   state: LexerState
 ): SyntaxToken[] {
   const out: SyntaxToken[] = [];
@@ -355,11 +744,47 @@ function scanScriptLine(
   let prevKind: SyntaxTokenKind = "plain";
 
   const kwSet =
-    lang === "py" ? PY_KEYWORDS : lang === "go" ? GO_KEYWORDS : TS_KEYWORDS;
+    lang === "py"
+      ? PY_KEYWORDS
+      : lang === "go"
+        ? GO_KEYWORDS
+        : lang === "kt"
+          ? KOTLIN_KEYWORDS
+          : lang === "java"
+            ? JAVA_KEYWORDS
+            : lang === "cpp"
+              ? CPP_KEYWORDS
+              : lang === "cs"
+                ? CSHARP_KEYWORDS
+                : TS_KEYWORDS;
   const litSet =
-    lang === "py" ? PY_LITERALS : lang === "go" ? GO_LITERALS : TS_LITERALS;
+    lang === "py"
+      ? PY_LITERALS
+      : lang === "go"
+        ? GO_LITERALS
+        : lang === "kt"
+          ? KOTLIN_LITERALS
+          : lang === "java"
+            ? JAVA_LITERALS
+            : lang === "cpp"
+              ? CPP_LITERALS
+              : lang === "cs"
+                ? CSHARP_LITERALS
+                : TS_LITERALS;
   const builtinTypes =
-    lang === "py" ? PY_BUILTIN_TYPES : lang === "go" ? GO_BUILTIN_TYPES : TS_BUILTIN_TYPES;
+    lang === "py"
+      ? PY_BUILTIN_TYPES
+      : lang === "go"
+        ? GO_BUILTIN_TYPES
+        : lang === "kt"
+          ? KOTLIN_BUILTIN_TYPES
+          : lang === "java"
+            ? JAVA_BUILTIN_TYPES
+            : lang === "cpp"
+              ? CPP_BUILTIN_TYPES
+              : lang === "cs"
+                ? CSHARP_BUILTIN_TYPES
+                : TS_BUILTIN_TYPES;
 
   while (i < line.length) {
     if (state.blockComment === "c") {
@@ -506,6 +931,21 @@ function scanScriptLine(
       continue;
     }
 
+    // C/C++/C# preprocessor directives
+    if ((lang === "cpp" || lang === "cs") && ch === "#" && prevSig === "") {
+      let j = i + 1;
+      while (j < line.length && isWs(line[j])) j++;
+      if (j < line.length && isIdentStart(line[j])) {
+        while (j < line.length && isIdentPart(line[j])) j++;
+        const directive = line.slice(i, j);
+        pushToken(out, "kw", directive);
+        i = j;
+        prevSig = directive;
+        prevKind = "kw";
+        continue;
+      }
+    }
+
     // Comments
     if (lang === "py" && ch === "#") {
       pushToken(out, "com", line.slice(i));
@@ -527,10 +967,10 @@ function scanScriptLine(
       continue;
     }
 
-    // Python triple quotes (including f""" / r""" prefix handled via prefix check)
+    // Triple quotes (Python docstrings + Kotlin/Java/C# raw strings)
     if (
-      lang === "py" &&
-      (line.startsWith('"""', i) || line.startsWith("'''", i))
+      (lang === "py" && (line.startsWith('"""', i) || line.startsWith("'''", i))) ||
+      ((lang === "kt" || lang === "java" || lang === "cs") && line.startsWith('"""', i))
     ) {
       const q = line.slice(i, i + 3) as '"""' | "'''";
       const end = line.indexOf(q, i + 3);
@@ -1057,6 +1497,15 @@ export function tokenizeDocument(
         return scanScriptLine(line, "py", state);
       case "go":
         return scanScriptLine(line, "go", state);
+      case "kotlin":
+        return scanScriptLine(line, "kt", state);
+      case "java":
+        return scanScriptLine(line, "java", state);
+      case "c":
+      case "cpp":
+        return scanScriptLine(line, "cpp", state);
+      case "csharp":
+        return scanScriptLine(line, "cs", state);
       case "json":
       case "yaml":
         return scanDataLine(line, language);
