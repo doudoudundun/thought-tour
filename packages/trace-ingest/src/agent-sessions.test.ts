@@ -2,18 +2,22 @@ import { once } from "node:events";
 import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
+import { zstdCompressSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { scanCodeGraph } from "@thought-tour/code-graph";
 import {
   AgentSessionWatcher,
   buildModelsListUrl,
   discoverAgentSessions,
+  discoverDshSessions,
   discoverProviders,
   fetchRemoteProviderModels,
   getDefaultDshConfig,
   getProviderRedactions,
+  loadSubagentTrajectory,
   parseClaudeSessionFile,
   parseCodexSessionFile,
+  parseDshSessionFile,
   parseGeminiSessionFile,
   resolveAllowedAgentSessionPath,
   resolveProviderConnection,
@@ -54,6 +58,155 @@ afterEach(async () => {
 const jsonl = (...rows: unknown[]) => rows.map((row) => JSON.stringify(row)).join("\n") + "\n";
 
 describe("Multi-agent sessions & provider discovery", () => {
+  it("keeps DSH injected messages out of real turns and lazily reads a multi-frame subagent log", async () => {
+    const root = await fixture();
+    const repo = await createRepo(root);
+    const home = join(root, "dsh");
+    const workspace = join(home, "sessions", "work");
+    const parentId = "11111111-1111-1111-1111-111111111111";
+    const childId = "22222222-2222-2222-2222-222222222222";
+    const parentDir = join(workspace, parentId);
+    const childDir = join(workspace, childId);
+    await Promise.all([mkdir(parentDir, { recursive: true }), mkdir(childDir, { recursive: true })]);
+    const parent = join(parentDir, "session.jsonl");
+    const child = join(childDir, "session.v2.jsonl.zstd");
+    await writeFile(child, Buffer.concat([
+      zstdCompressSync(Buffer.from(jsonl(
+        { type: "session", id: childId, cwd: repo, origin: "subagent", parentSession: `session-${parentId}`, delegationDepth: 1 },
+        { type: "subagent/descriptor", label: "补充实现", mode: "async", agentModel: "child-model" }
+      ))),
+      zstdCompressSync(Buffer.from(jsonl(
+        { type: "user/message", content: "修改 src/loader.ts" },
+        { type: "tool/call", toolCallId: "child-write", toolName: "write_file", args: { path: "src/child.ts", content: "export const child = 1;\n" } },
+        { type: "tool/result", toolCallId: "child-write", output: "written" },
+        { type: "assistant/message", content: "已经写入测试文件。" }
+      )))
+    ]));
+    await writeFile(parent, jsonl(
+      { type: "session", id: parentId, cwd: repo },
+      { type: "user/message", content: "请核对实现。" },
+      { type: "tool/call", toolCallId: "spawn", toolName: "subagent", args: { label: "检查加载模块" } },
+      { type: "tool/result", toolCallId: "spawn", output: `started subagent ${childId}` },
+      { type: "user/message", content: "<system-reminder>后台通知</system-reminder>" },
+      { type: "assistant/message", content: "继续处理。" },
+      { type: "user/message", content: "请补充检查结果。" }
+    ));
+    const before = await parseDshSessionFile(parent);
+    expect(before.subagentRuns?.[0].status).toBe("running");
+    const onSteps = vi.fn();
+    const watcher = new AgentSessionWatcher(parent, { agent: "dsh", initialSteps: before.steps, onSteps });
+    watcher.start();
+    try {
+      await expect.poll(() => watcher.tailStats.byteOffset).toBeGreaterThan(0);
+      const report = "完成结果。" + "甲".repeat(2500);
+      await appendFile(parent, jsonl(
+        { type: "agent/inbox/spliced", payload: { content: `Background subagent ${childId} reported: ${report}` } },
+        { type: "user/message", content: `subagent ${childId} reported: ${report}` }
+      ));
+      await expect.poll(() => onSteps.mock.lastCall?.[1]?.subagentRuns?.[0]?.status, { timeout: 3500 }).toBe("completed");
+      expect(onSteps.mock.lastCall?.[0]).toEqual([]);
+    } finally {
+      watcher.stop();
+    }
+    await appendFile(parent, jsonl({ type: "assistant/message", content: "结果已补充。" }));
+    const parsed = await parseDshSessionFile(parent);
+    expect(parsed.userPrompts).toEqual(["请核对实现。", "请补充检查结果。"]);
+    expect(parsed.steps.map((step) => step.turnIndex)).toEqual([1, 1, 2]);
+    const run = parsed.subagentRuns?.[0];
+    expect(run).toMatchObject({
+      id: childId, parentStepId: "tool:spawn", label: "补充实现", mode: "async", agentModel: "child-model",
+      status: "completed", logPath: child, loaded: false, stepCount: 2, fileCount: 1,
+      editedFiles: ["src/child.ts"], totalAdditions: 1, totalDeletions: 0
+    });
+    expect(run?.summary).toHaveLength(2000);
+    expect(run).not.toHaveProperty("steps");
+    expect(parsed.steps[0]).toMatchObject({ actionKind: "delegate", delegation: { runId: childId, status: "completed", childStepCount: 2 } });
+    const lazy = await loadSubagentTrajectory(run!, null, { maxSteps: 1, redact: (value) => value.replace("written", "REDACTED") });
+    expect(lazy).toMatchObject({ run: { loaded: true, stepCount: 2 }, truncated: true, steps: [{ toolOutputPreview: "REDACTED" }] });
+    expect(await discoverDshSessions(home, { limit: 1 })).toMatchObject([{ sessionId: parentId, subagentCount: 1 }]);
+    expect(await discoverDshSessions(home, { includeSubagents: true })).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sessionId: childId, parentSessionId: parentId, isSubagent: true })
+    ]));
+  });
+
+  it("links Claude Agent and Task results to child JSONL and sidechain metadata", async () => {
+    const root = await fixture();
+    const repo = await createRepo(root);
+    const claudeHome = join(root, "claude");
+    const project = join(claudeHome, "projects", "workspace");
+    const sessionId = "same-session-id";
+    const children = join(project, sessionId, "subagents");
+    await mkdir(children, { recursive: true });
+    const parent = join(project, `${sessionId}.jsonl`);
+    const agentResult = (id: string) => ({
+      type: "user", sessionId, cwd: repo, message: { content: [{ type: "tool_result", tool_use_id: id, content: "完成" }] }
+    });
+    await writeFile(parent, jsonl(
+      { type: "user", sessionId, cwd: repo, message: { content: "检查两个实现" } },
+      { type: "assistant", sessionId, cwd: repo, message: { content: [
+        { type: "tool_use", name: "Agent", id: "u1", input: { description: "检查加载" } },
+        { type: "tool_use", name: "Task", id: "u2", input: { description: "检查入口" } }
+      ] } },
+      { ...agentResult("u1"), toolUseResult: { agentId: "abc123", resolvedModel: "resolved-model", isAsync: true } },
+      agentResult("u2")
+    ));
+    for (const [id, toolUseId] of [["abc123", "u1"], ["xyz789", "u2"]]) {
+      await writeFile(join(children, `agent-${id}.meta.json`), JSON.stringify({
+        toolUseId, agentType: "Explore", description: `检查 ${id}`, spawnDepth: 1, pickedEffortModel: "picked-model"
+      }));
+      await writeFile(join(children, `agent-${id}.jsonl`), jsonl(
+        { type: "user", cwd: repo, sessionId, isSidechain: true, message: { content: "读取实现" } },
+        { type: "assistant", cwd: repo, sessionId, isSidechain: true, message: { stop_reason: "end_turn", content: [
+          { type: "text", text: "已经读取实现。" }
+        ] } }
+      ));
+    }
+    const parsed = await parseClaudeSessionFile(parent);
+    expect(parsed.subagentRuns).toMatchObject([
+      { id: "abc123", parentStepId: "tool:u1", agentModel: "resolved-model", status: "completed", mode: "async", stepCount: 1, loaded: false },
+      { id: "xyz789", parentStepId: "tool:u2", agentType: "Explore", agentModel: "picked-model", status: "completed", summary: "已经读取实现。" }
+    ]);
+    expect(parsed.steps.map((step) => [step.actionKind, step.delegation?.runId])).toEqual([["delegate", "abc123"], ["delegate", "xyz789"]]);
+    expect(await discoverAgentSessions({ claudeHome }, { includeEmpty: true })).toMatchObject([{ sessionId, subagentCount: 2 }]);
+    expect(await loadSubagentTrajectory(parsed.subagentRuns![1])).toMatchObject({ steps: [{ assistantText: "已经读取实现。" }] });
+  });
+
+  it("links Codex spawn_agent and list_agents status while excluding subagent rollouts", async () => {
+    const root = await fixture();
+    const codexHome = join(root, "codex");
+    const sessions = join(codexHome, "sessions", "2026", "12", "09");
+    await mkdir(sessions, { recursive: true });
+    const parentId = "11111111-1111-1111-1111-111111111111";
+    const childId = "22222222-2222-2222-2222-222222222222";
+    const parent = join(sessions, `rollout-parent-${parentId}.jsonl`);
+    const child = join(sessions, `rollout-child-${childId}.jsonl`);
+    const entry = (payload: unknown) => ({ type: "response_item", payload });
+    const secret = "ZW5jcnlwdGVkLWNoaWxkLXByb21wdA==";
+    await writeFile(parent, jsonl(
+      { type: "session_meta", payload: { id: parentId } },
+      entry({ type: "function_call", name: "spawn_agent", call_id: "spawn", arguments: JSON.stringify({ message: secret, agent_type: "explorer", task_name: "reader" }) }),
+      entry({ type: "function_call_output", call_id: "spawn", output: JSON.stringify({ agent_id: childId }) }),
+      entry({ type: "function_call", name: "list_agents", call_id: "list", arguments: "{}" }),
+      entry({ type: "function_call_output", call_id: "list", output: JSON.stringify({ agents: [
+        { agent_name: "/root/reader", agent_status: { completed: "核对完成。" + "甲".repeat(2500) } }
+      ] }) })
+    ));
+    await writeFile(child, jsonl(
+      { type: "session_meta", payload: { id: childId, thread_source: "subagent", model: "child-model" } },
+      entry({ type: "message", role: "assistant", content: [{ type: "output_text", text: "结果已核对。" }] })
+    ));
+    const parsed = await parseCodexSessionFile(parent);
+    expect(parsed.subagentRuns).toMatchObject([{
+      id: childId, label: "reader", agentType: "explorer", agentModel: "child-model",
+      status: "completed", logFormat: "codex-rollout", logPath: child, stepCount: 1, parentStepId: "tool:spawn"
+    }]);
+    expect(parsed.subagentRuns?.[0].summary).toHaveLength(2000);
+    expect(parsed.steps.map((step) => step.delegation?.runId)).toEqual([childId, childId]);
+    expect(JSON.stringify(parsed)).not.toContain(secret);
+    expect(await discoverAgentSessions({ codexHome }, { includeEmpty: true })).toMatchObject([{ sessionId: parentId, subagentCount: 1 }]);
+    expect((await parseCodexSessionFile(child)).meta.isSubagent).toBe(true);
+  });
+
   it("parses Claude Code sessions with thinking, Grep, Read, Edit patches, and live tailing", async () => {
     const root = await fixture();
     const repo = await createRepo(root);

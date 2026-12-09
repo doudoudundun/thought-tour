@@ -229,8 +229,8 @@ class StepHygieneTracker {
       };
     }
 
-    // Never remove mutations, verifications, or final summaries.
-    if (isMutationStep(step) || step.actionKind === "summary") {
+    // Never remove mutations, verifications, subagent delegations, or final summaries.
+    if (isMutationStep(step) || step.actionKind === "summary" || step.actionKind === "delegate") {
       return null;
     }
 

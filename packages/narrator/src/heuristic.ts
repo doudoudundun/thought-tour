@@ -16,9 +16,11 @@ import {
   type SearchHit,
   type StepActionKind,
   type StepCommandVerification,
+  type StepDelegation,
   type StepDiffHunk,
   type StepEditDiff,
   type StepPhase,
+  type SubagentRunStatus,
   type SymbolKind
 } from "@thought-tour/shared";
 
@@ -111,6 +113,7 @@ export interface NarratorInput {
   discoveredFiles?: DiscoveredFileSignal[];
   editDiff?: StepEditDiff;
   commandVerification?: StepCommandVerification;
+  delegation?: StepDelegation;
   transitionLabel?: string;
   graph?: CodeGraph | null;
   priorStep?: NarratorPriorStepContext;
@@ -1003,6 +1006,69 @@ function formatFailureLocation(location: NonNullable<StepCommandVerification["fa
   return `${location.file}${location.line ? `:${location.line}` : ""}${location.message ? `（${clip(location.message, 80)}）` : ""}`;
 }
 
+/** Encrypted/opaque blob signature (e.g. AES payloads starting with `gAAAAAB`). */
+const ENCRYPTED_PREFIX_RE = /gAAAAA[A-Za-z0-9_=+/-]{12,}/g;
+/** Raw JSON / JSONL dump lines emitted by delegation tools. */
+const RAW_JSON_LINE_RE = /^\s*[{[][\s\S]*$|^\s*"[^"]{1,80}"\s*:/;
+
+/** True for base64-looking tokens (long, no whitespace, real base64 alphabet with `+`/`/`/`=`). */
+export function looksLikeOpaqueBlob(text: string | undefined): boolean {
+  if (!text) return false;
+  if (/gAAAAA[A-Za-z0-9_=+/-]{12,}/.test(text)) return true;
+  const compact = text.replace(/\s+/g, "");
+  if (compact.length < 200) return false;
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) return false;
+  return /[/+=]/.test(compact);
+}
+
+/** Remove encrypted/base64 blobs from a delegate step's raw text while keeping line structure. */
+export function stripDelegationBlobs(text: string | undefined): string {
+  if (!text) return "";
+  return text
+    .replace(/\r/g, "")
+    .split("\n")
+    .map((line) =>
+      line
+        .replace(ENCRYPTED_PREFIX_RE, " ")
+        .split(/\s+/)
+        .map((token) => (looksLikeOpaqueBlob(token) ? "" : token))
+        .filter(Boolean)
+        .join(" ")
+    )
+    .join("\n");
+}
+
+function sanitizeDelegationProse(raw: string | undefined, maxLen: number): string {
+  if (!raw) return "";
+  const kept: string[] = [];
+  for (const line of stripInternalToolNotices(stripDelegationBlobs(raw)).split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (RAW_JSON_LINE_RE.test(trimmed)) continue;
+    if (RAW_MARKDOWN_DUMP_RE.test(trimmed)) continue;
+    if (ENGLISH_COT_LEAK_RE.test(trimmed)) continue;
+    kept.push(trimmed.replace(/\s+/g, " "));
+    if (kept.join(" ").length >= maxLen) break;
+  }
+  return clip(kept.join(" "), maxLen);
+}
+
+/** Plain-Chinese status label for a delegated child run. */
+export function delegationStatusLabel(status?: SubagentRunStatus): string {
+  switch (status) {
+    case "running":
+      return "运行中";
+    case "completed":
+      return "已完成";
+    case "failed":
+      return "执行失败";
+    case "killed":
+      return "已终止";
+    default:
+      return "状态待确认";
+  }
+}
+
 export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNote {
   const {
     stepIndex,
@@ -1208,6 +1274,27 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
     }
 
     case "bash": {
+      const bashDiff = input.editDiff ?? extractStepEditDiff(input);
+      if (bashDiff?.files.length) {
+        const changedFiles = bashDiff.files;
+        const targetNames = [...new Set(changedFiles.map((file) => basename(file.filePath)))];
+        const targetLabel = `${targetNames.slice(0, 2).join("、")}${targetNames.length > 2 ? ` 等 ${targetNames.length} 个文件` : ""}`;
+        transitionLabel = "核对变更";
+        title = `步骤 ${stepNo}：查看 Git Diff（${targetLabel}，+${bashDiff.totalAdditions} / -${bashDiff.totalDeletions} 行）`;
+        const purpose = editPurpose(bashDiff);
+        why = intentFromCot ?? (isContinuation
+          ? `承接上一步线索${priorLead ? `（${priorLead}）` : ""}，先通过 Git Diff 核对 ${targetLabel} 的实际增删改动，再决定下一步处理。`
+          : `通过 Git Diff 查看 ${targetLabel} 的实际变更范围与具体增删行，为后续分析或修改建立准确依据。`);
+        whatFound = `查看到 ${targetLabel} 的 Git Diff（+${bashDiff.totalAdditions} / -${bashDiff.totalDeletions} 行），主要涉及${purpose}；左侧代码区已自动切换红绿 Diff 视图。`;
+        codeExplanation = explainEditDiff(bashDiff);
+        const firstHunk = changedFiles[0]?.hunks[0];
+        focusHint = firstHunk
+          ? `在左侧 Git Diff 视图查看 ${changedFiles[0].filePath} 的 ${hunkRange(firstHunk)}，核对增删代码。`
+          : `在左侧 Git Diff 视图核对 ${changedFiles[0].filePath} 的改动行。`;
+        socraticQuestion = "从这份 Git Diff 的增删对比来看，哪处改动最可能影响上下游行为？";
+        socraticHint = "结合左侧红绿行对比，重点留意接口签名、返回值和边界条件的变化。";
+        break;
+      }
       const verification = input.commandVerification ?? resolveStepCommandVerification(input);
       transitionLabel = "检查结果";
       title = verification ? `步骤 ${stepNo}：${verification.summary}` : `步骤 ${stepNo}：执行命令验证或排查状态`;
@@ -1238,6 +1325,50 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
           : "结合命令输出确认前面阅读路径上的假设是否成立。";
       socraticQuestion = "如果这条命令报错，我们应该回退到前几步的哪个节点重新检查？";
       socraticHint = "顺着报错堆栈的文件路径，在左侧代码视图回看对应行。";
+      break;
+    }
+
+    case "delegate": {
+      transitionLabel = "委派子任务";
+      const delegation = input.delegation;
+      const rawLabel = sanitizeDelegationProse(delegation?.label, 40) || sanitizeDelegationProse(toolSummary, 40);
+      const taskLabel = rawLabel || "一项独立子任务";
+      const agentBits = [
+        delegation?.agentType ? `子 Agent 类型 ${clip(delegation.agentType, 28)}` : "",
+        delegation?.agentModel ? `使用的模型 ${clip(delegation.agentModel, 36)}` : ""
+      ].filter(Boolean);
+      const agentDesc = agentBits.length
+        ? `交给 ${agentBits.join("、")} 的子 Agent 独立执行`
+        : "交给一个独立的子 Agent 单独执行";
+      title = clip(`步骤 ${stepNo}：委派子任务（${taskLabel}）`, 64);
+      why = clip(
+        `${isContinuation ? `承接前面的探索结果${priorLead ? `（${priorLead}）` : ""}，` : ""}` +
+          `主 Agent 把「${taskLabel}」这件可以独立完成的事${agentDesc}，` +
+          "这样主线程不必自己逐条翻文件，两边可以并行推进后再汇总结论。",
+        150
+      );
+      const statusLabel = delegationStatusLabel(delegation?.status);
+      const childSteps = delegation?.childStepCount && delegation.childStepCount > 0
+        ? `子任务已执行 ${delegation.childStepCount} 个步骤`
+        : "";
+      const editedFiles = [...new Set(delegation?.editedFiles ?? [])].slice(0, 4);
+      const editedText = editedFiles.length
+        ? `改动落在 ${editedFiles.join("、")}${(delegation?.editedFiles?.length ?? 0) > 4 ? " 等文件" : ""}`
+        : "";
+      const previewSummary = sanitizeDelegationProse(toolOutputPreview, 200);
+      const foundParts = [
+        `子任务「${taskLabel}」当前${statusLabel}`,
+        childSteps,
+        editedText,
+        !childSteps && !editedText && previewSummary ? previewSummary : ""
+      ].filter(Boolean);
+      whatFound = clip(foundParts.join("；") || `已把「${taskLabel}」委派给子 Agent，等待其返回结果。`, 300);
+      codeExplanation = undefined;
+      focusHint = editedFiles.length
+        ? `在左侧代码视图查看子任务改过的 ${editedFiles[0]}，核对它的实际改动是否与主任务一致。`
+        : "在右侧探索图查看这次委派覆盖的子任务范围，必要时展开子 Agent 轨迹逐条核对。";
+      socraticQuestion = "这次委派出去的子任务，产出的结论要怎么和主线程的判断对齐？";
+      socraticHint = "先看子任务改了哪些文件、跑了哪些步骤，再判断是否需要主线程补充验证。";
       break;
     }
 

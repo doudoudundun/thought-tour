@@ -1,15 +1,19 @@
 import { lstat, readdir, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import type {
-  AgentSessionSummary,
-  AgentSourceId,
-  CodeGraph
+import {
+  pruneNoiseSteps,
+  type AgentSessionSummary,
+  type AgentSourceId,
+  type CodeGraph,
+  type SubagentRunSummary,
+  type SubagentTrajectoryResponse
 } from "@thought-tour/shared";
 import {
   discoverDshSessions,
   DSH_LOG_NAME,
   DshSessionWatcher,
+  loadSubagentMetadata,
   type DshSessionWatcherOptions,
   type IncrementalSessionFeed,
   parseDshSessionFile
@@ -22,10 +26,17 @@ import {
   obj,
   parseArgs,
   pathInside,
+  positive,
+  setStepDelegation,
   toIso,
   type JsonRecord,
   type ParsedAgentSession
 } from "./session-accumulator.js";
+import {
+  compactSubagentSummary, MAX_CHILD_LOG_BYTES, MAX_CHILD_LOGS, MAX_SUBAGENT_DEPTH,
+  subagentStatus, summarizeChildLog, updateSubagentDelegations
+} from "./subagent-metadata.js";
+import { readSessionText } from "./zstd.js";
 
 export interface AgentHomes {
   dshHome?: string;
@@ -47,6 +58,8 @@ export interface AgentSessionWatcherOptions extends DshSessionWatcherOptions {
 export const CLAUDE_LOG_NAME = /^[^/\\]+\.jsonl$/;
 export const CODEX_LOG_NAME = /^rollout-[^/\\]+\.jsonl$/;
 export const GEMINI_LOG_NAME = /^session-[^/\\]+\.jsonl?$/;
+const CLAUDE_CHILD_LOG_NAME = /^agent-([a-z0-9_-]+)\.jsonl$/i;
+const CODEX_THREAD_ID = /^[0-9a-f]{8}-[0-9a-f-]{27}$/i;
 
 export function getClaudeHome(): string {
   return process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
@@ -196,7 +209,7 @@ export function createClaudeSessionFeed(
   fileSize: number,
   updatedAt: string,
   graph?: CodeGraph | null
-): IncrementalSessionFeed {
+): IncrementalSessionFeed & { readonly finishedAt?: string } {
   const filePath = resolve(logPath);
   const meta: AgentSessionSummary = {
     agent: "claude-code",
@@ -207,9 +220,14 @@ export function createClaudeSessionFeed(
     fileSize,
     updatedAt
   };
+  if (basename(dirname(filePath)) === "subagents") meta.isSubagent = true;
   const acc = createSessionAccumulator(meta, graph);
+  let finishedAt: string | undefined;
 
   return {
+    get finishedAt() {
+      return finishedAt;
+    },
     get stepCount() {
       return acc.steps.length;
     },
@@ -224,6 +242,7 @@ export function createClaudeSessionFeed(
       const type = first(entry.type);
       const msg = obj(entry.message);
       const timestamp = toIso(entry.timestamp ?? msg.timestamp, fallbackTs);
+      if (entry.isSidechain === true) meta.isSubagent = true;
 
       if (!meta.cwd && typeof entry.cwd === "string" && entry.cwd.trim()) {
         meta.cwd = entry.cwd.trim();
@@ -258,7 +277,7 @@ export function createClaudeSessionFeed(
               const mergedPreview = patchPreview && !outText.includes("@@")
                 ? `${outText}\n${patchPreview}`.trim()
                 : outText;
-              acc.recordResult({
+              const step = acc.recordResult({
                 id,
                 output: rawOut,
                 previewText: mergedPreview,
@@ -267,6 +286,26 @@ export function createClaudeSessionFeed(
                 timestamp,
                 ordinal: index
               });
+              if (step?.actionKind === "delegate") {
+                const result = obj(entry.toolUseResult);
+                const agentId = first(result.agentId);
+                if (agentId && /^[a-z0-9_-]+$/i.test(agentId)) {
+                  const status = block.is_error === true ? "failed"
+                    : subagentStatus(result.status) ?? (result.isAsync === true ? "running" : "completed");
+                  const run = acc.registerSubagentRun(agentId, {
+                    label: first(result.description, step.toolArgs?.description, agentId).slice(0, 160),
+                    agentType: first(step.toolArgs?.subagent_type) || undefined,
+                    agentModel: first(result.resolvedModel, step.toolArgs?.model) || undefined,
+                    logFormat: "claude-subagents",
+                    mode: result.isAsync === true ? "async" : "sync",
+                    startedAt: step.timestamp,
+                    status,
+                    ...(status !== "running" ? { endedAt: timestamp } : {}),
+                    summary: status !== "running" ? compactSubagentSummary(outText) || undefined : undefined
+                  });
+                  acc.attachStepDelegation(step, run);
+                }
+              }
             } else if (bType === "text" || !bType) {
               const t = extractText(block.text ?? block);
               if (t && !isClaudeBoilerplate(t)) texts.push(t);
@@ -279,6 +318,7 @@ export function createClaudeSessionFeed(
       }
 
       if (type === "assistant" || role === "assistant") {
+        if (msg.stop_reason === "end_turn") finishedAt = timestamp;
         const blocks = Array.isArray(content) ? content.map(obj) : [];
         const thinking = blocks
           .filter((b) => ["thinking", "reasoning"].includes(first(b.type)))
@@ -314,22 +354,72 @@ export function createClaudeSessionFeed(
   };
 }
 
-export async function parseClaudeSessionFile(
-  logPath: string,
-  graph?: CodeGraph | null
-): Promise<ParsedAgentSession> {
+async function readClaudeLog(logPath: string, graph?: CodeGraph | null, maxBytes?: number) {
   const filePath = resolve(logPath);
   const info = await lstat(filePath);
   if (!info.isFile()) throw new Error("Session log is not a file");
   const updatedAt = info.mtime.toISOString();
   const feed = createClaudeSessionFeed(filePath, info.size, updatedAt, graph);
-  const rawText = (await readFile(filePath, "utf8")).replace(/^\uFEFF/, "");
+  const rawText = (await readSessionText(filePath, maxBytes)).replace(/^\uFEFF/, "");
 
   for (const [index, line] of rawText.split(/\r?\n/).entries()) {
     feed.feedLine(line, index, updatedAt);
   }
 
-  return feed.finalize();
+  return { parsed: feed.finalize(), finishedAt: feed.finishedAt };
+}
+
+async function loadClaudeSubagentMetadata(parsed: ParsedAgentSession, graph?: CodeGraph | null, discoverOnly = false): Promise<ParsedAgentSession> {
+  if (parsed.meta.isSubagent) return parsed;
+  const parentDir = dirname(parsed.meta.logPath);
+  const dir = join(parentDir, basename(parsed.meta.logPath, ".jsonl"), "subagents");
+  const canonical = await realpath(dir).catch(() => "");
+  const canonicalParent = await realpath(parentDir).catch(() => "");
+  if (!canonical || !canonicalParent || !pathInside(canonicalParent, canonical)) return parsed;
+
+  const children = (await listEntries(canonical, false)).flatMap((name) => {
+    const id = CLAUDE_CHILD_LOG_NAME.exec(name)?.[1];
+    return id ? [{ id, logPath: join(canonical, name) }] : [];
+  });
+  const runs = new Map(parsed.subagentRuns?.map((run) => [run.id, run]));
+  parsed.meta.subagentCount = new Set([...runs.keys(), ...children.map(({ id }) => id)]).size || undefined;
+  if (discoverOnly) return parsed;
+  const delegationSteps = new Map(parsed.steps.filter((step) => step.actionKind === "delegate").map((step) => [step.id, step]));
+  for (const { id, logPath } of children.sort((a, b) => Number(runs.has(b.id)) - Number(runs.has(a.id))).slice(0, MAX_CHILD_LOGS)) {
+    const details = await readSessionText(logPath.replace(/\.jsonl$/, ".meta.json"), 64 * 1024)
+      .then((raw) => obj(JSON.parse(raw))).catch(() => ({} as JsonRecord));
+    const run = runs.get(id);
+    const link = first(details.toolUseId);
+    const step = delegationSteps.get(run?.parentStepId ?? (link && `tool:${link}`));
+    if (!step || (step.delegation && step.delegation.runId !== id)) continue;
+    const child = await readClaudeLog(logPath, graph, MAX_CHILD_LOG_BYTES).catch(() => undefined);
+    const stats = child ? summarizeChildLog(child.parsed) : undefined;
+    const depth = positive(details.spawnDepth) ?? 1;
+    if (depth > MAX_SUBAGENT_DEPTH) continue;
+    const summary: SubagentRunSummary = {
+      id, stepCount: 0, fileCount: 0, editedFiles: [],
+      ...run, ...stats, depth, logPath, logFormat: "claude-subagents", loaded: false,
+      parentStepId: step.id, parentStepIndex: step.index,
+      startedAt: run?.startedAt ?? step.timestamp,
+      label: first(details.description, run?.label, step.toolArgs?.description, id).slice(0, 160),
+      agentType: first(details.agentType, run?.agentType, step.toolArgs?.subagent_type) || undefined,
+      agentModel: first(run?.agentModel, details.pickedEffortModel, child?.parsed.meta.model) || undefined,
+      status: child?.finishedAt && (!run || run.status === "running") ? "completed" : run?.status ?? "unknown",
+      endedAt: run?.endedAt ?? child?.finishedAt,
+      summary: stats?.summary || run?.summary
+    };
+    runs.set(id, summary);
+    setStepDelegation(step, summary);
+  }
+  if (runs.size) parsed.subagentRuns = [...runs.values()];
+  return updateSubagentDelegations(parsed);
+}
+
+export async function parseClaudeSessionFile(
+  logPath: string, graph?: CodeGraph | null, options: { enrichSubagents?: boolean; maxBytes?: number } = {}
+): Promise<ParsedAgentSession> {
+  const { parsed } = await readClaudeLog(logPath, graph, options.maxBytes);
+  return options.enrichSubagents === false ? parsed : loadClaudeSubagentMetadata(parsed, graph);
 }
 
 export function createCodexSessionFeed(
@@ -356,6 +446,7 @@ export function createCodexSessionFeed(
   let assistant = "";
   let lastUserPrompt = "";
   let lastAssistantText = "";
+  const spawned = new Map<string, SubagentRunSummary>();
 
   const pushPrompt = (raw: string, ts?: string) => {
     const clean = raw.trim();
@@ -384,6 +475,7 @@ export function createCodexSessionFeed(
         meta.sessionId = first(payload.id, payload.session_id) || meta.sessionId;
         if (!meta.cwd) meta.cwd = first(payload.cwd);
         meta.model = first(payload.model) || meta.model;
+        if (payload.thread_source === "subagent") meta.isSubagent = true;
         return;
       }
 
@@ -452,6 +544,7 @@ export function createCodexSessionFeed(
         const id = first(payload.call_id, payload.id);
         const name = first(payload.name);
         const input = parseArgs(itemType === "custom_tool_call" ? payload.input : payload.arguments);
+        if (name.toLowerCase().split("__").at(-1) === "spawn_agent") delete input.message;
         const cmdStr = normalizeShellCommand(input.command);
         if (cmdStr) input.command = cmdStr;
         acc.trackCall(id, name, input, reasoning, assistant);
@@ -461,7 +554,7 @@ export function createCodexSessionFeed(
       if (itemType === "function_call_output" || itemType === "custom_tool_call_output") {
         const id = first(payload.call_id, payload.id);
         const unwrapped = unwrapCodexOutput(payload.output);
-        acc.recordResult({
+        const step = acc.recordResult({
           id,
           output: unwrapped.output,
           previewText: unwrapped.text,
@@ -471,6 +564,47 @@ export function createCodexSessionFeed(
           reasoning,
           assistant
         });
+        const kind = step?.toolName?.toLowerCase().split("__").at(-1);
+        if (!step || (kind !== "list_agents" && kind !== "spawn_agent")) return;
+        const output = { ...parseArgs(unwrapped.output), ...parseArgs(unwrapped.text) };
+        if (kind === "spawn_agent") {
+          const taskName = first(step.toolArgs?.task_name);
+          const agentName = first(output.agent_name, taskName);
+          const shortName = agentName.split("/").at(-1) || taskName;
+          const runId = first(output.agent_id, output.thread_id, output.agentId, spawned.get(shortName)?.id, taskName, id);
+          if (!runId) return;
+          const known = spawned.get(shortName);
+          const run = acc.registerSubagentRun(runId, {
+            label: first(taskName, shortName, runId).slice(0, 160),
+            agentType: first(step.toolArgs?.agent_type) || undefined,
+            logFormat: "codex-rollout", startedAt: timestamp, status: known?.status ?? "running"
+          });
+          if (shortName) spawned.set(shortName, run);
+          acc.attachStepDelegation(step, run);
+          return;
+        }
+        const listed: SubagentRunSummary[] = [];
+        for (const item of Array.isArray(output.agents) ? output.agents : []) {
+          const entry = obj(item);
+          const name = first(entry.agent_name);
+          if (name === "/root") continue;
+          const shortName = name.split("/").at(-1) ?? "";
+          const known = spawned.get(shortName);
+          const runId = first(known?.id, entry.agent_id, entry.thread_id, name);
+          if (!runId) continue;
+          const statusData = obj(entry.agent_status);
+          const status = subagentStatus(entry.agent_status ?? entry.status) ?? subagentStatus(Object.keys(statusData)[0]) ?? known?.status ?? "unknown";
+          const summary = compactSubagentSummary(first(statusData.completed, statusData.failed, entry.summary));
+          const run = acc.registerSubagentRun(runId, {
+            label: first(known?.label, shortName, runId).slice(0, 160),
+            status, logFormat: "codex-rollout",
+            ...(status === "completed" || status === "failed" || status === "killed" ? { endedAt: known?.endedAt ?? timestamp } : {}),
+            ...(summary ? { summary } : {})
+          });
+          if (shortName) spawned.set(shortName, run);
+          listed.push(run);
+        }
+        if (listed.length === 1) acc.attachStepDelegation(step, listed[0]);
       }
     },
     finalize() {
@@ -481,20 +615,41 @@ export function createCodexSessionFeed(
 
 export async function parseCodexSessionFile(
   logPath: string,
-  graph?: CodeGraph | null
+  graph?: CodeGraph | null,
+  options: { enrichSubagents?: boolean; maxBytes?: number } = {}
 ): Promise<ParsedAgentSession> {
   const filePath = resolve(logPath);
   const info = await lstat(filePath);
   if (!info.isFile()) throw new Error("Session log is not a file");
   const updatedAt = info.mtime.toISOString();
   const feed = createCodexSessionFeed(filePath, info.size, updatedAt, graph);
-  const rawText = (await readFile(filePath, "utf8")).replace(/^\uFEFF/, "");
+  const rawText = (await readSessionText(filePath, options.maxBytes)).replace(/^\uFEFF/, "");
 
   for (const [index, line] of rawText.split(/\r?\n/).entries()) {
     feed.feedLine(line, index, updatedAt);
   }
 
-  return feed.finalize();
+  const parsed = feed.finalize();
+  return options.enrichSubagents === false ? parsed : loadCodexSubagentMetadata(parsed, graph);
+}
+
+async function loadCodexSubagentMetadata(parsed: ParsedAgentSession, graph?: CodeGraph | null): Promise<ParsedAgentSession> {
+  const runs = parsed.subagentRuns?.filter((run) => CODEX_THREAD_ID.test(run.id) && run.id !== parsed.meta.sessionId);
+  if (!runs?.length) return parsed;
+  let root = dirname(parsed.meta.logPath);
+  for (let i = 0; basename(root) !== "sessions" && i < 4; i += 1) root = dirname(root);
+  if (basename(root) !== "sessions") return parsed;
+  const candidates = await walkFiles(root, 4, CODEX_LOG_NAME);
+  for (const run of runs.slice(0, MAX_CHILD_LOGS)) {
+    const suffix = `-${run.id.toLowerCase()}.jsonl`;
+    const match = candidates.find(({ path }) => basename(path).toLowerCase().endsWith(suffix));
+    if (!match) continue;
+    const child = await parseCodexSessionFile(match.path, graph, { enrichSubagents: false, maxBytes: MAX_CHILD_LOG_BYTES }).catch(() => undefined);
+    if (!child?.meta.isSubagent || child.meta.sessionId.toLowerCase() !== run.id.toLowerCase()) continue;
+    const stats = summarizeChildLog(child);
+    Object.assign(run, stats, { logPath: match.path, agentModel: child.meta.model ?? run.agentModel, summary: run.summary || stats.summary });
+  }
+  return updateSubagentDelegations(parsed);
 }
 
 export async function parseGeminiSessionFile(
@@ -626,6 +781,39 @@ export async function parseAgentSessionFile(
   return parseGeminiSessionFile(filePath, graph);
 }
 
+function redactTrajectory<T>(value: T, redact: (text: string) => string): T {
+  if (typeof value === "string") return redact(value) as T;
+  if (Array.isArray(value)) return value.map((item) => redactTrajectory(item, redact)) as T;
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [redact(key), redactTrajectory(item, redact)])) as T;
+  }
+  return value;
+}
+
+export async function loadSubagentTrajectory(
+  run: SubagentRunSummary,
+  graph?: CodeGraph | null,
+  options: { maxSteps?: number; redact?: (text: string) => string } = {}
+): Promise<SubagentTrajectoryResponse> {
+  if (!run.logPath) return { run: { ...run, loaded: true }, steps: [], truncated: false };
+  const fileOptions = { enrichSubagents: false };
+  let parsed: ParsedAgentSession;
+  switch (run.logFormat) {
+    case "dsh-session": parsed = await parseDshSessionFile(run.logPath, graph, fileOptions); break;
+    case "claude-subagents": parsed = await parseClaudeSessionFile(run.logPath, graph, fileOptions); break;
+    case "codex-rollout": parsed = await parseCodexSessionFile(run.logPath, graph, fileOptions); break;
+    default: throw new Error("Unsupported subagent log format");
+  }
+  const { steps } = pruneNoiseSteps(parsed.steps);
+  const maxSteps = Number.isFinite(options.maxSteps) ? Math.max(0, Math.trunc(options.maxSteps!)) : 120;
+  const response = {
+    run: { ...run, loaded: true, stepCount: steps.length },
+    steps: steps.slice(0, maxSteps),
+    truncated: steps.length > maxSteps
+  };
+  return options.redact ? redactTrajectory(response, options.redact) : response;
+}
+
 export async function resolveAllowedAgentSessionPath(
   logPath: string,
   homes: AgentHomes
@@ -686,7 +874,9 @@ async function discoverClaudeSessions(
   const sessions: AgentSessionSummary[] = [];
   for (const { path } of candidates.slice(0, 80)) {
     try {
-      const { meta } = await parseClaudeSessionFile(path);
+      const parsed = await parseClaudeSessionFile(path, undefined, { enrichSubagents: false });
+      if (parsed.meta.isSubagent) continue;
+      const { meta } = await loadClaudeSubagentMetadata(parsed, undefined, true);
       if (!includeEmpty && !meta.stepCountHint && meta.fileSize < 512) continue;
       if (!includeEmpty && meta.stepCountHint === 0) continue;
       sessions.push(meta);
@@ -705,9 +895,11 @@ async function discoverCodexSessions(
   const candidates = await walkFiles(base, 4, CODEX_LOG_NAME);
   candidates.sort((a, b) => b.mtime - a.mtime || a.path.localeCompare(b.path));
   const sessions: AgentSessionSummary[] = [];
-  for (const { path } of candidates.slice(0, 80)) {
+  for (const { path } of candidates) {
+    if (sessions.length >= 80) break;
     try {
-      const { meta } = await parseCodexSessionFile(path);
+      const { meta } = await parseCodexSessionFile(path, undefined, { enrichSubagents: false });
+      if (meta.isSubagent) continue;
       if (!includeEmpty && !meta.stepCountHint) continue;
       sessions.push(meta);
     } catch {
@@ -792,5 +984,11 @@ export class AgentSessionWatcher extends DshSessionWatcher {
       return createCodexSessionFeed(this.agentLogPath, fileSize, updatedAt, this.agentOptions.graph);
     }
     return null;
+  }
+
+  protected override enrichIncrementalMetadata(parsed: ParsedAgentSession): Promise<ParsedAgentSession> {
+    if (parsed.meta.agent === "claude-code") return loadClaudeSubagentMetadata(parsed, this.agentOptions.graph);
+    if (parsed.meta.agent === "codex") return loadCodexSubagentMetadata(parsed, this.agentOptions.graph);
+    return loadSubagentMetadata(parsed, this.agentOptions.graph);
   }
 }

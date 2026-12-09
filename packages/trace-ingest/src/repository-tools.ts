@@ -5,6 +5,7 @@ import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import {
   isNoisePath,
+  parseUnifiedDiff,
   renderStepEditDiffUnified,
   type ChatAttachment,
   type CodeGraph,
@@ -355,8 +356,20 @@ async function gitDiff(root: string, path: string, args: Record<string, unknown>
     }
     const patches = stdout.slice(separator + 2).split(/\n(?=diff --git )/);
     const filtered = patches.filter((patch) => safePaths.has(patch.split("\n", 1)[0]));
-    result.files = [...new Set(safePaths.values())].slice(0, MAX_DISCOVERED_CANDIDATES);
-    result.output = filtered.join("\n").slice(0, 8_000) || "No git diff available";
+    const combinedDiff = filtered.join("\n");
+    const parsedDiff = combinedDiff
+      ? filterRepositoryEditDiff(root, parseUnifiedDiff(combinedDiff, {
+          normalizePath: (candidate) => normalizeCandidateRepoPath(candidate, root)
+        }))
+      : null;
+    result.files = parsedDiff?.files.length
+      ? parsedDiff.files.map((file) => file.filePath).slice(0, MAX_DISCOVERED_CANDIDATES)
+      : [...new Set(safePaths.values())].slice(0, MAX_DISCOVERED_CANDIDATES);
+    if (parsedDiff) {
+      result.editDiff = parsedDiff;
+      result.focusRange = diffFocusRange(parsedDiff);
+    }
+    result.output = combinedDiff.slice(0, 8_000) || "No git diff available";
   } catch {
     signal?.throwIfAborted();
   }

@@ -923,12 +923,15 @@ export function extractStepEditDiff(
   }
 
   const isEditOrWrite = step.actionKind === "edit" || step.actionKind === "write";
+  const args = asRecord(step.toolArgs);
+  const rawBashCmd = firstString(args.command, args.cmd, args.CommandLine) ?? "";
   const isGitDiff =
     step.actionKind === "bash" &&
-    (step.toolName === "git_diff" || (step.toolOutputPreview ?? "").includes("diff --git "));
+    (step.toolName === "git_diff" ||
+      /\bgit\s+(?:diff|show)\b/i.test(rawBashCmd) ||
+      (step.toolOutputPreview ?? "").includes("diff --git "));
   if (!isEditOrWrite && !isGitDiff) return null;
 
-  const args = asRecord(step.toolArgs);
   const defaultFile =
     step.primaryFile ??
     step.targetFiles[0] ??

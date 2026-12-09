@@ -47,12 +47,14 @@ const PHASE_TITLES = {
   change: ["修改实现", "Change implementation"],
   execute: ["运行检查", "Run checks"],
   plan: ["收敛方案", "Consolidate findings"],
-  reason: ["梳理假设", "Form hypotheses"]
+  reason: ["梳理假设", "Form hypotheses"],
+  delegate: ["委派子任务", "Delegate subtask"]
 } as const;
 
 function intentOf(step: TourStep): keyof typeof PHASE_TITLES {
   if (step.phase === "edit") return "change";
   if (step.phase === "command") return "execute";
+  if (step.phase === "delegate") return "delegate";
   switch (step.actionKind) {
     case "glob": return "entry";
     case "grep": return "search";
@@ -61,6 +63,7 @@ function intentOf(step: TourStep): keyof typeof PHASE_TITLES {
     case "edit":
     case "write": return "change";
     case "bash": return "execute";
+    case "delegate": return "delegate";
     case "summary": return "plan";
     default:
       return ({ read: "verify", search: "search", plan: "plan", think: "reason" } as const)[step.phase];

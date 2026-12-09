@@ -126,6 +126,32 @@ function collectRawStepPathCandidates(
   return out;
 }
 
+const INJECTED_USER_PROMPT_PATTERNS = [
+  /^(?:Background\s+)?subagent\s+[0-9a-f-]{8,}\s+reported:/i,
+  /^<system-reminder>/i,
+  /^<task-notification>/i,
+  /^<local-command-caveat>/i,
+  /^<command-name>/i,
+  /^<SYSTEM_MESSAGE>/i,
+  /^<CONTEXT_SUMMARY>/i,
+  /^\[System Notice\]/i,
+  /^\[Notice\]\s+All your subagents/i,
+  /^Base directory for this skill:/i,
+  /^This session is being continued from a previous conversation/i
+];
+
+/**
+ * Canonical detector for system-injected pseudo-user messages (e.g. DSH spliced
+ * subagent reports, `<system-reminder>`, Claude/Codex boilerplate) that MUST NOT
+ * increment `turnIndex` or create fake conversation turn boundaries.
+ */
+export function isInjectedUserPrompt(text: string | undefined | null): boolean {
+  if (!text) return true;
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  return INJECTED_USER_PROMPT_PATTERNS.some((re) => re.test(trimmed));
+}
+
 /**
  * Determine whether an Actor step is merely loading/inspecting a historical conversation
  * or conversation JSON/JSONL file (rather than exploring repository source code).
@@ -136,7 +162,12 @@ export function isHistoryConversationStep(
     "actionKind" | "toolName" | "toolArgs" | "toolSummary" | "toolOutputPreview" | "primaryFile" | "targetFiles"
   >
 ): { matched: boolean; detail: string } {
-  if (step.actionKind === "edit" || step.actionKind === "write" || step.actionKind === "summary") {
+  if (
+    step.actionKind === "edit" ||
+    step.actionKind === "write" ||
+    step.actionKind === "summary" ||
+    step.actionKind === "delegate"
+  ) {
     return { matched: false, detail: "" };
   }
 

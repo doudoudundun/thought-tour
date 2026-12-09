@@ -296,6 +296,9 @@ function classifyToolAction(kind: string | undefined, nameOrTitle: string, hasFi
   const lowerKind = (kind ?? "").toLowerCase();
   const lower = nameOrTitle.toLowerCase();
 
+  if (/(?:^|\s|__)(?:delegate_task|invoke_subagent|subagent|spawn_agent)\b/.test(`${lowerKind} ${lower}`)) {
+    return { phase: "delegate", actionKind: "delegate" };
+  }
   if (lowerKind === "execute") return { phase: "command", actionKind: "bash" };
   if (["edit", "write", "delete", "move"].includes(lowerKind)) {
     return { phase: "edit", actionKind: lowerKind === "write" || /\b(write|create|create_file)\b/.test(lower) ? "write" : "edit" };
@@ -343,9 +346,22 @@ function buildToolObservation(
     collected.files.length > 0
   );
   const normalizePath = (path: string) => normalizeCandidateRepoPath(path, realRepoRoot);
+  const rawCommand = call.rawInput?.command ?? call.rawInput?.CommandLine ?? call.rawInput?.cmd ?? call.rawInput?.script;
+  const command = first(
+    rawCommand,
+    Array.isArray(rawCommand) ? rawCommand.filter((item): item is string => typeof item === "string").join(" ") : undefined,
+    call.title,
+    call.name
+  );
+  const isGitDiffBash =
+    actionKind === "bash" &&
+    (output.includes("diff --git ") || /\bgit\s+(?:diff|show)\b/i.test(command));
   let editDiff: ToolObservation["editDiff"];
-  if (actionKind === "edit" || actionKind === "write") {
-    const options = { normalizePath, fileContentResolver: createDiffFileContentResolver(realRepoRoot, redact) };
+  if (actionKind === "edit" || actionKind === "write" || isGitDiffBash) {
+    const options = {
+      normalizePath,
+      fileContentResolver: actionKind === "bash" ? undefined : createDiffFileContentResolver(realRepoRoot, redact)
+    };
     const edits = redact ? call.diffEdits.map((edit) => ({
       ...edit,
       oldText: edit.oldText === undefined ? undefined : redact(edit.oldText),
@@ -358,17 +374,10 @@ function buildToolObservation(
         primaryFile: collected.files[0], targetFiles: collected.files, focusRange: collected.focusRange
       }, options)) ?? undefined;
     if (editDiff) {
-      collected.files = [...new Set([...collected.files, ...editDiff.files.map((file) => file.filePath)])];
+      collected.files = [...new Set([...editDiff.files.map((file) => file.filePath), ...collected.files])];
       collected.focusRange ??= diffFocusRange(editDiff);
     }
   }
-  const rawCommand = call.rawInput?.command ?? call.rawInput?.CommandLine ?? call.rawInput?.cmd ?? call.rawInput?.script;
-  const command = first(
-    rawCommand,
-    Array.isArray(rawCommand) ? rawCommand.filter((item): item is string => typeof item === "string").join(" ") : undefined,
-    call.title,
-    call.name
-  );
   const rawOutput = asObject(call.rawOutput);
   const commandVerification = actionKind === "bash" ? filterCommandFailureLocations(realRepoRoot, analyzeCommandVerification({
     command: redactText(redact, command),

@@ -19,6 +19,8 @@ import {
   cleanReasoningText,
   generateHeuristicNarratorNote,
   isMetaOnlyDiscardedHypothesis,
+  looksLikeOpaqueBlob,
+  stripDelegationBlobs,
   stripInternalToolNotices,
   type NarratorInput
 } from "./heuristic.js";
@@ -111,12 +113,63 @@ export function parseNarratorJson(
 const BLOATED_EDIT_ARG_RE =
   /^(?:old_string|new_string|oldText|newText|old_text|new_text|content|CodeContent|text|patch|diff|patchText|input|Target|TargetContent|Replacement|ReplacementContent|search|before|after|replace|edits|ReplacementChunks)$/i;
 
+/** Encrypted blob signatures (e.g. AES payloads starting with `gAAAAAB`). */
+const ENCRYPTED_ARG_PREFIX_RE = /gAAAAA[A-Za-z0-9_=+/-]{12,}/g;
+/** Prompt-like delegation args whose full text wastes tokens on child spawn steps. */
+const DELEGATION_PROMPT_ARG_RE =
+  /^(?:message|prompt|instructions|task|goal|description|input|payload|content|text|brief|query|command|args|params|paramsJson|encrypted|taskPrompt|systemPrompt|userPrompt)$/i;
+const DELEGATION_PROMPT_MAX_CHARS = 400;
+const DELEGATION_BLOB_PLACEHOLDER = "（加密内容已省略）";
+
+/**
+ * Keep delegate-step tool args crisp: drop gigantic prompt/message strings and
+ * encrypted blobs so narration never leaks `gAAAAAB...` noise or burns tokens.
+ */
+export function sanitizeDelegationToolArgs(
+  toolArgs: Record<string, unknown> | undefined
+): Record<string, unknown> | undefined {
+  if (!toolArgs) return undefined;
+  const condense = (key: string, value: string): string => {
+    if (looksLikeOpaqueBlob(value)) return DELEGATION_BLOB_PLACEHOLDER;
+    let text = value;
+    if (ENCRYPTED_ARG_PREFIX_RE.test(text)) {
+      text = text.replace(ENCRYPTED_ARG_PREFIX_RE, DELEGATION_BLOB_PLACEHOLDER);
+    }
+    if (DELEGATION_PROMPT_ARG_RE.test(key) && text.length > DELEGATION_PROMPT_MAX_CHARS) {
+      return `<已省略 ${value.length} 字符原始 prompt内容>`;
+    }
+    return text;
+  };
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(toolArgs)) {
+    if (typeof value === "string") {
+      out[key] = condense(key, value);
+      continue;
+    }
+    if (Array.isArray(value)) {
+      out[key] = value.map((item) =>
+        typeof item === "string"
+          ? looksLikeOpaqueBlob(item) || item.length > DELEGATION_PROMPT_MAX_CHARS
+            ? `<已省略 ${item.length} 字符内容>`
+            : condense(key, item)
+          : item
+      );
+      continue;
+    }
+    out[key] = value;
+  }
+  return out;
+}
+
 function resolveNarrationEvidence(input: NarratorInput, previewLimit: number) {
   const editDiff = input.editDiff ?? extractStepEditDiff(input);
   const commandVerification = input.commandVerification ?? resolveStepCommandVerification(input);
-  const toolArgs = editDiff && input.toolArgs
-    ? Object.fromEntries(Object.entries(input.toolArgs).filter(([key]) => !BLOATED_EDIT_ARG_RE.test(key)))
-    : input.toolArgs;
+  const baseToolArgs =
+    editDiff && input.toolArgs
+      ? Object.fromEntries(Object.entries(input.toolArgs).filter(([key]) => !BLOATED_EDIT_ARG_RE.test(key)))
+      : input.toolArgs;
+  const toolArgs =
+    input.actionKind === "delegate" ? sanitizeDelegationToolArgs(baseToolArgs) : baseToolArgs;
   return {
     editDiff,
     commandVerification,
@@ -137,6 +190,7 @@ function resolveNarrationEvidence(input: NarratorInput, previewLimit: number) {
 function buildStepVerifyContext(input: NarratorInput, fallback: NarratorNote): VerifyNoteContext {
   const editDiff = input.editDiff ?? extractStepEditDiff(input);
   const commandVerification = input.commandVerification ?? resolveStepCommandVerification(input);
+  const delegateStep = input.actionKind === "delegate";
   return {
     graph: input.graph,
     knownFiles: new Set(
@@ -154,7 +208,7 @@ function buildStepVerifyContext(input: NarratorInput, fallback: NarratorNote): V
       phase: input.phase,
       actionKind: input.actionKind,
       toolName: input.toolName,
-      toolArgs: input.toolArgs,
+      toolArgs: delegateStep ? sanitizeDelegationToolArgs(input.toolArgs) : input.toolArgs,
       toolSummary: input.toolSummary,
       toolOutputPreview: [
         input.toolOutputPreview,
@@ -171,6 +225,7 @@ function buildStepVerifyContext(input: NarratorInput, fallback: NarratorNote): V
       searchHits: input.searchHits,
       discoveredFiles: input.discoveredFiles,
       blastRadiusFiles: [],
+      ...(input.delegation ? { delegation: input.delegation } : {}),
       ...(editDiff ? { editDiff } : {}),
       ...(commandVerification ? { commandVerification } : {}),
       narrator: fallback
@@ -189,7 +244,9 @@ function buildStepPayloadObject(input: NarratorInput, previewLimit = 3600) {
       ? computeBlastRadius(input.graph, input.primaryFile, 2)
       : null;
   const cleanedToolOutput = input.toolOutputPreview
-    ? stripInternalToolNotices(input.toolOutputPreview)
+    ? stripInternalToolNotices(
+        input.actionKind === "delegate" ? stripDelegationBlobs(input.toolOutputPreview) : input.toolOutputPreview
+      )
     : undefined;
   const cleanedReasoning =
     cleanReasoningText(input.rawReasoning, 1600) ??
@@ -208,6 +265,7 @@ function buildStepPayloadObject(input: NarratorInput, previewLimit = 3600) {
     ...(evidence.editDiffSummary ? { editDiffSummary: evidence.editDiffSummary } : {}),
     ...(evidence.diffStats ? { diffStats: evidence.diffStats } : {}),
     ...(evidence.commandVerification ? { commandVerification: evidence.commandVerification } : {}),
+    ...(input.delegation ? { delegation: input.delegation } : {}),
     toolSummary: input.toolSummary,
     primaryFile: input.primaryFile,
     ...(input.primaryFileLineCount ? { primaryFileLineCount: input.primaryFileLineCount } : {}),
@@ -271,13 +329,14 @@ export async function generateLlmNarratorNote(
     "6. 严守对话轮次界限 & 忽略历史对话加载操作：若 `isNewTurnStart=true`，说明本步开启了新一轮对话（`turnIndex`、`turnPrompt`），`why` 必须紧扣本轮新提问展开，不要误写成上一轮步骤的直接延续；若 `nextStepContext.isNewTurnStart=true`，说明本轮探索在此收束、下一步将进入下一轮新对话，`nextStepUsage` 须明确标出轮次切换而不要硬造跨轮代码接线；严禁把干活模型读取历史对话记录/会话日志/对话 JSON 的上下文加载动作当成目标项目源码来分析。",
     "7. edit / write（改代码/新建文件）步骤必须直接依据 editDiffSummary 与 diffStats 解释真实增删：why 讲清改前的问题或缺少的能力，说明为何要动这一刀；whatFound 先用一句话亮明核心改动结论和增删规模（如「在 config.py 新增空值校验与异常提示，共 +8 / -2 行」）；codeExplanation 必填 1~4 条，按改动 hunk 的新旧行号逐处释义，每条讲清「改前旧逻辑/删除了什么 → 新增或替换了什么 → 为什么这样改与边界影响」。格式如 `L122–135（修复批量配置缺字段崩溃）：删掉直接下标取值的脆弱写法，新增 matrix 字段缺失校验并抛出 ConfigError，避免配置不完整时静默报错`。禁止只写「修改了函数 X」，也不要重复粘贴整段 Diff。",
     "8. bash（测试/构建/校验命令）步骤必须依据 commandVerification 区分「复现失败、编译或类型报错、回归验证通过」：whatFound 点明通过/失败数量，并用 failureLocations 中的 file:line 给出关键报错定位；通过时说明本次修改经过哪项检查，失败时指出应回到哪个文件行号排查，让开发者看清先复现失败、再查看代码改动、后确认验证通过的完整过程。",
+    "9. delegate（委派子任务）步骤用大白话说明「把什么子任务派给了哪个子 Agent/模型 → 子任务当前状态与涉及/修改了哪些文件」，codeExplanation 返回 []，严禁复述加密字符串或冗长原始 prompt。",
     input.skillInstructions?.slice(0, 8_000),
     `请用${langLabel}输出严格的 JSON 对象（不要输出额外 Markdown 或解释），字段如下：`,
     "- title: 12~28字，调用完成视角，用通俗中文点名具体文件/符号与最核心结论（禁止「扫描目录定位入口结构」这类空泛模板）",
     "- transitionLabel: 可选，2~6字，概括因果转向意图，例如「锁定入口」「核对接线」「定类区间」「排噪定干」「剖析实现」「核对契约」",
     "- why: 前期收敛动因（1~2句，约 30~95 字）。不要机械复述上步工具名！要串联 priorSteps 中最近 1~2 步已排除的噪音/锁定的线索，说明「前面怎么一步步收敛到这里 → 本步要核实哪个关键问题」；若 priorStep.isParallelWithCurrent 为 true，明确说明「与 #N 同轮并行发起，互证哪两头线索」",
     "- whatFound: 核心结论摘要（调用后视角）：用 `；` 分隔为 2~3 条通俗易懂的要点（总计 <= 280 字）。第 1 条直接用大白话亮明本步最核心的结论（文件/函数定位 + 决定后续走向的发现）；后续 1~2 条概括关键产出或「保留主干 vs 排除噪音」结果。具体逐段代码细节留给 codeExplanation 讲清楚，避免把 whatFound 挤成缩写黑话；summary 汇总步必须提炼成通俗中文总结，禁止倾倒原始 Markdown 表格或英文原文",
-    "- codeExplanation: 字符串数组（针对所有 read_file / read_symbol / edit / write / inspect_dependencies 等读/改代码步输出 1~4 条，每条 35~120 字；哪怕是只有几行的 __init__.py 也要用 1 条说清它定义了什么；纯 list_files / get_repo_overview / find_symbol / summary 等非读代码步直接返回空数组 []）。按行号区间逐段用大白话解读「模型这一步实际读到的代码在干什么」，格式如 `L261–294（计算两个版本的性能差值）：取出前两个待对比版本（代码称 variant，如 View 与 Compose 或改动前后两个构建），先汇总卡顿成因再算出两者帧耗时差值……`。要求：每读到一个新函数或关键配置字段，都要讲清它是干嘛用的，禁止只报函数名说「涵盖 XXX」",
+    "- codeExplanation: 字符串数组（针对所有 read_file / read_symbol / edit / write / inspect_dependencies 以及包含 editDiffSummary 的 git diff 命令步输出 1~4 条，每条 35~120 字；哪怕是只有几行的 __init__.py 也要用 1 条说清它定义了什么；纯 list_files / get_repo_overview / find_symbol / summary 等非读代码步直接返回空数组 []）。按行号区间逐段用大白话解读「模型这一步实际读到的代码或看到的 Git Diff 增删内容在干什么」，格式如 `L261–294（计算两个版本的性能差值）：取出前两个待对比版本（代码称 variant，如 View 与 Compose 或改动前后两个构建），先汇总卡顿成因再算出两者帧耗时差值……`。要求：每读到一个新函数或关键配置字段，都要讲清它是干嘛用的，禁止只报函数名说「涵盖 XXX」",
     "- nextStepUsage: 怎么指引到下一步（1~2 条要点，用 `；` 分隔，总计 <= 210 字）。若存在 nextStepContext：① 先亮明本步哪行具体代码/导入/委派或排噪结果锁定了下一步目标（优先引用 nextStepContext.bridgeClues）；② 再解释为何下一步 #" + (nextStepNo ?? "N") + " 选了该工具/目标（如文件行数大先搜符号定行号、同轮并行互证、或排掉 tests/ 后直奔核心类定义）；仅当下一步代码真实消费了本步某符号或遗漏片段外关键符号时才顺带点名。若暂无下一步，指出顺着当前代码最值得追的 1~2 个下游符号。禁止输出 usedSymbolsFromCurrentRange、bridgeClues 等内部字段名",
     "- discardedHypothesis: 仅记录真实的代码/文件/目录排噪或被证伪的技术假设（如排除了 runs/ 历史产物 capture_entry.py、tests/ 下 7 个 Test*/_Fake* 替身、case12.py 单场景脚本等），写清「排除了什么 + 为什么排除」（30~110字）；若本步无真实技术排除，直接返回空字符串 \"\"。严禁写「排除了需提交代码修复/保持只读边界」等任务元提示",
     "- pitfalls: 字符串数组（0~3 条，每条 18~65 字），宁缺毋滥！仅当当前局部代码确实存在影响理解或改动的具体风险（如字段可选/空值语义、读取截断未覆盖关键分支、隐式默认值、状态冲突、破坏性接口变更）时才写；纯目录扫描/全景概览/简单符号搜索若无真实代码坑，直接返回空数组 []。严禁写「依赖图已截断」或空泛告警",
@@ -528,10 +587,11 @@ export async function generateLlmNarratorNoteBatch(
     "1. 严禁把 rawReasoning 中的元提示吐槽（如 The task is vague、working memory checkpoint、只读边界）、[Loop Guard: ...] 或文件头注释搬进解说。",
     "2. 首次出现的项目专有类/函数/术语及业务缩写（如 EventBus、AdbRunner、variant、protocol、pp、absMs、pct、INCOMPLETE、cv）必须当场用括号或白话解释清楚；禁止电报黑话（算主 Δ、串联落盘、按需挂载、末段涵盖、截窗滤空、降级体、早退返）和裸内部检索分值（如 ppr=0.7576，改用「图谱相关度靠前」）。",
     "3. 下一步若是目录/模块全景扫描（actionKind=glob），按目录或模块视角描述承接，禁止误写成单文件跳转；严格使用 nextStepContext.stepNumber（1-based 步号）。",
-    "4. 每条 read/edit/write 步骤必须给出 1~4 条通俗中文的 codeExplanation（按行号分段解释代码在干什么）；纯 glob/grep/summary 步的 codeExplanation 返回空数组 []；summary 步严禁把原始 Markdown 表格或 ## 标题塞进 whatFound。",
+    "4. 每条 read/edit/write 以及包含 editDiffSummary 的 git diff 步骤必须给出 1~4 条通俗中文的 codeExplanation（按行号分段解释代码或 Diff 增删在干什么）；纯 glob/grep/summary 步的 codeExplanation 返回空数组 []；summary 步严禁把原始 Markdown 表格或 ## 标题塞进 whatFound。",
     "5. discardedHypothesis 仅记录真实的代码/目录/测试排噪，无真实排除请返回空字符串 \"\"；pitfalls 宁缺毋滥，无真实代码风险返回 []。",
     "6. edit / write（改代码/新建文件）步骤必须依据 editDiffSummary 与 diffStats：why 说明改前问题或缺少的能力；whatFound 一句话给出核心改动结论与 +增 / -删 行数；codeExplanation 必填 1~4 条，按 hunk 行号逐处讲清「旧逻辑或删除内容 → 新增/替换内容 → 修改原因与边界影响」，禁止只说「修改了函数 X」或重复倾倒 Diff。",
     "7. bash（测试/构建/校验命令）步骤必须依据 commandVerification 区分复现失败、编译/类型报错与回归验证通过；whatFound 点明通过/失败数量，并引用 failureLocations 的关键 file:line，让开发者看清失败复现、代码修改和结果验证之间的关系。",
+    "8. delegate（委派子任务）步骤用大白话说明「把什么子任务派给了哪个子 Agent/模型 → 子任务当前状态与涉及/修改了哪些文件」，codeExplanation 返回 []，严禁复述加密字符串或冗长原始 prompt。",
     inputs[0].skillInstructions?.slice(0, 4_000),
     `请用${langLabel}严格返回一个 JSON 对象：{"notes": [ ... ]}，数组必须包含且仅包含以下 stepNumber：${stepNumbers.join(", ")}。`,
     "每个元素必须包含：stepNumber（整数，对应输入里的 stepNumber）、title、transitionLabel、why、whatFound、codeExplanation（字符串数组）、nextStepUsage、discardedHypothesis、pitfalls（字符串数组）、focusHint、architectureNote、socraticQuestion、socraticHint。"

@@ -4,6 +4,7 @@ import {
   analyzeCommandVerification,
   compactTurnPrompt,
   extractStepEditDiff,
+  isInjectedUserPrompt,
   type AgentSessionSummary,
   type CodeGraph,
   type ConversationTurnSummary,
@@ -11,6 +12,7 @@ import {
   type SearchHit,
   type StepActionKind,
   type StepPhase,
+  type SubagentRunSummary,
   type TourStep
 } from "@thought-tour/shared";
 import {
@@ -65,8 +67,13 @@ export const AGENT_TOOL_KINDS: Record<string, readonly [StepPhase, StepActionKin
   todowrite: ["plan", "summary"],
   update_plan: ["plan", "summary"],
   propose_edit: ["plan", "summary"],
-  task: ["plan", "summary"],
-  agent: ["plan", "summary"]
+  subagent: ["delegate", "delegate"],
+  task: ["delegate", "delegate"],
+  agent: ["delegate", "delegate"],
+  delegate_task: ["delegate", "delegate"],
+  invoke_subagent: ["delegate", "delegate"],
+  spawn_agent: ["delegate", "delegate"],
+  list_agents: ["delegate", "delegate"]
 };
 
 export function obj(value: unknown): JsonRecord {
@@ -134,6 +141,7 @@ export interface ParsedAgentSession {
   steps: TourStep[];
   userPrompts: string[];
   turns?: ConversationTurnSummary[];
+  subagentRuns?: SubagentRunSummary[];
 }
 
 export interface ToolResultRecord {
@@ -157,9 +165,23 @@ export interface SessionAccumulator {
   addUserPrompt(rawPrompt: string, timestamp?: string): void;
   setThought(reasoning: string, assistant: string): void;
   trackCall(id: string, name: string, input: JsonRecord, reasoningOverride?: string, assistantOverride?: string): void;
-  recordResult(record: ToolResultRecord): void;
+  recordResult(record: ToolResultRecord): TourStep | undefined;
+  registerSubagentRun(id: string, patch: Partial<SubagentRunSummary>): SubagentRunSummary;
+  attachStepDelegation(step: TourStep, run: SubagentRunSummary): void;
   emitThoughtMessage(id: string, timestamp: string, messageReasoning: string, messageAssistant: string): void;
   finalize(): ParsedAgentSession;
+}
+
+export function setStepDelegation(step: TourStep, run: SubagentRunSummary): void {
+  step.delegation = {
+    runId: run.id,
+    label: run.label,
+    ...(run.agentType ? { agentType: run.agentType } : {}),
+    ...(run.agentModel ? { agentModel: run.agentModel } : {}),
+    status: run.status,
+    childStepCount: run.stepCount,
+    editedFiles: run.editedFiles
+  };
 }
 
 export function createSessionAccumulator(meta: AgentSessionSummary, graph?: CodeGraph | null): SessionAccumulator {
@@ -169,6 +191,8 @@ export function createSessionAccumulator(meta: AgentSessionSummary, graph?: Code
   const completed = new Set<string>();
   const userPrompts: string[] = [];
   const turns: ConversationTurnSummary[] = [];
+  const runs = new Map<string, SubagentRunSummary>();
+  const delegationSteps = new Map<TourStep, string>();
   let currentTurnIndex = 0;
   let currentTurnPrompt = "";
   let reasoning = "";
@@ -302,7 +326,7 @@ export function createSessionAccumulator(meta: AgentSessionSummary, graph?: Code
     turns,
     addUserPrompt(rawPrompt: string, timestamp?: string) {
       const prompt = rawPrompt.trim();
-      if (!prompt) return;
+      if (isInjectedUserPrompt(prompt)) return;
       // Keep the original goal and the most recent questions for session analysis.
       if (userPrompts.length === 10) userPrompts.splice(1, 1);
       userPrompts.push(prompt.slice(0, 12_000));
@@ -340,15 +364,29 @@ export function createSessionAccumulator(meta: AgentSessionSummary, graph?: Code
       }
       const input = call?.input ?? record.input ?? {};
       const kind = name.toLowerCase();
-      const [phase, actionKind] = Object.hasOwn(AGENT_TOOL_KINDS, kind)
-        ? AGENT_TOOL_KINDS[kind]
+      const suffix = kind.split("__").at(-1) ?? kind;
+      const toolKind = Object.hasOwn(AGENT_TOOL_KINDS, suffix) && AGENT_TOOL_KINDS[suffix][1] === "delegate" ? suffix : kind;
+      const [phase, actionKind] = Object.hasOwn(AGENT_TOOL_KINDS, toolKind)
+        ? AGENT_TOOL_KINDS[toolKind]
         : (["command", "summary"] as const);
       const outputText = record.previewText ?? extractText(record.output);
       const preview = actionKind === "glob" ? outputText : outputText.slice(0, 24_000);
       const searchHits = actionKind === "grep" ? hits(record.output, preview) : undefined;
       const patchText = first(input.patch, input.diff, input.patchText, input.input);
       const isEdit = actionKind === "edit" || actionKind === "write";
-      const diffFiles = isEdit
+      const rawCommand = first(
+        input.command,
+        input.cmd,
+        input.CommandLine,
+        Array.isArray(input.command) ? input.command.filter((x): x is string => typeof x === "string").join(" ") : undefined
+      );
+      const isGitDiffBash =
+        actionKind === "bash" &&
+        (kind === "git_diff" ||
+          preview.includes("diff --git ") ||
+          /\bgit\s+(?:diff|show)\b/i.test(rawCommand));
+      const hasPatchDiff = isEdit || isGitDiffBash;
+      const diffFiles = hasPatchDiff
         ? [...(preview + "\n" + patchText).matchAll(/^(?:\*\*\* (?:Update|Add|Delete) File: |(?:\+\+\+|---) [ab]\/)([^\t\r\n]+)/gm)].map((m) => m[1])
         : [];
       const proposed = kind === "propose_edit" && Array.isArray(input.files) ? input.files.slice(0, 20) : [];
@@ -371,7 +409,7 @@ export function createSessionAccumulator(meta: AgentSessionSummary, graph?: Code
         const symbolName = first(input.symbolName, input.symbol_name)
           || node?.symbols.find((symbol) => symbol.startLine <= endLine && symbol.endLine >= start)?.name;
         focusRange = { startLine: start, endLine, symbolName };
-      } else if (isEdit) {
+      } else if (hasPatchDiff) {
         const diff = /@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(preview + "\n" + patchText);
         const start = positive(diff?.[1] ?? input.startLine ?? input.line);
         if (start) focusRange = { startLine: start, endLine: start + (positive(diff?.[2]) ?? 1) - 1 };
@@ -379,7 +417,7 @@ export function createSessionAccumulator(meta: AgentSessionSummary, graph?: Code
       const workspace = graph?.repoRoot || meta.cwd;
       const sourceRoot = isAbsolute(meta.cwd) ? meta.cwd : workspace;
       const readDiffFile = isEdit && isAbsolute(sourceRoot) ? createDiffFileContentResolver(sourceRoot) : undefined;
-      const editDiff = isEdit ? filterRepositoryEditDiff(workspace, extractStepEditDiff({
+      const editDiff = hasPatchDiff ? filterRepositoryEditDiff(workspace, extractStepEditDiff({
         actionKind, toolName: name, toolArgs: input, toolOutputPreview: preview, primaryFile: file, targetFiles: files, focusRange
       }, {
         normalizePath: (path) => files.includes(path) ? path : normalize(path),
@@ -431,6 +469,21 @@ export function createSessionAccumulator(meta: AgentSessionSummary, graph?: Code
         searchHits,
         ...exploration
       });
+      return steps.at(-1);
+    },
+    registerSubagentRun(id, patch) {
+      const run = runs.get(id) ?? { depth: 1, label: id, status: "unknown", stepCount: 0, fileCount: 0, editedFiles: [] };
+      const merged: SubagentRunSummary = { ...run, ...patch, id, loaded: false };
+      runs.set(id, merged);
+      return merged;
+    },
+    attachStepDelegation(step, run) {
+      if (run.parentStepId === undefined) {
+        run.parentStepId = step.id;
+        run.parentStepIndex = step.index;
+      }
+      delegationSteps.set(step, run.id);
+      setStepDelegation(step, run);
     },
     emitThoughtMessage(id: string, timestamp: string, messageReasoning: string, messageAssistant: string) {
       if (!messageReasoning && !messageAssistant) return;
@@ -449,7 +502,10 @@ export function createSessionAccumulator(meta: AgentSessionSummary, graph?: Code
     finalize() {
       meta.title ||= userPrompts[0]?.split(/\r?\n/, 1)[0].slice(0, 120) || meta.sessionId;
       meta.stepCountHint = steps.length;
-      return { meta, steps, userPrompts, turns: turns.map((t) => ({ ...t })) };
+      const subagentRuns = [...runs.values()].map((run) => ({ ...run }));
+      for (const [step, id] of delegationSteps) setStepDelegation(step, runs.get(id)!);
+      if (subagentRuns.length) meta.subagentCount = subagentRuns.length;
+      return { meta, steps, userPrompts, turns: turns.map((t) => ({ ...t })), ...(subagentRuns.length ? { subagentRuns } : {}) };
     }
   };
 }

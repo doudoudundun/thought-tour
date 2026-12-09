@@ -1,7 +1,7 @@
 import { watch, type FSWatcher } from "node:fs";
-import { lstat, open, readdir } from "node:fs/promises";
+import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import type { CodeGraph, ConversationTurnSummary, DshSessionSummary, TourStep } from "@thought-tour/shared";
+import { isInjectedUserPrompt, type CodeGraph, type ConversationTurnSummary, type DshSessionSummary, type SubagentRunSummary, type TourStep } from "@thought-tour/shared";
 import { getDshHome } from "./dsh-credentials.js";
 import {
   createSessionAccumulator,
@@ -13,6 +13,10 @@ import {
   type JsonRecord,
   type ParsedAgentSession
 } from "./session-accumulator.js";
+import {
+  compactSubagentSummary, MAX_CHILD_LOG_BYTES, MAX_CHILD_LOGS, MAX_SUBAGENT_DEPTH,
+  subagentStatus, summarizeChildLog, updateSubagentDelegations
+} from "./subagent-metadata.js";
 import { readSessionText } from "./zstd.js";
 
 export interface IncrementalSessionFeed {
@@ -23,6 +27,13 @@ export interface IncrementalSessionFeed {
 
 export const DSH_LOG_NAME = /^session(?:\.v(\d+))?\.jsonl(\.zstd)?$/;
 const PACKED = new Set(["assistant/chunk", "reasoning-chunks", "text-chunks", "tool-call-chunks"]);
+const DSH_RUN_ID = /^[0-9a-f-]{8,}$/i;
+const DSH_REPORT = /^(?:Background\s+)?subagent\s+([0-9a-f-]{8,})\s+reported:\s*([\s\S]*)$/i;
+
+function dshHeader(body: JsonRecord) {
+  const parentSessionId = first(body.parentSession, body.parentSessionId).replace(/^session-/i, "");
+  return { parentSessionId, isSubagent: Boolean(parentSessionId || body.origin === "subagent") };
+}
 
 async function filesIn(path: string, directories: boolean): Promise<string[]> {
   try {
@@ -33,32 +44,74 @@ async function filesIn(path: string, directories: boolean): Promise<string[]> {
   }
 }
 
+async function preferredDshLog(dir: string): Promise<string | undefined> {
+  const logs = (await filesIn(dir, false)).flatMap((name) => {
+    const match = DSH_LOG_NAME.exec(name);
+    return match ? [{ name, version: Number(match[1] ?? 0), compressed: Boolean(match[2]) }] : [];
+  });
+  logs.sort((a, b) => b.version - a.version || Number(b.compressed) - Number(a.compressed));
+  return logs[0] && join(dir, logs[0].name);
+}
+
+async function discoverDshHeader(path: string) {
+  let prefix: string;
+  if (path.endsWith(".zstd")) {
+    prefix = (await readSessionText(path)).slice(0, 64 * 1024);
+  } else {
+    const file = await open(path, "r");
+    try {
+      const buffer = Buffer.allocUnsafe(64 * 1024);
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+      prefix = buffer.toString("utf8", 0, bytesRead);
+    } finally {
+      await file.close();
+    }
+  }
+  for (const line of prefix.replace(/^\uFEFF/, "").split(/\r?\n/)) {
+    try {
+      const row = obj(JSON.parse(line));
+      if (["session", "header", "session/header"].includes(first(row.type, row.kind, row.event))) {
+        return dshHeader({ ...row, ...obj(row.header), ...obj(row.entry), ...obj(row.data), ...obj(row.payload) });
+      }
+    } catch {
+      // A prefix may finish mid-record.
+    }
+  }
+}
+
 export async function discoverDshSessions(
-  dshHome = getDshHome(), { includeEmpty = false, limit }: { includeEmpty?: boolean; limit?: number } = {}
+  dshHome = getDshHome(), { includeEmpty = false, includeSubagents = false, limit }:
+    { includeEmpty?: boolean; includeSubagents?: boolean; limit?: number } = {}
 ): Promise<DshSessionSummary[]> {
   const base = join(dshHome, "sessions");
   const candidates: Array<{ path: string; mtime: number }> = [];
+  const childrenByParent = new Map<string, number>();
+  const max = limit === undefined ? Infinity : Math.max(0, Math.trunc(limit));
+  if (max === 0) return [];
   for (const workspace of await filesIn(base, true)) {
     for (const id of await filesIn(join(base, workspace), true)) {
       const dir = join(base, workspace, id);
-      const logs = (await filesIn(dir, false)).flatMap((name) => {
-        const match = DSH_LOG_NAME.exec(name);
-        return match ? [{ name, version: Number(match[1] ?? 0), compressed: Boolean(match[2]) }] : [];
-      });
-      logs.sort((a, b) => b.version - a.version || Number(b.compressed) - Number(a.compressed));
-      if (!logs[0]) continue;
-      const path = join(dir, logs[0].name);
+      const path = await preferredDshLog(dir);
+      if (!path) continue;
       const info = await lstat(path).catch(() => null);
-      if (info?.isFile()) candidates.push({ path, mtime: info.mtimeMs });
+      if (!info?.isFile()) continue;
+      const header = await discoverDshHeader(path).catch(() => undefined);
+      if (header?.parentSessionId) {
+        const key = join(base, workspace, header.parentSessionId);
+        childrenByParent.set(key, (childrenByParent.get(key) ?? 0) + 1);
+      }
+      if (includeSubagents || !header?.isSubagent) candidates.push({ path, mtime: info.mtimeMs });
     }
   }
   candidates.sort((a, b) => b.mtime - a.mtime || a.path.localeCompare(b.path));
   const sessions: DshSessionSummary[] = [];
-  const max = limit === undefined ? Infinity : Math.max(0, Math.trunc(limit));
   for (const { path } of candidates) {
     if (sessions.length >= max) break;
     try {
-      const { meta } = await parseDshSessionFile(path);
+      const { parsed: { meta } } = await readDshLog(path);
+      if (!includeSubagents && meta.isSubagent) continue;
+      const count = Math.max(childrenByParent.get(dirname(path)) ?? 0, meta.subagentCount ?? 0);
+      if (count) meta.subagentCount = count;
       if (!includeEmpty && meta.fileSize < 2048 && !meta.stepCountHint) continue;
       sessions.push(meta);
     } catch {
@@ -68,12 +121,16 @@ export async function discoverDshSessions(
   return sessions;
 }
 
+interface DshSessionFeed extends IncrementalSessionFeed {
+  readonly descriptor: Partial<SubagentRunSummary>;
+}
+
 export function createDshSessionFeed(
   logPath: string,
   fileSize: number,
   updatedAt: string,
   graph?: CodeGraph | null
-): IncrementalSessionFeed {
+): DshSessionFeed {
   const path = resolve(logPath);
   const meta: DshSessionSummary = {
     agent: "dsh",
@@ -85,6 +142,8 @@ export function createDshSessionFeed(
     updatedAt
   };
   const acc = createSessionAccumulator(meta, graph);
+  const descriptor: Partial<SubagentRunSummary> = {};
+  const reports = new Set<string>();
 
   const track = (record: JsonRecord) => {
     const fn = obj(record.function);
@@ -98,6 +157,7 @@ export function createDshSessionFeed(
   };
 
   return {
+    descriptor,
     get stepCount() {
       return acc.steps.length;
     },
@@ -119,11 +179,34 @@ export function createDshSessionFeed(
       if (title) meta.title = title;
       if (type === "header" || type === "session" || type === "session/header") {
         meta.sessionId = first(body.sessionId, body.id) || meta.sessionId;
+        const { parentSessionId, isSubagent } = dshHeader(body);
+        if (isSubagent) meta.isSubagent = true;
+        if (parentSessionId) meta.parentSessionId = parentSessionId;
+      }
+      if (type === "subagent/descriptor") {
+        const details = { ...body, ...obj(body.descriptor) };
+        const mode = first(details.mode);
+        descriptor.label = first(details.label, details.name) || descriptor.label;
+        descriptor.agentModel = first(details.agentModel, meta.model) || descriptor.agentModel;
+        descriptor.agentType = first(details.agentProvider) || descriptor.agentType;
+        if (mode === "sync" || mode === "async" || mode === "continuable") descriptor.mode = mode;
       }
       const content = msg.content ?? body.content;
       const role = first(msg.role, body.role);
-      if (type === "user/message" || type === "user" || role === "user") {
-        acc.addUserPrompt(first(extractText(content), body.text), timestamp);
+      const inbox = type === "agent/inbox/spliced";
+      if (inbox || type === "user/message" || type === "user" || role === "user") {
+        const prompt = first(extractText(content), body.text, msg.text, body.message, inbox ? extractText(body.item) : "").trim();
+        const report = DSH_REPORT.exec(prompt);
+        if (report) {
+          const id = report[1].toLowerCase();
+          reports.add(id);
+          acc.registerSubagentRun(id, {
+            logFormat: "dsh-session", status: "completed", endedAt: timestamp,
+            summary: compactSubagentSummary(report[2])
+          });
+        } else if (!inbox && !isInjectedUserPrompt(prompt)) {
+          acc.addUserPrompt(prompt, timestamp);
+        }
         return;
       }
       if (type === "assistant/message" || type === "assistant" || role === "assistant") {
@@ -151,14 +234,32 @@ export function createDshSessionFeed(
       if (type === "tool/call" || type === "tool-call") track({ ...body, ...obj(body.toolCall ?? body.call) });
       if (type === "tool/result" || type === "tool-result" || role === "toolResult" || role === "tool") {
         const merged = { ...body, ...msg, ...obj(body.toolResult) };
-        acc.recordResult({
+        const output = merged.result ?? merged.output ?? merged.content ?? merged.text;
+        const step = acc.recordResult({
           id: first(merged.toolCallId, merged.callId, merged.tool_call_id, merged.id),
           name: first(merged.toolName, merged.name),
           input: parseArgs(merged.args ?? merged.input),
-          output: merged.result ?? merged.output ?? merged.content ?? merged.text,
+          output,
           timestamp,
           ordinal: index
         });
+        if (step?.actionKind === "delegate" && step.toolName?.toLowerCase().split("__").at(-1) === "subagent") {
+          const id = /\bstarted subagent\s+([0-9a-f-]{8,})\b/i.exec(extractText(output))?.[1].toLowerCase();
+          if (id) {
+            const label = first(step.toolArgs?.label, step.toolArgs?.description, step.toolArgs?.name);
+            const run = acc.registerSubagentRun(id, {
+              logFormat: "dsh-session", startedAt: timestamp,
+              ...(reports.has(id) ? {} : { status: "running" }),
+              ...(label ? { label: label.slice(0, 160) } : {})
+            });
+            acc.attachStepDelegation(step, run);
+          }
+        }
+      }
+      if (meta.isSubagent && /^(?:subagent|session)\/(?:completed|failed|killed|finished|ended)$/.test(type)) {
+        descriptor.status = subagentStatus(body.status) ?? subagentStatus(type.split("/").at(-1)) ?? "completed";
+        descriptor.endedAt = timestamp;
+        descriptor.summary = compactSubagentSummary(first(body.summary, body.text, extractText(body.result))) || descriptor.summary;
       }
     },
     finalize() {
@@ -167,22 +268,81 @@ export function createDshSessionFeed(
   };
 }
 
-export async function parseDshSessionFile(logPath: string, graph?: CodeGraph | null): Promise<ParsedAgentSession> {
+async function readDshLog(logPath: string, graph?: CodeGraph | null, maxBytes?: number) {
   const path = resolve(logPath);
   const info = await lstat(path);
   if (!info.isFile()) throw new Error("Session log is not a file");
   const updatedAt = info.mtime.toISOString();
   const feed = createDshSessionFeed(path, info.size, updatedAt, graph);
-  const lines = (await readSessionText(path)).replace(/^\uFEFF/, "").split(/\r?\n/);
+  const lines = (await readSessionText(path, maxBytes)).replace(/^\uFEFF/, "").split(/\r?\n/);
   for (const [index, line] of lines.entries()) {
     feed.feedLine(line, index, updatedAt);
   }
-  return feed.finalize();
+  return { parsed: feed.finalize(), descriptor: feed.descriptor };
+}
+
+async function readDshChildMetadata(logPath: string, graph?: CodeGraph | null) {
+  const { parsed, descriptor } = await readDshLog(logPath, graph, MAX_CHILD_LOG_BYTES);
+  return { meta: parsed.meta, runs: parsed.subagentRuns, descriptor, stats: summarizeChildLog(parsed) };
+}
+
+export async function loadSubagentMetadata(parsed: ParsedAgentSession, graph?: CodeGraph | null): Promise<ParsedAgentSession> {
+  if (!parsed.subagentRuns?.length) return parsed;
+  const workspace = await realpath(dirname(dirname(parsed.meta.logPath))).catch(() => "");
+  if (!workspace) return parsed;
+  const visitedRunIds = new Set([parsed.meta.sessionId.replace(/^session-/i, "").toLowerCase(), basename(dirname(parsed.meta.logPath)).toLowerCase()]);
+  let remainingLogs = MAX_CHILD_LOGS;
+  async function enrich(runs: SubagentRunSummary[], parentIds: string[], depth: number): Promise<SubagentRunSummary[]> {
+    const summaries: SubagentRunSummary[] = [];
+    for (const run of runs) {
+      const id = run.id.toLowerCase();
+      if (visitedRunIds.has(id)) continue;
+      visitedRunIds.add(id);
+      const summary: SubagentRunSummary = { ...run, depth };
+      summaries.push(summary);
+      if (!DSH_RUN_ID.test(id) || remainingLogs <= 0) continue;
+      const childDir = join(workspace, id);
+      if (!(await lstat(childDir).catch(() => null))?.isDirectory()) continue;
+      const logPath = await preferredDshLog(childDir);
+      if (!logPath) continue;
+      remainingLogs -= 1;
+      const child = await readDshChildMetadata(logPath, graph).catch(() => undefined);
+      if (!child?.meta.isSubagent) continue;
+      const { descriptor, stats, meta } = child;
+      if (meta.parentSessionId && !parentIds.some((parent) => parent.toLowerCase() === meta.parentSessionId?.toLowerCase())) continue;
+      Object.assign(summary, stats, {
+        logPath,
+        label: descriptor.label || (run.label === id ? child.meta.title : run.label),
+        agentModel: descriptor.agentModel ?? child.meta.model ?? run.agentModel,
+        agentType: descriptor.agentType ?? run.agentType,
+        mode: descriptor.mode ?? run.mode,
+        status: run.status === "running" || run.status === "unknown" ? descriptor.status ?? run.status : run.status,
+        endedAt: run.endedAt ?? descriptor.endedAt,
+        summary: run.summary || descriptor.summary || stats.summary
+      });
+      if (depth < MAX_SUBAGENT_DEPTH && child.runs?.length) {
+        summaries.push(...await enrich(child.runs, [id, child.meta.sessionId.replace(/^session-/i, "")], depth + 1));
+      }
+    }
+    return summaries;
+  }
+  const { sessionId, logPath } = parsed.meta;
+  parsed.subagentRuns = await enrich(parsed.subagentRuns, [sessionId.replace(/^session-/i, ""), basename(dirname(logPath))], 1);
+  parsed.meta.subagentCount = parsed.subagentRuns.length;
+  return updateSubagentDelegations(parsed);
+}
+
+export async function parseDshSessionFile(
+  logPath: string, graph?: CodeGraph | null, options: { enrichSubagents?: boolean; maxBytes?: number } = {}
+): Promise<ParsedAgentSession> {
+  const { parsed } = await readDshLog(logPath, graph, options.maxBytes);
+  return options.enrichSubagents === false ? parsed : loadSubagentMetadata(parsed, graph);
 }
 
 export interface DshSessionWatchUpdateMeta {
   userPrompts: string[];
   turns?: ConversationTurnSummary[];
+  subagentRuns?: SubagentRunSummary[];
 }
 
 export interface DshSessionWatcherOptions {
@@ -213,6 +373,7 @@ export class DshSessionWatcher {
   private tail?: IncrementalTailState;
   private incrementalReads = 0;
   private fullReparses = 0;
+  private subagentFingerprint = "[]";
 
   constructor(private readonly logPath: string, private readonly options: DshSessionWatcherOptions) {
     this.seen = new Set(options.initialSteps?.map((s) => s.id));
@@ -239,6 +400,10 @@ export class DshSessionWatcher {
   protected createIncrementalFeed(fileSize: number, updatedAt: string): IncrementalSessionFeed | null {
     if (this.logPath.toLowerCase().endsWith(".zstd")) return null;
     return createDshSessionFeed(this.logPath, fileSize, updatedAt, this.options.graph);
+  }
+
+  protected enrichIncrementalMetadata(parsed: ParsedAgentSession): Promise<ParsedAgentSession> {
+    return loadSubagentMetadata(parsed, this.options.graph);
   }
 
   start(): void {
@@ -318,15 +483,15 @@ export class DshSessionWatcher {
               this.tail.feed.feedLine(line, idx, updatedAt);
             }
             if (isIncrementalTick) this.incrementalReads += 1;
-            const finalized = this.tail.feed.finalize();
+            const finalized = await this.enrichIncrementalMetadata(this.tail.feed.finalize());
             candidateSteps = finalized.steps.slice(prevStepCount);
-            updateMeta = { userPrompts: finalized.userPrompts, turns: finalized.turns };
+            updateMeta = { userPrompts: finalized.userPrompts, turns: finalized.turns, subagentRuns: finalized.subagentRuns };
           } else if (!isIncrementalTick && info.size > 0) {
             // Initial file may lack a trailing newline; fall back without advancing offset yet.
             this.fullReparses += 1;
             const parsed = await this.parseFile();
             candidateSteps = parsed.steps;
-            updateMeta = { userPrompts: parsed.userPrompts, turns: parsed.turns };
+            updateMeta = { userPrompts: parsed.userPrompts, turns: parsed.turns, subagentRuns: parsed.subagentRuns };
           } else {
             candidateSteps = [];
           }
@@ -337,7 +502,7 @@ export class DshSessionWatcher {
         this.fullReparses += 1;
         const parsed = await this.parseFile();
         candidateSteps = parsed.steps;
-        updateMeta = { userPrompts: parsed.userPrompts, turns: parsed.turns };
+        updateMeta = { userPrompts: parsed.userPrompts, turns: parsed.turns, subagentRuns: parsed.subagentRuns };
       }
 
       if (this.stopped) return;
@@ -348,7 +513,10 @@ export class DshSessionWatcher {
         return true;
       });
       this.fingerprint = stamp;
-      if (added.length) this.options.onSteps(added, updateMeta);
+      const subagentFingerprint = JSON.stringify(updateMeta?.subagentRuns ?? []);
+      const subagentsChanged = updateMeta && subagentFingerprint !== this.subagentFingerprint;
+      if (updateMeta) this.subagentFingerprint = subagentFingerprint;
+      if (added.length || subagentsChanged) this.options.onSteps(added, updateMeta);
     } catch {
       if (!this.stopped) this.options.onError?.();
     } finally {

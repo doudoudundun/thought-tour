@@ -153,7 +153,7 @@ export interface BlastRadiusResult {
   directDownstream: string[];
 }
 
-export type StepPhase = "think" | "search" | "read" | "edit" | "command" | "plan";
+export type StepPhase = "think" | "search" | "read" | "edit" | "command" | "plan" | "delegate";
 
 export type StepActionKind =
   | "thought"
@@ -164,7 +164,8 @@ export type StepActionKind =
   | "write"
   | "bash"
   | "deps"
-  | "summary";
+  | "summary"
+  | "delegate";
 
 export interface FocusRange {
   startLine: number;
@@ -544,6 +545,52 @@ export interface SessionChangeSummary {
   files: SessionFileChangeSummary[];
 }
 
+export type SubagentRunStatus = "running" | "completed" | "failed" | "killed" | "unknown";
+export type SubagentLogFormat = "claude-subagents" | "codex-rollout" | "dsh-session";
+
+export interface SubagentRunSummary {
+  id: string;
+  parentStepId?: string;
+  parentStepIndex?: number;
+  depth: number;
+  label: string;
+  agentType?: string;
+  agentModel?: string;
+  mode?: "sync" | "async" | "continuable";
+  status: SubagentRunStatus;
+  startedAt?: string;
+  endedAt?: string;
+  stepCount: number;
+  fileCount: number;
+  editedFiles: string[];
+  touchedFiles?: string[];
+  totalAdditions?: number;
+  totalDeletions?: number;
+  summary?: string;
+  error?: string;
+  /** Child JSONL log path for on-demand lazy loading via GET /api/session/subagent/:runId. */
+  logPath?: string;
+  logFormat?: SubagentLogFormat;
+  /** True only when child steps have been fetched lazily; never persisted in main session JSON. */
+  loaded?: boolean;
+}
+
+export interface StepDelegation {
+  runId: string;
+  label?: string;
+  agentType?: string;
+  agentModel?: string;
+  status?: SubagentRunStatus;
+  childStepCount?: number;
+  editedFiles?: string[];
+}
+
+export interface SubagentTrajectoryResponse {
+  run: SubagentRunSummary;
+  steps: TourStep[];
+  truncated?: boolean;
+}
+
 export interface StepPinnedNote {
   id: string;
   content: string;
@@ -575,6 +622,8 @@ export interface TourStep {
   editDiff?: StepEditDiff;
   /** Structured pass/fail verification metadata captured for bash/command steps. */
   commandVerification?: StepCommandVerification;
+  /** Subagent delegation metadata when this step spawns or checks a child agent run. */
+  delegation?: StepDelegation;
   narrator: NarratorNote;
   pinnedNotes?: StepPinnedNote[];
   /** 1-based conversation turn number separating distinct user prompts/conversations. */
@@ -841,6 +890,8 @@ export interface TourSession {
   telemetry?: SessionTelemetrySummary;
   actorMessages?: ChatMessage[];
   narratorMessages?: ChatMessage[];
+  /** Lightweight summaries of delegated child agent runs (child steps load lazily, never mixed into steps[]). */
+  subagentRuns?: SubagentRunSummary[];
   /** Explicit conversation turn summaries so multi-turn updates stay clearly separated. */
   turns?: ConversationTurnSummary[];
   /** Bounded list of raw external step IDs already seen (kept or filtered) for idempotent resume sync. */
@@ -864,6 +915,7 @@ export interface SavedSessionSummary {
   updatedAt: string;
   dshLogPath?: string;
   turnCount?: number;
+  subagentCount?: number;
   forkOrigin?: SessionForkOrigin;
 }
 
@@ -996,6 +1048,9 @@ export interface DshSessionSummary {
   fileSize: number;
   updatedAt: string;
   stepCountHint?: number;
+  subagentCount?: number;
+  isSubagent?: boolean;
+  parentSessionId?: string;
 }
 
 export type AgentSessionSummary = DshSessionSummary;
@@ -1038,6 +1093,20 @@ export interface WorkspaceFilesResponse {
   repoRoot: string;
   files: WorkspaceFileEntry[];
   truncated: boolean;
+}
+
+export type WorkspaceGitDiffScope = "worktree" | "staged" | "unstaged" | "head" | "ref";
+
+export interface WorkspaceGitDiffResponse {
+  repoRoot: string;
+  available: boolean;
+  scope: WorkspaceGitDiffScope;
+  ref?: string;
+  branch?: string;
+  reason?: string;
+  diff: StepEditDiff | null;
+  truncatedFiles?: number;
+  omittedSecretCount?: number;
 }
 
 export interface WorkspacePickResponse {

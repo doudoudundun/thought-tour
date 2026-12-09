@@ -8,6 +8,7 @@ import {
   computeInlineWordDiff,
   computeLineDiffHunks,
   extractStepEditDiff,
+  isInjectedUserPrompt,
   parseUnifiedDiff,
   resolveStepCommandVerification,
   type CodeGraph,
@@ -15,9 +16,12 @@ import {
   type TourStep
 } from "@thought-tour/shared";
 import {
+  answerNarratorQuestion,
+  generateHeuristicNarratorAnswer,
   generateHeuristicNarratorNote,
   generateHeuristicSessionDossier,
   generateLlmNarratorNote,
+  resolveDissectionSkill,
   verifyNarratorNote,
   type NarratorInput,
   type NarratorLlmConfig
@@ -72,6 +76,7 @@ function makeStep(input: NarratorInput, narrator = generateHeuristicNarratorNote
     blastRadiusFiles: [],
     editDiff: input.editDiff ?? extractStepEditDiff(input) ?? undefined,
     commandVerification: input.commandVerification ?? resolveStepCommandVerification(input) ?? undefined,
+    ...(input.delegation ? { delegation: input.delegation } : {}),
     narrator
   };
 }
@@ -450,5 +455,215 @@ describe("LLM evidence payloads", () => {
       failureLocations: [expect.objectContaining({ file: "src/config.test.ts", line: 42 })]
     });
     expect(transport).toHaveBeenCalledTimes(2);
+  });
+});
+
+const ENCRYPTED_SAMPLE = "gAAAAAB" + "A".repeat(120) + "==";
+
+const delegateInput = makeInput({
+  stepIndex: 4,
+  phase: "delegate",
+  actionKind: "delegate",
+  toolName: "delegate_task",
+  toolSummary: "delegate_task 审计 narrator 包的委派链路",
+  toolArgs: {
+    agentType: "general-purpose",
+    agentModel: "deepseek-flash",
+    message: `${ENCRYPTED_SAMPLE}\n请审计 narrator 包的委派链路并补齐文档。`,
+    prompt: "x".repeat(1200)
+  },
+  toolOutputPreview: [
+    '{"encrypted":"' + ENCRYPTED_SAMPLE + '"}',
+    "子任务已完成核心审计并修改了 packages/narrator/src/chat.ts"
+  ].join("\n"),
+  rawReasoning: "把独立审计子任务交给子 Agent 并行处理。",
+  targetFiles: [],
+  primaryFile: undefined,
+  focusRange: undefined,
+  delegation: {
+    runId: "run-1",
+    label: "审计 narrator 委派链路",
+    agentType: "general-purpose",
+    agentModel: "deepseek-flash",
+    status: "completed",
+    childStepCount: 6,
+    editedFiles: ["packages/narrator/src/chat.ts", "packages/narrator/src/heuristic.ts"]
+  }
+});
+
+describe("injected user prompt hygiene", () => {
+  it("detects DSH/Claude/Codex system-spliced pseudo user messages but keeps real questions", () => {
+    expect(isInjectedUserPrompt("subagent 4f1c9a2e-1111-4c3a-9f11-abcdef123456 reported: 完成审计")).toBe(true);
+    expect(isInjectedUserPrompt("Background subagent 4f1c9a2e-1111-4c3a-9f11-abcdef123456 reported: 完成审计")).toBe(true);
+    expect(isInjectedUserPrompt("<system-reminder>\nremember to run tests\n</system-reminder>")).toBe(true);
+    expect(isInjectedUserPrompt("<task-notification>\ntask finished\n</task-notification>")).toBe(true);
+    expect(isInjectedUserPrompt("   ")).toBe(true);
+
+    expect(isInjectedUserPrompt("这个方法为什么要先判断空值再继续？")).toBe(false);
+    expect(isInjectedUserPrompt("Which module owns the createStore factory?")).toBe(false);
+    expect(isInjectedUserPrompt("帮我看看 delegate 步骤的解说是怎么生成的")).toBe(false);
+  });
+});
+
+describe("delegate step narration", () => {
+  it("generates clean Chinese delegate narration with zero high-severity audit issues and no encrypted leakage", () => {
+    const note = generateHeuristicNarratorNote(delegateInput);
+    const step = makeStep(delegateInput, note);
+
+    expect(note.transitionLabel).toBe("委派子任务");
+    expect(note.title).toContain("委派子任务");
+    expect(note.title).toContain("审计 narrator 委派链路");
+    expect(note.title).not.toContain("gAAAAAB");
+    expect(note.why).toMatch(/[\u4e00-\u9fff]/);
+    expect(note.why).toContain("general-purpose");
+    expect(note.why).toContain("deepseek-flash");
+    expect(note.why).not.toContain("gAAAAAB");
+
+    expect(note.whatFound).toContain("已完成");
+    expect(note.whatFound).toContain("6 个步骤");
+    expect(note.whatFound).toContain("packages/narrator/src/chat.ts");
+    expect(note.whatFound).not.toContain("gAAAAAB");
+    expect(note.whatFound).not.toContain('{"encrypted"');
+
+    expect(note.codeExplanation).toBeUndefined();
+    const full = [note.title, note.why, note.whatFound, note.focusHint, note.socraticQuestion].join("\n");
+    expect(full).not.toContain("gAAAAAB");
+    expect(auditNarratorNote(note, step).filter((issue) => issue.severity === "high")).toEqual([]);
+  });
+
+  it("summarizes other delegate statuses without leaking raw prompts", () => {
+    for (const [status, label] of [
+      ["running", "运行中"],
+      ["failed", "执行失败"],
+      ["killed", "已终止"]
+    ] as const) {
+      const input = makeInput({
+        ...delegateInput,
+        delegation: { ...delegateInput.delegation!, status, editedFiles: [] },
+        toolOutputPreview: ENCRYPTED_SAMPLE
+      });
+      const note = generateHeuristicNarratorNote(input);
+      expect(note.whatFound).toContain(label);
+      expect(note.whatFound).not.toContain("gAAAAAB");
+      expect(auditNarratorNote(note, makeStep(input, note)).filter((i) => i.severity === "high")).toEqual([]);
+    }
+  });
+
+  it("forwards delegation and strips oversized prompt/message from llm toolArgs", async () => {
+    const payloads: Array<Record<string, unknown>> = [];
+    const transport = vi.fn(async (messages: ReadonlyArray<{ role: string; content: unknown }>) => {
+      const user = messages.find((message) => message.role === "user");
+      payloads.push(JSON.parse(String(user?.content)) as Record<string, unknown>);
+      return {
+        usage,
+        latencyMs: 1,
+        text: JSON.stringify({
+          title: "把 narrator 委派链路审计交给子 Agent",
+          transitionLabel: "委派子任务",
+          why: "主线程已完成扫描，把独立的审计工作交给子 Agent 并行推进。",
+          whatFound: "子任务已完成 6 个步骤，改动落在 packages/narrator/src/chat.ts 与 heuristic.ts。",
+          codeExplanation: [],
+          nextStepUsage: "回到主线程核对子任务改动是否与主任务一致。",
+          discardedHypothesis: "",
+          pitfalls: [],
+          focusHint: "查看子任务改动的 packages/narrator/src/chat.ts。",
+          architectureNote: "委派让主线程与子 Agent 并行推进。",
+          socraticQuestion: "子任务的结论如何与主线程对齐？",
+          socraticHint: "对照两边改动的文件即可确认。"
+        })
+      };
+    });
+
+    const note = await generateLlmNarratorNote(delegateInput, { ...llmConfig, customTransport: transport });
+    expect(note.source).toBe("llm");
+    expect(note.codeExplanation).toBeUndefined();
+
+    const payload = payloads[0];
+    expect(payload.delegation).toMatchObject({
+      runId: "run-1",
+      label: "审计 narrator 委派链路",
+      agentType: "general-purpose",
+      agentModel: "deepseek-flash",
+      status: "completed",
+      childStepCount: 6
+    });
+    const sentArgs = payload.toolArgs as Record<string, unknown>;
+    expect(sentArgs.agentType).toBe("general-purpose");
+    expect(String(sentArgs.message)).not.toContain("gAAAAAB");
+    expect(String(sentArgs.prompt)).toBe("<已省略 1200 字符原始 prompt内容>");
+    expect(String(sentArgs.message).length).toBeLessThan(120);
+  });
+});
+
+describe("narrator chat delegation context", () => {
+  it("includes delegation in activeStep context and inspects delegate steps in heuristic fallback", async () => {
+    const skill = resolveDissectionSkill([], "intent-dissector");
+    const step = makeStep(delegateInput, generateHeuristicNarratorNote(delegateInput));
+
+    const seen: string[] = [];
+    const transport = vi.fn(async (messages: ReadonlyArray<{ role: string; content: unknown }>) => {
+      seen.push(String(messages.find((message) => message.role === "user")?.content ?? ""));
+      return { usage, latencyMs: 1, text: "这个委派步骤把审计子任务交给了 general-purpose 子 Agent。" };
+    });
+    await answerNarratorQuestion(
+      { question: "这一步委派了什么？", skill, allSteps: [step], recentSteps: [step], activeStep: step },
+      { ...llmConfig, customTransport: transport }
+    );
+
+    const context = JSON.parse(seen[0]) as { context: Record<string, unknown> };
+    expect(context.context.activeStep).toMatchObject({
+      delegation: expect.objectContaining({
+        runId: "run-1",
+        label: "审计 narrator 委派链路",
+        status: "completed",
+        childStepCount: 6
+      })
+    });
+    expect(seen[0]).not.toContain("gAAAAAB");
+    expect(seen[0]).not.toContain("x".repeat(600));
+
+    const heuristic = generateHeuristicNarratorAnswer({
+      question: "这一步委派了什么？",
+      skill,
+      activeStep: step,
+      recentSteps: [step]
+    });
+    expect(heuristic.source).toBe("heuristic");
+    expect(heuristic.content).toContain("委派子任务");
+    expect(heuristic.content).toContain("已完成");
+    expect(heuristic.content).toContain("子任务步骤数");
+    expect(heuristic.content).not.toContain("gAAAAAB");
+  });
+
+  it("generates automatic Git Diff walkthroughs on bash git diff steps", () => {
+    const gitDiffInput: NarratorInput = {
+      task: "基于当前 git diff 排查边界条件",
+      stepIndex: 2,
+      phase: "command",
+      actionKind: "bash",
+      toolName: "Bash",
+      toolArgs: { command: "git diff src/loader.ts" },
+      toolSummary: "Bash git diff src/loader.ts",
+      toolOutputPreview: [
+        "diff --git a/src/loader.ts b/src/loader.ts",
+        "--- a/src/loader.ts",
+        "+++ b/src/loader.ts",
+        "@@ -12,2 +12,3 @@ export function load()",
+        " const raw = read();",
+        "-return JSON.parse(raw);",
+        "+if (!raw) return null;",
+        "+return JSON.parse(raw);"
+      ].join("\n"),
+      rawReasoning: "",
+      targetFiles: ["src/loader.ts"],
+      primaryFile: "src/loader.ts",
+      language: "zh"
+    };
+    const note = generateHeuristicNarratorNote(gitDiffInput);
+    expect(note.title).toContain("查看 Git Diff");
+    expect(note.title).toContain("+2 / -1 行");
+    expect(note.codeExplanation?.length).toBeGreaterThan(0);
+    const step = makeStep(gitDiffInput, note);
+    expect(auditNarratorNote(note, step, undefined, "zh").filter((i) => i.severity === "high")).toEqual([]);
   });
 });

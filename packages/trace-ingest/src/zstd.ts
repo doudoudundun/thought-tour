@@ -38,11 +38,11 @@ function frameEnd(input: Buffer, start: number): { end: number; skippable: boole
   return { end: cursor, skippable: false };
 }
 
-export function decodeZstdFrames(input: Buffer): Buffer {
+export function decodeZstdFrames(input: Buffer, maxBytes = MAX_DECODED_BYTES): Buffer {
   const decompress = zlib.zstdDecompressSync;
   if (!decompress) throw new Error("Native zstd is unavailable");
   const frames: Buffer[] = [];
-  let remaining = MAX_DECODED_BYTES;
+  let remaining = maxBytes;
   for (let start = 0; start < input.length;) {
     const { end, skippable } = frameEnd(input, start);
     if (!skippable) {
@@ -56,12 +56,12 @@ export function decodeZstdFrames(input: Buffer): Buffer {
   return Buffer.concat(frames);
 }
 
-export async function readSessionText(logPath: string): Promise<string> {
+export async function readSessionText(logPath: string, maxBytes = MAX_DECODED_BYTES): Promise<string> {
   const file = await open(logPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   let input: Buffer;
   try {
     const info = await file.stat();
-    if (!info.isFile() || info.size > MAX_DECODED_BYTES) throw new Error("Session log is not a supported file");
+    if (!info.isFile() || info.size > maxBytes) throw new Error("Session log is not a supported file");
     // Read only the initial snapshot size while DSH may be appending.
     const snapshot = Buffer.allocUnsafe(info.size);
     let offset = 0;
@@ -76,12 +76,12 @@ export async function readSessionText(logPath: string): Promise<string> {
   }
   if (!/\.(zstd|zst)$/i.test(logPath)) return input.toString("utf8");
   try {
-    return decodeZstdFrames(input).toString("utf8");
+    return decodeZstdFrames(input, maxBytes).toString("utf8");
   } catch {
     // Use stdin so a changing log cannot mix bytes from two snapshots.
     try {
       return execFileSync("zstd", ["-dc"], {
-        input, maxBuffer: MAX_DECODED_BYTES, timeout: 10_000, stdio: ["pipe", "pipe", "pipe"]
+        input, maxBuffer: maxBytes, timeout: 10_000, stdio: ["pipe", "pipe", "pipe"]
       }).toString("utf8");
     } catch {
       throw new Error("Unable to decode zstd session log");
