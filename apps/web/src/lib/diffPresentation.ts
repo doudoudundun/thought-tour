@@ -1,9 +1,12 @@
 import {
   computeInlineWordDiff,
+  renderStepEditDiffUnified,
   type InlineDiffSegment,
   type LanguageKind,
   type StepDiffLine,
-  type StepFileEditDiff
+  type StepEditDiff,
+  type StepFileEditDiff,
+  type WorkspaceGitDiffScope
 } from "@thought-tour/shared";
 import {
   findAllMatchesInLines,
@@ -129,4 +132,28 @@ export function overlayDiffTokens(
     }
   }
   return fragments;
+}
+
+export function buildWorkspaceGitDiffUrl(scope: WorkspaceGitDiffScope, ref?: string): string {
+  const params = new URLSearchParams({ scope });
+  if (scope === "ref" && ref?.trim()) {
+    params.set("ref", ref.trim());
+  }
+  return `/api/workspace/git-diff?${params.toString()}`;
+}
+
+export function formatDiffAttachmentText(
+  title: string,
+  target: StepEditDiff | StepFileEditDiff,
+  maxChars = 16_000
+): string {
+  const files = "files" in target ? target.files : [target];
+  const additions = "files" in target ? target.totalAdditions : target.additions;
+  const deletions = "files" in target ? target.totalDeletions : target.deletions;
+  const header = `# ${title} (${files.length} 个文件, +${additions} / -${deletions})`;
+  const body =
+    "files" in target && target.unifiedDiff?.trim()
+      ? target.unifiedDiff.trim().slice(0, maxChars)
+      : renderStepEditDiffUnified({ files }, maxChars);
+  return `${header}\n\n${body}`;
 }

@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { StepFileEditDiff } from "@thought-tour/shared";
-import { findMatchesInDiff, overlayDiffTokens, prepareDiffHunks } from "./diffPresentation.js";
+import {
+  buildWorkspaceGitDiffUrl,
+  findMatchesInDiff,
+  formatDiffAttachmentText,
+  overlayDiffTokens,
+  prepareDiffHunks
+} from "./diffPresentation.js";
 
 const file: StepFileEditDiff = {
   filePath: "src/Cache.TS",
@@ -75,5 +81,32 @@ describe("diff presentation", () => {
       { kind: "op", text: "()", changed: false }
     ]);
     expect(fragments.map(({ text }) => text).join("")).toBe("readCache()");
+  });
+
+  it("builds workspace git diff URLs and formats bounded diff attachments", () => {
+    expect(buildWorkspaceGitDiffUrl("worktree")).toBe("/api/workspace/git-diff?scope=worktree");
+    expect(buildWorkspaceGitDiffUrl("staged")).toBe("/api/workspace/git-diff?scope=staged");
+    expect(buildWorkspaceGitDiffUrl("ref", " main..HEAD ")).toBe(
+      "/api/workspace/git-diff?scope=ref&ref=main..HEAD"
+    );
+    expect(buildWorkspaceGitDiffUrl("head", "ignored")).toBe("/api/workspace/git-diff?scope=head");
+
+    const singleFileText = formatDiffAttachmentText("未提交 · src/Cache.TS", file, 800);
+    expect(singleFileText).toContain("# 未提交 · src/Cache.TS (1 个文件, +2 / -2)");
+    expect(singleFileText).toContain("*** Update File: src/Cache.TS");
+    expect(singleFileText).toContain("+const value: Cache");
+
+    const wholeText = formatDiffAttachmentText(
+      "工作区未提交 Git Diff",
+      {
+        files: [file],
+        totalAdditions: 2,
+        totalDeletions: 2,
+        unifiedDiff: "diff-body-".repeat(40)
+      },
+      120
+    );
+    expect(wholeText.startsWith("# 工作区未提交 Git Diff (1 个文件, +2 / -2)")).toBe(true);
+    expect(wholeText.length).toBeLessThan(200);
   });
 });

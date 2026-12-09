@@ -61,6 +61,26 @@ function makeStep(index: number, patch: Partial<TourStep> = {}): TourStep {
 }
 
 describe("stepPresentation", () => {
+  it("formats a delegated step with its label and child counts", () => {
+    const step = makeStep(0, {
+      actionKind: "delegate",
+      phase: "delegate",
+      toolName: "spawn_agent",
+      delegation: { runId: "child-1", label: "检查接口", childStepCount: 5, editedFiles: ["src/api.ts"] }
+    });
+
+    expect(formatStepAction(step)).toMatchObject({
+      verb: "委派子任务",
+      targetLabel: "检查接口",
+      scopeMetric: "5 步 · 1 文件"
+    });
+    expect(describeStepAction(step)).toMatchObject({ verb: "委派子任务", accent: "delegate" });
+
+    const toolSummary = "委派接口检查";
+    expect(formatStepAction({ ...step, toolSummary, delegation: { runId: "child-1", status: "running" } }))
+      .toMatchObject({ targetLabel: toolSummary, scopeMetric: "运行中" });
+  });
+
   it("formats edit and write diff stats and rolls up the same changes for the session overview", () => {
     const editedFile: StepFileEditDiff = {
       filePath: "src/editor.ts",
@@ -1965,5 +1985,32 @@ describe("stepPresentation", () => {
         kind: "line"
       }
     });
+  });
+
+  it("extracts diffStats and Git Diff action verb automatically on bash git diff steps", () => {
+    const gitDiffStep = makeStep(3, {
+      phase: "command",
+      actionKind: "bash",
+      toolName: "Bash",
+      toolArgs: { command: "git diff traceperf/comparator.py" },
+      toolSummary: "Bash git diff traceperf/comparator.py",
+      primaryFile: undefined,
+      targetFiles: [],
+      toolOutputPreview: [
+        "diff --git a/traceperf/comparator.py b/traceperf/comparator.py",
+        "--- a/traceperf/comparator.py",
+        "+++ b/traceperf/comparator.py",
+        "@@ -10,2 +10,3 @@ def compare():",
+        " old_ctx = 1",
+        "-return None",
+        "+if old_ctx <= 0:",
+        "+    return 'INCOMPLETE'"
+      ].join("\n")
+    });
+    const action = describeStepAction(gitDiffStep);
+    expect(action.verb).toBe("查看 Git Diff");
+    expect(action.targetFile).toBe("traceperf/comparator.py");
+    expect(action.diffStats).toEqual({ additions: 2, deletions: 1, fileCount: 1 });
+    expect(action.scopeMetric).toBe("+2 / -1 行");
   });
 });

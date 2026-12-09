@@ -457,7 +457,10 @@ export function DshDrawer({
                         className="session-row-meta"
                         title={new Date(item.updatedAt).toLocaleString()}
                       >
-                        {metaParts}
+                        <span>{metaParts}</span>
+                        {(item.subagentCount ?? 0) > 0 && (
+                          <span className="session-subagent-count">子任务 ×{item.subagentCount}</span>
+                        )}
                       </div>
 
                       <div className="session-row-foot">
@@ -585,7 +588,10 @@ export function DshDrawer({
                       className="session-row-meta"
                       title={new Date(item.updatedAt).toLocaleString()}
                     >
-                      {metaParts}
+                      <span>{metaParts}</span>
+                      {(item.subagentCount ?? 0) > 0 && (
+                        <span className="session-subagent-count">子任务 ×{item.subagentCount}</span>
+                      )}
                     </div>
 
                     <div className="session-row-foot">

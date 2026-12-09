@@ -371,6 +371,10 @@
   --action-accent: var(--accent);
 }
 
+.guide-action-card.is-accent-delegate {
+  --action-accent: var(--teal);
+}
+
 .guide-action-head {
   display: flex;
   align-items: center;
@@ -751,6 +755,188 @@
 
 .guide-inline-toggle:hover {
   text-decoration: underline;
+}
+
+.subagent-card-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+
+.subagent-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--teal);
+  border-radius: 8px;
+  background: var(--bg-inset);
+}
+
+.subagent-card-head,
+.subagent-card-meta,
+.subagent-edited-files,
+.guide-step-list-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.subagent-card-head {
+  justify-content: space-between;
+}
+
+.subagent-card-title {
+  min-width: 0;
+  color: var(--text-strong);
+  font-size: var(--text-ui);
+  overflow-wrap: anywhere;
+}
+
+.subagent-card-meta,
+.subagent-status,
+.subagent-notice,
+.subagent-step-number {
+  color: var(--text-muted);
+  font-size: var(--text-meta);
+  font-variant-numeric: tabular-nums;
+}
+
+.subagent-meta-pill {
+  min-width: 0;
+  max-width: 100%;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--text-muted);
+  font-size: var(--text-meta);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subagent-status {
+  --subagent-status-color: var(--text-dim);
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.subagent-status.is-running { --subagent-status-color: var(--teal); }
+.subagent-status.is-completed { --subagent-status-color: var(--emerald); }
+.subagent-status.is-failed { --subagent-status-color: var(--rose); }
+
+.subagent-status-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--subagent-status-color);
+}
+
+@keyframes subagent-status-pulse {
+  50% { opacity: 0.45; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .subagent-status.is-running .subagent-status-dot {
+    animation: subagent-status-pulse 1.8s ease-in-out infinite;
+  }
+}
+
+.subagent-summary {
+  display: -webkit-box;
+  margin: 0;
+  color: var(--text);
+  font-size: var(--text-body);
+  line-height: 1.45;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.subagent-summary.is-expanded {
+  display: block;
+}
+
+.subagent-timeline-toggle {
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.subagent-timeline-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+
+.subagent-timeline {
+  margin-left: 6px;
+  padding: 2px 0 0 9px;
+  border-left: 1px solid var(--border-strong);
+}
+
+.subagent-step-list {
+  display: grid;
+  gap: 4px;
+  padding: 0;
+  margin: 0 0 4px;
+  list-style: none;
+}
+
+.subagent-step-row,
+.subagent-load-error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.subagent-step-number {
+  flex: none;
+  min-width: 4ch;
+}
+
+.subagent-step-row > :is(.subagent-meta-pill, .diff-counts, .verification-badge) {
+  flex: none;
+}
+
+.subagent-step-label {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: var(--text-meta);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.subagent-step-label.is-link {
+  color: var(--accent);
+  cursor: pointer;
+  text-align: left;
+}
+
+.subagent-step-label.is-link:hover { text-decoration: underline; }
+.subagent-notice { margin: 4px 0; }
+
+.subagent-orphans {
+  padding-top: 7px;
+  border-top: 1px solid var(--border);
+}
+
+.subagent-orphans > summary {
+  margin-bottom: 5px;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: var(--text-meta);
 }
 
 /* Tier 1B: Key Findings Card (`得到`) */

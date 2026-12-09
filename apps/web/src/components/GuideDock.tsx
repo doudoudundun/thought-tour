@@ -18,7 +18,8 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
-  Terminal
+  Terminal,
+  Waypoints
 } from "lucide-react";
 import type {
   CodeGraph,
@@ -119,6 +120,8 @@ function renderActionIcon(kind: StepActionKind) {
       return <PencilLine size={12} />;
     case "bash":
       return <Terminal size={12} />;
+    case "delegate":
+      return <Waypoints size={12} />;
     case "summary":
       return <FileCode2 size={12} />;
     default:
@@ -756,6 +759,7 @@ export function GuideDock({
           <>
             <GuideStepBody
               activeStep={activeStep}
+              session={session}
               stepDirection={stepDirection}
               isVsCodeEmbed={isVsCodeEmbed}
               action={action}

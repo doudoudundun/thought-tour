@@ -5,6 +5,7 @@ import {
   type CodeGraph,
   type StepActionKind,
   type StepCommandVerification,
+  type SubagentRunStatus,
   type SymbolKind,
   type TourSession,
   type TourStep
@@ -12,6 +13,7 @@ import {
 
 export interface StepActionSummary {
   toolLabel: string;
+  verb?: string;
   targetLabel?: string;
   targetFile?: string;
   targetLine?: number;
@@ -23,7 +25,15 @@ export interface StepActionSummary {
   verification?: StepCommandVerification;
 }
 
-export type StepActionAccent = "search" | "read" | "edit" | "deps" | "bash" | "summary";
+export type StepActionAccent = "search" | "read" | "edit" | "deps" | "bash" | "summary" | "delegate";
+
+export const SUBAGENT_STATUS_LABELS: Record<SubagentRunStatus, string> = {
+  running: "运行中",
+  completed: "已完成",
+  failed: "失败",
+  killed: "已终止",
+  unknown: "状态未知"
+};
 
 export interface StepActionPresentation extends StepActionSummary {
   verb: string;
@@ -193,6 +203,8 @@ function defaultToolLabel(actionKind: StepActionKind): string {
       return "command";
     case "summary":
       return "summary";
+    case "delegate":
+      return "delegate";
     default:
       return "reasoning";
   }
@@ -207,6 +219,18 @@ export function formatStepAction(step: TourStep): StepActionSummary {
     : undefined;
 
   switch (step.actionKind) {
+    case "delegate": {
+      const { label, status, childStepCount, editedFiles } = step.delegation ?? {};
+      const metrics = [];
+      if (childStepCount !== undefined) metrics.push(`${childStepCount} 步`);
+      if (editedFiles !== undefined) metrics.push(`${new Set(editedFiles).size} 文件`);
+      return {
+        toolLabel,
+        verb: "委派子任务",
+        targetLabel: label || step.toolSummary,
+        scopeMetric: metrics.join(" · ") || SUBAGENT_STATUS_LABELS[status ?? "unknown"]
+      };
+    }
     case "glob": {
       if (toolLabel === "get_repo_overview") {
         const mod = stringArg(args, "module");
@@ -279,8 +303,8 @@ export function formatStepAction(step: TourStep): StepActionSummary {
     }
 
     default: {
-      const diff = step.actionKind === "edit" || step.actionKind === "write" ? extractStepEditDiff(step) : null;
-      const verification = step.actionKind === "bash" ? resolveStepCommandVerification(step) : null;
+      const diff = extractStepEditDiff(step);
+      const verification = step.actionKind === "bash" && !diff ? resolveStepCommandVerification(step) : null;
       const targetFile = step.primaryFile || diff?.files[0]?.filePath || stringArg(args, "path");
       const ref = step.toolName === "git_diff" ? stringArg(args, "ref") : undefined;
       const targetLabel =
@@ -353,7 +377,7 @@ function resolveActionVerb(step: TourStep, toolLabel: string): string {
     case "write":
       return "写入文件";
     case "bash":
-      return "执行命令";
+      return extractStepEditDiff(step) ? "查看 Git Diff" : "执行命令";
     case "summary":
       return "阶段总结";
     default:
@@ -375,6 +399,8 @@ function resolveActionAccent(kind: StepActionKind): StepActionAccent {
       return "deps";
     case "bash":
       return "bash";
+    case "delegate":
+      return "delegate";
     default:
       return "summary";
   }
@@ -387,7 +413,7 @@ export function describeStepAction(
 ): StepActionPresentation {
   const base = baseSummary ?? formatStepAction(step);
   const args = step.toolArgs;
-  const verb = resolveActionVerb(step, base.toolLabel);
+  const verb = base.verb ?? resolveActionVerb(step, base.toolLabel);
   const accent = resolveActionAccent(step.actionKind);
 
   const queryText =

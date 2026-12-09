@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
-import type { TourSession, TourStep } from "@thought-tour/shared";
+import type { SubagentRunSummary, TourSession, TourStep } from "@thought-tour/shared";
 import {
   buildStageModel,
   detectStageBottleneck,
   formatStageDuration,
   getStepListBadge,
+  getStepSubagentRuns,
   MAX_SCRUBBER_BUCKETS,
   matchesStepFilter
 } from "./guideStageModel.js";
@@ -117,6 +118,43 @@ describe("Guide stage model helpers", () => {
     expect(getStepListBadge(neutral)).toBeNull();
     expect(matchesStepFilter(edit, 1, "changes", "missing", new Set())).toBe(false);
     expect(matchesStepFilter(read, 5, "edits", "", new Set())).toBe(true);
+  });
+
+  it("marks delegate steps and includes only delegations with edits in the changes filter", () => {
+    const editing = makeStep(0, {
+      actionKind: "delegate",
+      phase: "delegate",
+      delegation: { runId: "child-1", status: "completed", childStepCount: 8, editedFiles: ["src/child.ts"] }
+    });
+    const reading = makeStep(1, {
+      actionKind: "delegate",
+      phase: "delegate",
+      delegation: { runId: "child-2", status: "running", editedFiles: [] }
+    });
+
+    expect(getStepListBadge(editing)).toEqual({ kind: "delegate", label: "子任务 · 8 步", status: "completed" });
+    expect(getStepListBadge(reading)).toEqual({ kind: "delegate", label: "子任务", status: "running" });
+    expect(matchesStepFilter(editing, 0, "changes", "child.ts", new Set())).toBe(true);
+    expect(matchesStepFilter(reading, 1, "changes", "", new Set())).toBe(false);
+  });
+
+  it("finds each attached run once and falls back to a step's recorded delegation", () => {
+    const step = makeStep(3, {
+      actionKind: "delegate",
+      delegation: { runId: "child-1", label: "修改接口", childStepCount: 2, editedFiles: ["src/api.ts"] }
+    });
+    const direct: SubagentRunSummary = {
+      id: "child-1", depth: 1, label: "修改接口", status: "completed", stepCount: 2, fileCount: 1, editedFiles: ["src/api.ts"]
+    };
+    const byParentId = { ...direct, id: "child-2", parentStepId: step.id };
+    const byParentIndex = { ...direct, id: "child-3", parentStepIndex: step.index };
+    const orphan = { ...direct, id: "orphan", parentStepIndex: 9 };
+
+    expect(getStepSubagentRuns(step, [direct, byParentId, byParentIndex, direct, orphan]))
+      .toEqual([direct, byParentId, byParentIndex]);
+    expect(getStepSubagentRuns(step, [orphan])).toMatchObject([
+      { id: "child-1", label: "修改接口", status: "unknown", stepCount: 2, fileCount: 1, editedFiles: ["src/api.ts"] }
+    ]);
   });
 
   it("computes stage duration and detects repeat-edit vs repeat-verify bottlenecks", () => {

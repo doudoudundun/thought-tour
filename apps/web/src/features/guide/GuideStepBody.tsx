@@ -1,8 +1,9 @@
 import { useState, type ReactNode } from "react";
 import { AlertTriangle, ArrowRight } from "lucide-react";
-import type { StepActionKind, TourStep } from "@thought-tour/shared";
+import type { StepActionKind, TourSession, TourStep } from "@thought-tour/shared";
 import { ChatMarkdownBody } from "../../components/ChatMarkdownBody.js";
 import { VerificationBadge, VerificationLocations } from "../../components/CommandVerification.js";
+import { SubagentRunCard } from "../../components/SubagentRunCard.js";
 import { DiffCounts } from "../../components/UnifiedDiff.js";
 import type {
   CodeHoverTarget,
@@ -14,6 +15,7 @@ import type {
   StepContractBridge,
   StepEvidenceResult
 } from "../../lib/stepPresentation.js";
+import { getStepSubagentRuns } from "./guideStageModel.js";
 
 function fileBasename(relPath?: string): string {
   if (!relPath) return "";
@@ -23,6 +25,7 @@ function fileBasename(relPath?: string): string {
 
 export interface GuideStepBodyProps {
   activeStep: TourStep;
+  session: TourSession | null;
   stepDirection: "forward" | "backward";
   isVsCodeEmbed: boolean;
   action: StepActionPresentation;
@@ -65,6 +68,7 @@ export interface GuideStepBodyProps {
  */
 export function GuideStepBody({
   activeStep,
+  session,
   stepDirection,
   isVsCodeEmbed,
   action,
@@ -106,10 +110,12 @@ export function GuideStepBody({
     .map((item) => item.trim())
     .filter(Boolean);
   const isEditStep = activeStep.actionKind === "edit" || activeStep.actionKind === "write";
-  const explanationLabel = isEditStep ? "改动释义" : "代码释义";
+  const hasStepDiff = Boolean(isEditStep || action.diffStats);
+  const explanationLabel = isEditStep ? "改动释义" : action.diffStats ? "Diff 释义" : "代码释义";
   const scopeMetric = action.scopeMetric ?? action.statLabel;
   const verification = action.verification?.status === "neutral" ? undefined : action.verification;
   const summaryText = activeStep.actionKind === "summary" ? activeStep.assistantText?.trim() : undefined;
+  const subagentRuns = getStepSubagentRuns(activeStep, session?.subagentRuns);
 
   return (
     <div className="guide-card-scroll">
@@ -416,13 +422,21 @@ export function GuideStepBody({
         )}
       </div>
 
+      {session && subagentRuns.length > 0 && (
+        <div className="subagent-card-list">
+          {subagentRuns.map((run) => (
+            <SubagentRunCard key={`${session.id}:${run.id}`} sessionId={session.id} run={run} onInspectFile={onInspectFile} />
+          ))}
+        </div>
+      )}
+
       {codeExplanation.length > 0 && (
         <section className="guide-code-explain-box" aria-label={explanationLabel}>
           <div className="guide-code-explain-head">
             <span className="guide-row-tag is-explain">{explanationLabel}</span>
-            {isEditStep && action.diffStats && <DiffCounts {...action.diffStats} />}
+            {hasStepDiff && action.diffStats && <DiffCounts {...action.diffStats} />}
             <span className="guide-code-explain-hint">
-              {isEditStep
+              {hasStepDiff
                 ? `逐处白话解读增删代码（点击行号${action.diffStats ? "直跳红绿 Diff" : "跳转高亮"}）`
                 : "逐段白话解读本步读到的代码（点击词条跳转高亮）"}
             </span>

@@ -535,13 +535,13 @@ export function useWorkbench() {
   }, [activeStep, graph, lastStepFile, session, workspaceFiles]);
 
   const isEditStep = activeStep?.actionKind === "edit" || activeStep?.actionKind === "write";
-  const editedFiles = useMemo(
-    () => activeStep && isEditStep ? extractStepEditDiff(activeStep)?.files : undefined,
-    [activeStep, isEditStep]
+  const stepDiffFiles = useMemo(
+    () => activeStep ? extractStepEditDiff(activeStep)?.files : undefined,
+    [activeStep]
   );
-  const preferredEditFile = editedFiles?.find((file) =>
+  const preferredEditFile = stepDiffFiles?.find((file) =>
     file.filePath === activeStep?.primaryFile || file.oldFilePath === activeStep?.primaryFile
-  )?.filePath ?? editedFiles?.[0]?.filePath;
+  )?.filePath ?? stepDiffFiles?.[0]?.filePath;
 
   const activeFileToDisplay =
     currentInspection?.path ??
@@ -553,7 +553,7 @@ export function useWorkbench() {
     workspaceFiles[0]?.relPath ??
     null;
   const refreshAfterEdit = isEditStep && (activeFileToDisplay === activeStep.primaryFile ||
-    editedFiles?.some((file) => file.filePath === activeFileToDisplay)) ? [session?.id, activeStep.id] : null;
+    stepDiffFiles?.some((file) => file.filePath === activeFileToDisplay)) ? [session?.id, activeStep.id] : null;
   const fileRequest = activeFileToDisplay && graph
     ? JSON.stringify([graph.repoRoot, graph.scannedAt, activeFileToDisplay, refreshAfterEdit]) : null;
   const fileContent = fileRequest && fileResult?.request === fileRequest ? fileResult.content : null;

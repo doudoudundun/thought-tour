@@ -3,7 +3,7 @@ import { X } from "lucide-react";
 import { aggregateSessionChanges, type ChatAttachment, type ChatChannel, type SessionPhase } from "@thought-tour/shared";
 import { useWorkbench, type ActorRunMode } from "./hooks/useWorkbench.js";
 import { TopBar } from "./components/TopBar.js";
-import { ChangesOverviewModal } from "./components/ChangesOverviewModal.js";
+import { ChangesOverviewModal, type ChangesOverviewTab } from "./components/ChangesOverviewModal.js";
 import { CodeGraphView } from "./components/CodeGraphView.js";
 import { ForkSessionModal } from "./components/ForkSessionModal.js";
 import { FolderBrowserModal } from "./components/FolderBrowserModal.js";
@@ -74,7 +74,7 @@ export function App() {
   const [hoverTarget, setHoverTarget] = useState<CodeHoverTarget | null>(null);
   const [pinnedTarget, setPinnedTarget] = useState<CodeHoverTarget | null>(null);
   const [forkDraft, setForkDraft] = useState<{ stepIndex: number; defaultGuidance?: string } | null>(null);
-  const [changesOverviewOpen, setChangesOverviewOpen] = useState(false);
+  const [changesOverviewTab, setChangesOverviewTab] = useState<ChangesOverviewTab | null>(null);
   const [folderBrowser, setFolderBrowser] = useState<{ initialDir?: string; notice?: string } | null>(null);
   const codePaneRef = useRef<HTMLDivElement | null>(null);
   const onPaneDockedRef = useRef<(pane: WorkbenchPaneId) => void>(() => {});
@@ -119,7 +119,7 @@ export function App() {
     setGuidePopover("none");
     setPinBlast(false);
     setForkDraft(null);
-    setChangesOverviewOpen(false);
+    setChangesOverviewTab(null);
   }, [wb.session?.id]);
 
   const intentVisible = intentDocked || overlays.activeDrawer === "intent";
@@ -349,6 +349,24 @@ export function App() {
       wb.activeFileToDisplay,
       wb.fileContent
     ]
+  );
+
+  const handleSendDiffToChat = useCallback(
+    (channel: ChatChannel, payload: { label: string; relPath?: string; diffText: string }) => {
+      const attachment: ChatAttachment = {
+        id: `diff-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        kind: "file",
+        name: payload.label,
+        mimeType: "text/x-diff",
+        size: payload.diffText.length,
+        textContent: payload.diffText,
+        ...(payload.relPath ? { relPath: payload.relPath } : {}),
+        source: "workspace"
+      };
+      setChangesOverviewTab(null);
+      addChatAttachments(channel, [attachment], true);
+    },
+    [addChatAttachments]
   );
 
   const handleAskStep = useCallback(() => {
@@ -741,7 +759,7 @@ export function App() {
         workspaceFileCount={wb.workspaceFiles.length}
         session={wb.session}
         changesSummary={changesSummary}
-        onOpenChangesOverview={() => setChangesOverviewOpen(true)}
+        onOpenChangesOverview={(initialTab) => setChangesOverviewTab(initialTab ?? "git")}
         clients={wb.clients}
         scanning={wb.scanning}
         pickingRepo={wb.pickingRepo}
@@ -838,12 +856,14 @@ export function App() {
         onClose={overlays.closeDrawer}
       />
 
-      {changesOverviewOpen && changesSummary && wb.session && (
+      {changesOverviewTab && (wb.graph?.repoRoot || wb.session?.repoRoot) && (
         <ChangesOverviewModal
-          key={wb.session.id}
-          sessionId={wb.session.id}
+          key={`${wb.graph?.repoRoot ?? wb.session?.repoRoot ?? ""}:${wb.session?.id ?? "none"}:${changesOverviewTab}`}
+          initialTab={changesOverviewTab}
+          repoRoot={wb.graph?.repoRoot ?? wb.session?.repoRoot ?? ""}
+          sessionId={wb.session?.id}
           summary={changesSummary}
-          onClose={() => setChangesOverviewOpen(false)}
+          onClose={() => setChangesOverviewTab(null)}
           onSelectStep={(index, file) => {
             revealChangesCodePane();
             void wb.selectStep(index, file);
@@ -852,6 +872,7 @@ export function App() {
             revealChangesCodePane();
             handleInspectFile(file);
           }}
+          onSendDiffToChat={handleSendDiffToChat}
         />
       )}
 

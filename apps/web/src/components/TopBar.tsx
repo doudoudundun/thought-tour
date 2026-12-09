@@ -21,6 +21,7 @@ import {
   X
 } from "lucide-react";
 import type { ChatChannel, ClientsStatus, CodeGraph, SessionChangeSummary, TourSession } from "@thought-tour/shared";
+import type { ChangesOverviewTab } from "./ChangesOverviewModal.js";
 import { DiffCounts } from "./UnifiedDiff.js";
 import type { PickRepoResult } from "../hooks/useWorkbench.js";
 import {
@@ -35,7 +36,7 @@ interface TopBarProps {
   workspaceFileCount?: number;
   session: TourSession | null;
   changesSummary?: SessionChangeSummary | null;
-  onOpenChangesOverview?: () => void;
+  onOpenChangesOverview?: (initialTab?: ChangesOverviewTab) => void;
   clients: ClientsStatus;
   scanning: boolean;
   pickingRepo?: boolean;
@@ -387,18 +388,41 @@ export function TopBar({
       </form>
 
       <div className="topbar-actions">
-        {changesSummary && changesSummary.totalEditSteps > 0 && onOpenChangesOverview && (
-          <button
-            type="button"
-            className="topbar-changes"
-            aria-haspopup="dialog"
-            aria-label={`改动总览，${changesSummary.totalFiles} 个文件，新增 ${changesSummary.totalAdditions} 行，删除 ${changesSummary.totalDeletions} 行`}
-            onClick={onOpenChangesOverview}
-          >
-            <FileDiff size={14} />
-            <span>改动总览<span className="topbar-changes-files"> · {changesSummary.totalFiles} 文件</span></span>
-            <DiffCounts additions={changesSummary.totalAdditions} deletions={changesSummary.totalDeletions} />
-          </button>
+        {onOpenChangesOverview && graph?.repoRoot && (
+          changesSummary && changesSummary.totalEditSteps > 0 ? (
+            <button
+              type="button"
+              className="topbar-changes has-tooltip"
+              aria-haspopup="dialog"
+              aria-label={`改动总览与 Git Diff，${changesSummary.totalFiles} 个文件，新增 ${changesSummary.totalAdditions} 行，删除 ${changesSummary.totalDeletions} 行`}
+              onClick={() => onOpenChangesOverview("steps")}
+            >
+              <FileDiff size={14} />
+              <span>改动 / Git Diff<span className="topbar-changes-files"> · {changesSummary.totalFiles} 文件</span></span>
+              <DiffCounts additions={changesSummary.totalAdditions} deletions={changesSummary.totalDeletions} />
+              <IconTooltip
+                title="改动总览 & Git Diff"
+                desc="查看会话改动、工作区 Git Diff，并可一键交给工作/拆解模型处理"
+                align="center"
+              />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="topbar-changes topbar-git-diff-btn has-tooltip"
+              aria-haspopup="dialog"
+              aria-label="查看当前仓库 Git Diff"
+              onClick={() => onOpenChangesOverview("git")}
+            >
+              <FileDiff size={14} />
+              <span>Git Diff</span>
+              <IconTooltip
+                title="工作区 Git Diff"
+                desc="查看未提交、已暂存或分支 Diff，支持一键发给工作/拆解模型处理"
+                align="center"
+              />
+            </button>
+          )
         )}
         {!isVsCodeEmbed && clients.vscode > 0 && (
           <span

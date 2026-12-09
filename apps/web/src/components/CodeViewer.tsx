@@ -295,8 +295,9 @@ export function CodeViewer({
 
   const stepEditDiff = useMemo(() => activeStep ? extractStepEditDiff(activeStep) : null, [activeStep]);
   const isEditStep = activeStep?.actionKind === "edit" || activeStep?.actionKind === "write";
+  const diffModeLabel = isEditStep ? "本步改动" : "Git Diff";
   const stepKey = JSON.stringify([session?.id, activeStep?.id]);
-  const activeFileDiff = isEditStep && displayedFile
+  const activeFileDiff = displayedFile
     ? stepEditDiff?.files.find((file) => file.filePath === displayedFile || file.oldFilePath === displayedFile)
     : undefined;
   const hasActiveFileDiff = Boolean(activeFileDiff);
@@ -1139,7 +1140,7 @@ export function CodeViewer({
           {activeFileDiff && (
             <div className="code-diff-mode" role="group" aria-label="源码与改动视图">
               <button type="button" aria-pressed={showDiff} onClick={() => setViewModeOverride({ step: stepKey, mode: "diff" })}>
-                本步改动 (+{activeFileDiff.additions} / -{activeFileDiff.deletions})
+                {diffModeLabel} (+{activeFileDiff.additions} / -{activeFileDiff.deletions})
               </button>
               <button type="button" aria-pressed={!showDiff} onClick={showCurrentSource}>当前源码</button>
             </div>

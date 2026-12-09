@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import {
   Check,
   ChevronDown,
@@ -13,20 +13,42 @@ import {
   Waypoints,
   X
 } from "lucide-react";
-import type { SessionPhase, SessionStageKind, StepActionKind, TourSession, TourStep } from "@thought-tour/shared";
+import type { SessionPhase, SessionStageKind, StepActionKind, SubagentRunSummary, TourSession, TourStep } from "@thought-tour/shared";
+import { SubagentRunCard } from "../../components/SubagentRunCard.js";
 import { DiffCounts } from "../../components/UnifiedDiff.js";
 import { downloadStageMarkdown, downloadTourMarkdown } from "../../lib/exportTour.js";
-import type { StepEvidenceResult } from "../../lib/stepPresentation.js";
+import { SUBAGENT_STATUS_LABELS, type StepEvidenceResult } from "../../lib/stepPresentation.js";
 import {
   cleanStepTitle,
   detectStageBottleneck,
   formatStageDuration,
   getStepListBadge,
+  isSubagentRunAtStep,
   matchesStepFilter,
   STEP_RENDER_BATCH,
   type StageModel,
   type StepFilterKind
 } from "./guideStageModel.js";
+
+function OrphanSubagentRuns({ sessionId, runs, onInspectFile }: {
+  sessionId: string;
+  runs: SubagentRunSummary[];
+  onInspectFile: (file: string, line?: number) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <details className="subagent-orphans" onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>未挂接子任务（{runs.length}）</summary>
+      {open && (
+        <div className="subagent-card-list">
+          {runs.map((run) => (
+            <SubagentRunCard key={run.id} sessionId={sessionId} run={run} onInspectFile={onInspectFile} />
+          ))}
+        </div>
+      )}
+    </details>
+  );
+}
 
 export type GuidePopover = "none" | "stages" | "steps" | "context" | "cot" | "noise";
 
@@ -143,6 +165,10 @@ export function GuidePopovers({
   if (popover === "none") return null;
 
   const heuristicStepCount = steps.filter((step) => step.narrator.source === "heuristic").length;
+  const subagentRuns = popover === "steps"
+    ? [...new Map(session?.subagentRuns?.map((run) => [run.id, run])).values()]
+    : [];
+  const orphanRuns = subagentRuns.filter((run) => !steps.some((step) => isSubagentRunAtStep(run, step)));
   const ariaLabel =
     popover === "stages"
       ? "阶段切换与复盘"
@@ -323,7 +349,10 @@ export function GuidePopovers({
       {popover === "steps" && (
         <>
           <div className="guide-popover-head">
-            <span>全部思考步骤 ({steps.length})</span>
+            <div className="guide-step-list-heading">
+              <span>全部思考步骤 ({steps.length})</span>
+              {subagentRuns.length > 0 && <span className="subagent-meta-pill">含 {subagentRuns.length} 个子任务</span>}
+            </div>
             <div className="guide-popover-actions">
               {heuristicStepCount > 0 && (
                 <button
@@ -426,6 +455,15 @@ export function GuidePopovers({
                     {badge?.kind === "bash" && (
                       <span className={`verification-badge guide-step-verification is-${badge.status}`}>
                         {badge.symbol} {badge.status === "passed" ? "通过" : "失败"}
+                      </span>
+                    )}
+                    {badge?.kind === "delegate" && (
+                      <span
+                        className={`subagent-meta-pill subagent-status is-${badge.status}`}
+                        title={SUBAGENT_STATUS_LABELS[badge.status]}
+                      >
+                        <span className="subagent-status-dot" aria-hidden="true" />
+                        {badge.label}
                       </span>
                     )}
                   </button>
@@ -576,6 +614,9 @@ export function GuidePopovers({
               );
             })()}
           </div>
+          {session && orphanRuns.length > 0 && (
+            <OrphanSubagentRuns key={session.id} sessionId={session.id} runs={orphanRuns} onInspectFile={onInspectFile} />
+          )}
         </>
       )}
 

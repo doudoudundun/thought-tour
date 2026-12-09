@@ -745,9 +745,23 @@
 }
 
 .session-row-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 7px;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: var(--text-muted);
+}
+
+.session-subagent-count {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-inset);
+  color: var(--accent);
+  font-size: var(--text-meta);
+  white-space: nowrap;
 }
 
 .session-row-foot {
@@ -2870,14 +2884,116 @@
 
 .changes-net-file h3 { margin: 0; }
 
+.changes-git-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.changes-git-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.changes-git-ref-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.changes-git-ref-input {
+  width: 190px;
+  height: 26px;
+  padding: 2px 8px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+}
+
+.changes-git-summary-bar {
+  gap: 8px;
+}
+
+.changes-git-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  color: var(--text-strong);
+}
+
+.changes-net-source.is-warn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--amber);
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.changes-git-summary-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.changes-git-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-inset);
+  color: var(--text-muted);
+}
+
+.changes-git-filter input {
+  width: 130px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-strong);
+  font-size: 12px;
+}
+
+.changes-net-file-header-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-right: 8px;
+}
+
 .changes-net-file-trigger {
-  width: 100%;
+  flex: 1 1 220px;
+  min-width: 0;
   border: 0;
   border-radius: 7px;
   background: transparent;
   color: var(--text-muted);
   text-align: start;
   cursor: pointer;
+}
+
+.changes-net-file-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.changes-diff-send-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .changes-net-file-trigger:hover { background: var(--bg-hover); }

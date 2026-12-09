@@ -39,6 +39,7 @@ export const ACTION_TAG_LABELS: Partial<Record<StepActionKind, string>> = {
   deps: "依赖",
   summary: "总结",
   bash: "命令",
+  delegate: "委派",
   thought: "思考"
 };
 
