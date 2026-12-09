@@ -9,7 +9,15 @@ import {
   type NarratorRelatedSymbolDef,
   type NarratorSymbolRef
 } from "@thought-tour/narrator";
-import type { CodeGraph, FocusRange, RepoMemoryEntry, SymbolInfo, TourSession, TourStep } from "@thought-tour/shared";
+import {
+  isNoisePath,
+  type CodeGraph,
+  type FocusRange,
+  type RepoMemoryEntry,
+  type SymbolInfo,
+  type TourSession,
+  type TourStep
+} from "@thought-tour/shared";
 
 const GENERIC_OUTSIDE_SYMBOLS = new Set([
   "__init__", "__str__", "__repr__", "__enter__", "__exit__",
@@ -18,14 +26,13 @@ const GENERIC_OUTSIDE_SYMBOLS = new Set([
   "render", "update", "clear", "reset", "check", "test", "probe", "query"
 ]);
 
-const NOISE_FILE_RE =
-  /(?:^|\/)(?:tests?|__tests__|spec|runs|scripts|fixtures|examples|artifacts|tmp|temp)\/|^(?:tests?|runs)\/|(?:^|\/)(?:test_[^/]+|[^/]+(?:_test|\.test|\.spec)\.[^/]+)$/i;
-
 function pickPreferredStepFileForLink(step: TourStep): string | undefined {
+  // Directory/module scans (glob) represent a folder/repo overview rather than a single-file read target.
+  if (step.actionKind === "glob") return undefined;
   if (step.actionKind === "grep") {
-    const coreHit = (step.searchHits ?? []).find((h) => h.file && !NOISE_FILE_RE.test(h.file));
+    const coreHit = (step.searchHits ?? []).find((h) => h.file && !isNoisePath(h.file));
     if (coreHit?.file) return coreHit.file;
-    const coreTarget = step.targetFiles.find((f) => f && !NOISE_FILE_RE.test(f));
+    const coreTarget = step.targetFiles.find((f) => f && !isNoisePath(f));
     if (coreTarget) return coreTarget;
   }
   return step.primaryFile;
@@ -118,8 +125,8 @@ function extractBridgeClues(
   } else if (step.actionKind === "grep") {
     const hits = step.searchHits ?? [];
     if (hits.length > 0) {
-      const coreHits = hits.filter((h) => h.file && !NOISE_FILE_RE.test(h.file));
-      const noiseHits = hits.filter((h) => h.file && NOISE_FILE_RE.test(h.file));
+      const coreHits = hits.filter((h) => h.file && !isNoisePath(h.file));
+      const noiseHits = hits.filter((h) => h.file && isNoisePath(h.file));
       const matchingNext = coreHits.filter(
         (h) =>
           (preferredNextFile && h.file === preferredNextFile) ||
@@ -128,7 +135,13 @@ function extractBridgeClues(
       );
       const highlightHits = (matchingNext.length > 0 ? matchingNext : coreHits).slice(0, 2);
       for (const h of highlightHits) {
-        const previewPart = h.preview ? ` (${h.preview.slice(0, 72)})` : "";
+        const cleanedPreview = (h.preview ?? "")
+          .replace(/\[ppr=[\d.]+\]\s*/gi, "")
+          .replace(/\((?:focus-file,\s*)?(?:path:[^)]+)\)\s*/gi, "")
+          .replace(/\s+/g, " ")
+          .replace(/,\s*$/, "")
+          .trim();
+        const previewPart = cleanedPreview ? ` (${cleanedPreview.slice(0, 72)})` : "";
         clues.push(`${h.file}:${h.line}${previewPart}`);
       }
       if (noiseHits.length > 0 && coreHits.length > 0) {
@@ -205,8 +218,7 @@ function extractRelatedSymbolDefs(
   const bestByName = new Map<string, { score: number; def: NarratorRelatedSymbolDef }>();
   for (const graphNode of graph.nodes) {
     if (graphNode.id === step.primaryFile) continue;
-    const isNoise = NOISE_FILE_RE.test(graphNode.id);
-    if (isNoise) continue;
+    if (isNoisePath(graphNode.id)) continue;
     const isUpstream = upstreamFiles.has(graphNode.id);
     for (const sym of graphNode.symbols) {
       if (!referenced.has(sym.name)) continue;
@@ -270,9 +282,33 @@ export function buildNarratorInput({
   }
 
   const next = session.steps[step.index + 1];
+  const nextStepIsNewTurn = Boolean(
+    next &&
+      typeof step.turnIndex === "number" &&
+      typeof next.turnIndex === "number" &&
+      step.turnIndex > 0 &&
+      next.turnIndex > 0 &&
+      next.turnIndex !== step.turnIndex
+  );
   let nextStepContext: NarratorNextStepContext | undefined;
   if (next) {
     const preferredNextFile = pickPreferredStepFileForLink(next);
+    if (nextStepIsNewTurn) {
+      nextStepContext = {
+        stepIndex: next.index,
+        actionKind: next.actionKind,
+        toolName: next.toolName,
+        ...(next.toolArgs ? { toolArgs: next.toolArgs } : {}),
+        toolSummary: next.toolSummary,
+        primaryFile: preferredNextFile,
+        focusRange: next.focusRange,
+        usedSymbolsFromCurrentRange: [],
+        referencedSymbolsOutsideRange: [],
+        isNewTurnStart: true,
+        nextTurnIndex: next.turnIndex,
+        ...(next.turnPrompt ? { nextTurnPrompt: next.turnPrompt } : {})
+      };
+    } else {
     const isParallelNext = areParallelTurnSteps(step, next);
     const haystack = [
       next.toolOutputPreview,
@@ -350,6 +386,7 @@ export function buildNarratorInput({
       ...(nextNode?.lineCount ? { targetFileLineCount: nextNode.lineCount } : {}),
       previewExcerpt: next.toolOutputPreview?.slice(0, 900)
     };
+    }
   }
 
   const currentPhase = session.dossier?.phases.find(
@@ -369,6 +406,14 @@ export function buildNarratorInput({
     : undefined;
 
   const prev = step.index > 0 ? session.steps[step.index - 1] : undefined;
+  const isNewTurnStart = Boolean(
+    prev &&
+      typeof step.turnIndex === "number" &&
+      typeof prev.turnIndex === "number" &&
+      step.turnIndex > 0 &&
+      prev.turnIndex > 0 &&
+      step.turnIndex !== prev.turnIndex
+  );
   let priorStep: NarratorPriorStepContext | undefined;
   if (prev) {
     const prevNode = prev.primaryFile ? graph?.nodes.find((entry) => entry.id === prev.primaryFile) : undefined;
@@ -396,7 +441,7 @@ export function buildNarratorInput({
       prev.narrator.discardedHypothesis && !isMetaOnlyDiscardedHypothesis(prev.narrator.discardedHypothesis)
         ? prev.narrator.discardedHypothesis.trim().slice(0, 160)
         : undefined;
-    const isParallelPrev = areParallelTurnSteps(prev, step);
+    const isParallelPrev = !isNewTurnStart && areParallelTurnSteps(prev, step);
 
     priorStep = {
       stepIndex: prev.index,
@@ -410,7 +455,9 @@ export function buildNarratorInput({
       ...(prevTopSymbols?.length ? { topSymbols: prevTopSymbols } : {}),
       whatFound: stripInternalToolNotices(prev.narrator.whatFound).slice(0, 180) || undefined,
       ...(prevDiscarded ? { discardedHypothesis: prevDiscarded } : {}),
-      ...(isParallelPrev ? { isParallelWithCurrent: true } : {})
+      ...(isParallelPrev ? { isParallelWithCurrent: true } : {}),
+      ...(isNewTurnStart ? { isFromPreviousTurn: true } : {}),
+      ...(prev.turnIndex ? { turnIndex: prev.turnIndex } : {})
     };
   }
 
@@ -418,8 +465,11 @@ export function buildNarratorInput({
 
   return {
     ...step,
-    task: session.task,
+    task: step.turnPrompt || session.task,
     stepIndex: step.index,
+    ...(step.turnIndex ? { turnIndex: step.turnIndex } : {}),
+    ...(step.turnPrompt ? { turnPrompt: step.turnPrompt } : {}),
+    ...(isNewTurnStart ? { isNewTurnStart: true } : {}),
     graph,
     language,
     definedSymbols,
@@ -481,16 +531,22 @@ export interface NarrationPumpHost {
   getSelectedIndex(): number;
   canNarrateStep(index: number): boolean;
   narrateStep(index: number, signal: AbortSignal): Promise<void>;
+  /** Optional: allow packing 2-3 contiguous non-VIP steps into one batched LLM call. */
+  canBatchStep?(index: number): boolean;
+  narrateBatch?(indices: number[], signal: AbortSignal): Promise<void>;
 }
 
 /**
  * Coordinates windowed & concurrency-bounded background LLM step narrations,
- * prioritizing steps nearest the user's active cursor.
+ * supporting VIP preemption for the step the user just clicked and optional
+ * multi-step batch packing for background throughput.
  */
 export class NarrationScheduler {
   private abortController = new AbortController();
   private readonly pending = new Set<number>();
+  private readonly vipQueue: number[] = [];
   private readonly active = new Set<number>();
+  private activeSlots = 0;
 
   constructor(private readonly concurrency: number) {}
 
@@ -502,12 +558,24 @@ export class NarrationScheduler {
     this.abortController.abort();
     this.abortController = new AbortController();
     this.pending.clear();
+    this.vipQueue.length = 0;
     this.active.clear();
+    this.activeSlots = 0;
   }
 
   queue(index: number, canQueue: (stepIndex: number) => boolean): boolean {
     if (!canQueue(index) || this.active.has(index) || this.pending.has(index)) return false;
     this.pending.add(index);
+    return true;
+  }
+
+  /** Preempt background batch work so the user's clicked step grabs the very next slot. */
+  prioritize(index: number, canQueue: (stepIndex: number) => boolean): boolean {
+    if (index < 0 || !canQueue(index) || this.active.has(index)) return false;
+    this.pending.add(index);
+    const existingPos = this.vipQueue.indexOf(index);
+    if (existingPos >= 0) this.vipQueue.splice(existingPos, 1);
+    this.vipQueue.unshift(index);
     return true;
   }
 
@@ -529,7 +597,7 @@ export class NarrationScheduler {
 
   prefetch(selectedIndex: number, canQueue: (stepIndex: number) => boolean, host: NarrationPumpHost): void {
     if (selectedIndex >= 0) {
-      this.queue(selectedIndex, canQueue);
+      this.prioritize(selectedIndex, canQueue);
       this.queue(selectedIndex + 1, canQueue);
     }
     this.pump(host);
@@ -538,25 +606,87 @@ export class NarrationScheduler {
   pump(host: NarrationPumpHost): void {
     if (!host.isAlive()) return;
     const signal = this.abortController.signal;
-    while (this.active.size < this.concurrency && this.pending.size) {
+    while (this.activeSlots < this.concurrency && this.pending.size) {
       const selected = host.getSelectedIndex();
-      let next = [selected, selected + 1, selected + 2].find((index) => this.pending.has(index));
+
+      // 1. Always serve VIP preempted steps or the currently selected step single-shot for lowest latency & streaming.
+      let vipIndex: number | undefined;
+      while (this.vipQueue.length > 0) {
+        const candidate = this.vipQueue.shift()!;
+        if (this.pending.has(candidate) && !this.active.has(candidate)) {
+          vipIndex = candidate;
+          break;
+        }
+      }
+      if (vipIndex === undefined && this.pending.has(selected) && !this.active.has(selected)) {
+        vipIndex = selected;
+      }
+
+      if (vipIndex !== undefined) {
+        this.pending.delete(vipIndex);
+        if (!host.canNarrateStep(vipIndex)) continue;
+        this.active.add(vipIndex);
+        this.activeSlots += 1;
+        const idx = vipIndex;
+        void host
+          .narrateStep(idx, signal)
+          .catch(() => undefined)
+          .finally(() => {
+            this.active.delete(idx);
+            this.activeSlots = Math.max(0, this.activeSlots - 1);
+            if (!signal.aborted && host.isAlive()) this.pump(host);
+          });
+        continue;
+      }
+
+      // 2. For background queue items, pick the closest near-cursor or earliest pending step.
+      let next = [selected + 1, selected + 2].find((index) => this.pending.has(index));
       if (next === undefined) {
         let minimum = Infinity;
         for (const index of this.pending) minimum = Math.min(minimum, index);
         next = minimum;
       }
+      if (next === undefined || !Number.isFinite(next)) break;
+
+      // 3. If batch packing is enabled and >=2 contiguous eligible steps are queued, pack up to 3 steps in 1 call.
+      if (host.narrateBatch && host.canBatchStep && host.canBatchStep(next) && this.pending.size >= 2) {
+        const batch: number[] = [];
+        for (let offset = 0; offset < 3; offset++) {
+          const cand = next + offset;
+          if (!this.pending.has(cand) || this.active.has(cand)) break;
+          if (!host.canNarrateStep(cand) || !host.canBatchStep(cand)) break;
+          batch.push(cand);
+        }
+        if (batch.length >= 2) {
+          for (const idx of batch) {
+            this.pending.delete(idx);
+            this.active.add(idx);
+          }
+          this.activeSlots += 1;
+          void host
+            .narrateBatch(batch, signal)
+            .catch(() => undefined)
+            .finally(() => {
+              for (const idx of batch) this.active.delete(idx);
+              this.activeSlots = Math.max(0, this.activeSlots - 1);
+              if (!signal.aborted && host.isAlive()) this.pump(host);
+            });
+          continue;
+        }
+      }
+
       const index = next;
       this.pending.delete(index);
       if (!host.canNarrateStep(index)) continue;
       this.active.add(index);
+      this.activeSlots += 1;
       void host
         .narrateStep(index, signal)
         .catch(() => undefined)
         .finally(() => {
-          if (signal.aborted || !host.isAlive()) return;
           this.active.delete(index);
-          this.pump(host);
+          this.activeSlots = Math.max(0, this.activeSlots - 1);
+          if (!signal.aborted && host.isAlive()) this.pump(host);
         });
     }
   }

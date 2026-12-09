@@ -144,7 +144,8 @@ describe("step-hygiene: pruneNoiseSteps and classifyStepNoise", () => {
     expect(result.removedByReason).toEqual({
       "loop-repeat": 3,
       hallucination: 1,
-      "empty-spin": 1
+      "empty-spin": 1,
+      "history-context": 0
     });
     expect(result.steps.map((s) => s.id)).toEqual([
       "step:0",
@@ -238,7 +239,8 @@ describe("step-hygiene: pruneNoiseSteps and classifyStepNoise", () => {
     expect(result.removedByReason).toEqual({
       "loop-repeat": 2,
       hallucination: 1,
-      "empty-spin": 0
+      "empty-spin": 0,
+      "history-context": 0
     });
     expect(result.steps.map((s) => s.id)).toEqual(["step:0", "step:1", "step:2", "step:3"]);
     expect(result.steps.map((s) => s.index)).toEqual([0, 1, 2, 3]);

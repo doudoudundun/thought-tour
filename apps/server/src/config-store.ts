@@ -197,6 +197,22 @@ function updateStepEffort(previous: ReasoningEffort | undefined, patch: Data): R
   return value as ReasoningEffort;
 }
 
+function updateStepModel(previous: string | undefined, patch: Data): string | undefined {
+  const value = patch.stepModel;
+  if (value === undefined) return previous;
+  if (value === "" || value === null) return undefined;
+  if (typeof value !== "string") throw new InputError("Invalid step model");
+  const trimmed = value.trim().slice(0, 256);
+  return trimmed || undefined;
+}
+
+function updateAutoEffortByStep(previous: boolean | undefined, patch: Data): boolean | undefined {
+  const value = patch.autoEffortByStep;
+  if (value === undefined) return previous;
+  if (typeof value !== "boolean") throw new InputError("Invalid autoEffortByStep setting");
+  return value;
+}
+
 export function updateConfig(
   previous: DualModelConfig,
   raw: unknown,
@@ -211,13 +227,17 @@ export function updateConfig(
     throw new InputError("Invalid narrator settings");
   }
   const stepReasoningEffort = updateStepEffort(previous.narrator.stepReasoningEffort, narratorPatch);
+  const stepModel = updateStepModel(previous.narrator.stepModel, narratorPatch);
+  const autoEffortByStep = updateAutoEffortByStep(previous.narrator.autoEffortByStep, narratorPatch);
   return {
     actor: updateEndpoint(previous.actor, patch.actor, providers, acpAgents),
     narrator: {
       ...updateEndpoint(previous.narrator, narratorPatch, providers, acpAgents),
       enabled,
       language,
-      ...(stepReasoningEffort ? { stepReasoningEffort } : {})
+      ...(stepReasoningEffort ? { stepReasoningEffort } : {}),
+      ...(stepModel ? { stepModel } : {}),
+      ...(autoEffortByStep !== undefined ? { autoEffortByStep } : {})
     }
   };
 }
@@ -326,13 +346,17 @@ export async function loadPersistedConfig(
     };
     const narrator = dataObject(stored.narrator);
     const stepReasoningEffort = updateStepEffort(initial.narrator.stepReasoningEffort, narrator);
+    const stepModel = updateStepModel(initial.narrator.stepModel, narrator);
+    const autoEffortByStep = updateAutoEffortByStep(initial.narrator.autoEffortByStep, narrator);
     return {
       actor: restore("actor"),
       narrator: {
         ...restore("narrator"),
         enabled: typeof narrator.enabled === "boolean" ? narrator.enabled : initial.narrator.enabled,
         language: narrator.language === "zh" || narrator.language === "en" ? narrator.language : initial.narrator.language,
-        ...(stepReasoningEffort ? { stepReasoningEffort } : {})
+        ...(stepReasoningEffort ? { stepReasoningEffort } : {}),
+        ...(stepModel ? { stepModel } : {}),
+        ...(autoEffortByStep !== undefined ? { autoEffortByStep } : {})
       }
     };
   } catch {

@@ -8,12 +8,13 @@ import { WebSocketServer } from "ws";
 import { detectLanguage, scanCodeGraph } from "@thought-tour/code-graph";
 import { computeTrajectoryDiff, distillConversationTasks, type NarratorChatInput } from "@thought-tour/narrator";
 import {
-  AgentSessionWatcher, discoverAgentSessions, parseAgentSessionFile, parseExternalConversation, readRepositoryText,
+  discoverAgentSessions, parseAgentSessionFile, parseExternalConversation, readRepositoryText,
   RepositoryPathError, resolveAllowedAgentSessionPath, runAcpAgentTask, runLocalGuidedTask, runOpenCotTask
 } from "@thought-tour/trace-ingest";
 import {
   buildSessionOtelTrace,
   classifyStepNoise,
+  compactTurnPrompt,
   pruneNoiseSteps,
   type AcpPermissionMode,
   type ActorExecutionOverride,
@@ -389,20 +390,31 @@ function actorResult(steps: readonly TourStep[]): Pick<ChatMessage, "content" | 
 }
 
 function priorExploration(session: TourSession): string {
-  if (!session.steps.length) return "";
+  if (!session.steps.length && !session.turns?.length) return "";
   const dossier = session.dossier;
   const subGoals = dossier?.subGoals?.slice(0, 6).map((g) => `[${g.status}] ${g.title}`).join("; ");
   const gaps = dossier?.coverageGaps?.slice(0, 4).map((g) => `${g.area}: ${g.reason}`).join("; ");
   const pivots = dossier?.structuredPivots?.slice(0, 4).map((p) => `#${p.stepIndex + 1} ${p.summary}`).join("; ");
+  const turnLines = (session.turns ?? []).slice(-6).map((turn) => {
+    const span =
+      turn.startStep !== undefined && turn.endStep !== undefined
+        ? `#${turn.startStep + 1}–#${turn.endStep + 1}`
+        : "";
+    return `Turn ${turn.turnIndex}${span ? ` (${span})` : ""}: ${turn.prompt.slice(0, 160)}`;
+  });
   return [
     dossier?.goal || session.task,
     dossier?.summary,
+    turnLines.length > 1 ? `Previous conversation turns:\n${turnLines.join("\n")}` : "",
     subGoals ? `Sub-goals: ${subGoals}` : "",
     gaps ? `Coverage gaps: ${gaps}` : "",
     pivots ? `Pivots: ${pivots}` : "",
     dossier?.keyFiles.slice(0, 8).map(({ file }) => file).join(", "),
     ...session.steps.slice(-8).map((step) => [
-      `Step ${step.index + 1}`, step.primaryFile, (step.narrator.whatFound || step.toolSummary).slice(0, 260)
+      `Step ${step.index + 1}`,
+      step.turnIndex ? `Turn ${step.turnIndex}` : "",
+      step.primaryFile,
+      (step.narrator.whatFound || step.toolSummary).slice(0, 260)
     ].filter(Boolean).join(" · "))
   ].filter(Boolean).join("\n");
 }
@@ -708,9 +720,13 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
     const savedSession = /^\/api\/sessions\/([^/]+)(\/load)?$/.exec(req.url?.split("?", 1)[0] ?? "");
     if (savedSession && method === "POST" && savedSession[2]) {
       if (workspaceBusy || startingTask || state.session?.status === "running") throw new InputError("An operation is already running", 409);
+      const hasBody = Number(req.headers["content-length"] ?? 0) > 0 || Boolean(req.headers["transfer-encoding"]);
+      const body = hasBody ? await readJson(req) : {};
+      if (!hasBody) req.resume();
+      const sync = body.sync === undefined ? true : optionalBoolean(body.sync, "sync");
       workspaceBusy = true;
       try {
-        return json(200, await state.loadSavedSession(savedSession[1]));
+        return json(200, await state.loadSavedSession(savedSession[1], { sync }));
       } finally {
         workspaceBusy = false;
       }
@@ -789,15 +805,35 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           await state.setGraph(graph);
           return json(200, { graph });
         }
-        const liveWatch = body.liveWatch ?? false;
+        const liveWatch = body.liveWatch === undefined ? true : body.liveWatch;
         if (typeof liveWatch !== "boolean") throw new InputError("Invalid liveWatch");
+        const forceNew = optionalBoolean(body.forceNew, "forceNew");
         const override = body.repoRootOverride === undefined || body.repoRootOverride === ""
           ? undefined : requiredText(body.repoRootOverride, "repoRootOverride");
         const { canonical: logPath, agent } = await agentSessionPath(requiredText(body.logPath, "logPath"), state);
+
+        // Reuse existing active or saved session for the same logPath by default,
+        // preserving already-narrated steps, pinned notes, and dissection chat history.
+        if (!forceNew && !override) {
+          if (state.session?.dshLogPath === logPath) {
+            const syncResult = await state.syncExternalSessionLog(state.session, { startWatch: liveWatch });
+            return json(200, { session: state.session, graph: state.graph, resumed: true, ...syncResult });
+          }
+          const savedList = await state.listSavedSessions();
+          const existingSaved = savedList.find((item) => item.dshLogPath === logPath);
+          if (existingSaved) {
+            await state.loadSavedSession(existingSaved.id, { sync: false });
+            const syncResult = state.session
+              ? await state.syncExternalSessionLog(state.session, { startWatch: liveWatch })
+              : { syncedCount: 0, filteredCount: 0, watching: false };
+            return json(200, { session: state.session, graph: state.graph, resumed: true, ...syncResult });
+          }
+        }
+
         const initialGraphHint = override
           ? (state.graph?.repoRoot === override ? state.graph : undefined)
           : state.graph;
-        let { meta, steps, userPrompts } = await parseAgentSessionFile(logPath, initialGraphHint, agent)
+        let { meta, steps, userPrompts, turns } = await parseAgentSessionFile(logPath, initialGraphHint, agent)
           .catch(() => { throw new InputError("Could not parse agent session log", 422); });
         const graph = override
           ? (state.graph?.repoRoot === override ? state.graph : await workspace(override))
@@ -806,7 +842,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
             : null;
         const importGraph = graph ?? (!meta.cwd ? state.graph : null);
         if (importGraph && importGraph !== initialGraphHint && importGraph.repoRoot !== initialGraphHint?.repoRoot) {
-          ({ meta, steps, userPrompts } = await parseAgentSessionFile(logPath, importGraph, agent)
+          ({ meta, steps, userPrompts, turns } = await parseAgentSessionFile(logPath, importGraph, agent)
             .catch(() => { throw new InputError("Could not parse agent session log", 422); }));
         }
         if (closing) throw new InputError("Server is closing", 503);
@@ -819,6 +855,8 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           title: meta.title, task: userPrompts[0] || meta.title, repoRoot: importGraph?.repoRoot ?? meta.cwd,
           sourceKind, agentSource: agent, status: liveWatch ? "watching" : "completed",
           actorModel: meta.model, dshLogPath: logPath,
+          ...(turns?.length ? { turns } : {}),
+          seenRawStepIds: steps.map((s) => s.id),
           ...(prunedImport.removedCount > 0
             ? {
                 filteredNoiseCount: prunedImport.removedCount,
@@ -827,49 +865,12 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
               }
             : {})
         }, prunedImport.steps, userPrompts);
-        let importedAssistant: ChatMessage | undefined;
-        function refreshImportedRun(triggerDossier: boolean) {
-          if (!session.steps.length) return;
-          const summary = { ...actorResult(session.steps), model: session.actorModel, status: "ready" as const };
-          if (importedAssistant) state.updateChatMessage(session, "actor", importedAssistant.id, summary);
-          else {
-            state.appendChatMessage(session, { channel: "actor", role: "user", content: session.task });
-            importedAssistant = state.appendChatMessage(session, { channel: "actor", role: "assistant", ...summary });
-          }
-          if (triggerDossier) state.refreshDossier(session);
+        if (session.steps.length) {
+          state.syncExternalActorMessages(session, session.steps, turns);
+          state.refreshDossier(session);
         }
-        refreshImportedRun(true);
         if (liveWatch) {
-          let publishPending = Promise.resolve();
-          const watcher = new AgentSessionWatcher(logPath, {
-            agent,
-            graph: importGraph,
-            initialSteps: steps,
-            onSteps: (added) => {
-              publishPending = publishPending.then(async () => {
-                if (state.session !== session || state.watcher !== watcher) return;
-                await state.refreshProviders();
-                if (state.session !== session || state.watcher !== watcher) return;
-                const cleanAdded: TourStep[] = [];
-                const rollingHistory = [...session.steps];
-                for (const item of added) {
-                  const noise = classifyStepNoise(item, rollingHistory);
-                  if (noise) {
-                    state.recordFilteredNoise(session, item, noise);
-                    continue;
-                  }
-                  rollingHistory.push(item);
-                  cleanAdded.push(item);
-                }
-                if (cleanAdded.length > 0) {
-                  state.addStepsBatch(session, cleanAdded);
-                  refreshImportedRun(false);
-                }
-              }).catch(() => undefined);
-            }
-          });
-          state.watcher = watcher;
-          watcher.start();
+          state.attachExternalWatcher(session, logPath, agent, importGraph, steps);
         }
         return json(200, { session, graph: state.graph });
       } finally {
@@ -879,6 +880,8 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
     function startActorBackgroundRun(params: {
       session: TourSession;
       task: string;
+      turnIndex: number;
+      turnPrompt?: string;
       graph: CodeGraph;
       endpoint: Awaited<ReturnType<WorkbenchState["endpoint"]>>;
       acpEndpoint?: EffectiveAcpEndpoint | null;
@@ -891,10 +894,11 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       repoMemoryContext?: string;
       attachments?: readonly ChatAttachment[];
     }): void {
-      const { session, task, graph, endpoint, acpEndpoint, assistantMessage } = params;
+      const { session, task, turnIndex, turnPrompt, graph, endpoint, acpEndpoint, assistantMessage } = params;
       const controller = new AbortController();
       state.abort = controller;
       const turnSteps: TourStep[] = [];
+      const cleanTurnPrompt = compactTurnPrompt(turnPrompt ?? task, 240) || undefined;
       const input = {
         task,
         repoRoot: graph.repoRoot,
@@ -908,8 +912,13 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         ...(params.repoMemoryContext ? { repoMemoryContext: params.repoMemoryContext } : {}),
         ...(params.forkPrefixSteps !== undefined ? { forkPrefixSteps: params.forkPrefixSteps } : {}),
         ...(params.forkGuidance !== undefined ? { forkGuidance: params.forkGuidance } : {}),
-        onStep: (step: TourStep) => {
+        onStep: (rawStep: TourStep) => {
           if (controller.signal.aborted || state.session !== session) return;
+          const step: TourStep = {
+            ...rawStep,
+            turnIndex,
+            ...(cleanTurnPrompt ? { turnPrompt: cleanTurnPrompt } : {})
+          };
           const noise = classifyStepNoise(step, turnSteps);
           if (noise) {
             state.recordFilteredNoise(session, step, noise);
@@ -1030,6 +1039,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         const maxSteps = optionalInteger(body.maxSteps, "maxSteps", 1, 60);
         const actorOverride = parseActorOverride(body.actorOverride);
         const persistAsDefault = optionalBoolean(body.persistAsDefault, "persistAsDefault");
+        const continueCurrent = optionalBoolean(body.continueCurrentSession, "continueCurrentSession");
 
         await Promise.all([state.refreshProviders(true), state.refreshSkills()]);
         if (persistAsDefault && actorOverride) {
@@ -1064,7 +1074,8 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         const actorModel = acpEndpoint
           ? (acpEndpoint.model || `${acpEndpoint.agentId ?? "acp"}:${acpEndpoint.command}`)
           : endpoint?.model;
-        const session = await state.newSession({
+        const reusableSession = continueCurrent && state.session?.repoRoot === graph.repoRoot ? state.session : null;
+        const session = reusableSession ?? await state.newSession({
           title,
           task: prompt,
           repoRoot: graph.repoRoot,
@@ -1076,12 +1087,13 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           state.setSessionActorOverride(session.id, actorOverride);
         }
         if (closing || ticket !== taskTicket) {
-          state.setStatus(session, "stopped");
+          if (!reusableSession) state.setStatus(session, "stopped");
           throw new InputError("Task start was cancelled", 409);
         }
 
         const repoMemoryContext = endpoint || acpEndpoint ? await state.promptRepoMemoryContext(prompt) : "";
         if (closing || ticket !== taskTicket) throw new InputError("Task start was cancelled", 409);
+        if (reusableSession) state.startActorTurn(session, prompt, sourceKind, actorModel);
 
         if (summary || recentMessages.length) {
           const briefingParts = [
@@ -1097,6 +1109,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           });
         }
 
+        const turnIndex = state.nextTurnIndex(session);
         const userMessage = state.appendChatMessage(session, { channel: "actor", role: "user", content: prompt });
         const assistantMessage = state.appendChatMessage(session, {
           channel: "actor", role: "assistant", content: "", status: "pending", model: actorModel
@@ -1104,18 +1117,23 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         const priorMessages = recentMessages
           .filter((m): m is { role: "user" | "assistant"; content: string } => m.role === "user" || m.role === "assistant")
           .slice(-10);
+        const combinedSummary = [reusableSession ? priorExploration(reusableSession) : "", summary]
+          .filter(Boolean)
+          .join("\n\n") || undefined;
 
         json(202, { session, userMessage, assistantMessage });
         startActorBackgroundRun({
           session,
           task: prompt,
+          turnIndex,
+          turnPrompt: title || prompt,
           graph,
           endpoint,
           acpEndpoint,
           assistantMessage,
           maxSteps,
           priorMessages,
-          priorExploredSummary: summary,
+          priorExploredSummary: combinedSummary,
           repoMemoryContext
         });
         return;
@@ -1187,6 +1205,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         const repoMemoryContext = endpoint || acpEndpoint ? await state.promptRepoMemoryContext(task) : "";
         if (closing || ticket !== taskTicket) throw new InputError("Task start was cancelled", 409);
         if (priorSession) state.startActorTurn(session, task, sourceKind, actorModel);
+        const turnIndex = state.nextTurnIndex(session);
         const userMessage = state.appendChatMessage(session, {
           channel: "actor",
           role: "user",
@@ -1200,6 +1219,8 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         startActorBackgroundRun({
           session,
           task,
+          turnIndex,
+          turnPrompt: rawMessage || task,
           graph,
           endpoint,
           acpEndpoint,
@@ -1311,6 +1332,8 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         startActorBackgroundRun({
           session,
           task,
+          turnIndex: state.nextTurnIndex(session),
+          turnPrompt: guidance || userPrompt,
           graph,
           endpoint: effectiveEndpoint,
           acpEndpoint: effectiveAcp,
@@ -1335,6 +1358,17 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       await state.analyzeSession(session, forceLlm);
       if (state.session !== session) throw new InputError("Session changed during analysis", 409);
       return json(200, { dossier: session.dossier ?? null, activeSkillId: session.activeSkillId });
+    }
+    if (method === "GET" && path === "/api/session/audit") {
+      const session = state.session;
+      if (!session) throw new InputError("No active session", 404);
+      return json(200, {
+        sessionId: session.id,
+        stepCount: session.steps.length,
+        llmCount: session.steps.filter((s) => s.narrator.source === "llm").length,
+        dossierSource: session.dossier?.source ?? null,
+        audit: state.auditCurrentSession(session)
+      });
     }
     if (method === "POST" && path === "/api/dossier/refresh") {
       await Promise.all([state.refreshProviders(true), state.refreshSkills()]);
@@ -1445,6 +1479,24 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       ++taskTicket;
       state.stop();
       return json(200, { session: state.session });
+    }
+    if (method === "POST" && path === "/api/session/sync") {
+      const session = state.session;
+      if (!session) throw new InputError("No active session", 404);
+      if (!session.dshLogPath) throw new InputError("Current session is not linked to an external log file", 400);
+      const hasBody = Number(req.headers["content-length"] ?? 0) > 0 || Boolean(req.headers["transfer-encoding"]);
+      const body = hasBody ? await readJson(req) : {};
+      if (!hasBody) req.resume();
+      const action = optionalText(body.action, "action", 32) ?? "watch";
+      if (action !== "sync" && action !== "watch" && action !== "pause") {
+        throw new InputError("Invalid sync action");
+      }
+      if (action === "pause") {
+        state.pauseExternalWatch(session);
+        return json(200, { session, syncedCount: 0, filteredCount: 0, watching: false });
+      }
+      const result = await state.syncExternalSessionLog(session, { startWatch: action === "watch" });
+      return json(200, { session, ...result });
     }
     if (method === "POST" && path === "/api/session/clear") {
       if (workspaceBusy || startingTask) throw new InputError("An operation is already in progress", 409);

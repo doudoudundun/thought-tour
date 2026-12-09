@@ -29,24 +29,33 @@ import {
 } from "@thought-tour/narrator";
 import {
   AcpSessionPool,
+  AgentSessionWatcher,
   defaultAgentHomes,
   discoverAcpAgents,
   discoverProviders,
+  disposeAcpTextPool,
   fetchRemoteProviderModels,
   getAcpAgentSpec,
   getDefaultDshConfig,
   getProviderRedactions,
   listWorkspaceFiles,
+  parseAgentSessionFile,
   probeAcpAgentModels,
   resolveAcpPresetCommand,
+  resolveAllowedAgentSessionPath,
   resolveProviderConnection,
   resolveProviderEndpoint,
   runAcpTextPrompt,
   type AgentHomes,
-  type AgentSessionWatcher,
   type DshEndpoint
 } from "@thought-tour/trace-ingest";
 import {
+  auditDossierQuality,
+  auditNarratorNote,
+  auditSessionQuality,
+  classifyStepNoise,
+  compactTurnPrompt,
+  isNoisePath,
   pruneNoiseSteps,
   toFilteredNoiseRecord,
   type AcpAgentPreset,
@@ -59,12 +68,14 @@ import {
   type ChatToolTrace,
   type ClientsStatus,
   type CodeGraph,
+  type ConversationTurnSummary,
   type DissectionSkillSummary,
   type DshProviderPreset,
   type DualModelConfig,
   type LlmCallTelemetry,
   type ModelApiStyle,
   type NarratorNote,
+  type ReasoningEffort,
   type RemoteModelListResponse,
   type RepoMemoryEntry,
   type ServerWsEvent,
@@ -152,7 +163,6 @@ export class WorkbenchState {
   private providerRefresh?: Promise<void>;
   private providers: DshProviderPreset[] = [];
   private acpAgents: AcpAgentPreset[] = [];
-  private acpNarratorQueue: Promise<unknown> = Promise.resolve();
   readonly acpSessionPool = new AcpSessionPool();
   private sessionActorOverride?: { sessionId: string; override: ActorExecutionOverride };
   private skills: DissectionSkill[] = [];
@@ -211,10 +221,10 @@ export class WorkbenchState {
         }
       : defaultAgentHomes();
     const initial = await getDefaultDshConfig(agentHomes);
-    const rawConcurrency = options.narrationConcurrency ?? 2;
+    const rawConcurrency = options.narrationConcurrency ?? 3;
     const concurrency = Number.isFinite(rawConcurrency)
       ? Math.max(1, Math.min(4, Math.trunc(rawConcurrency)))
-      : 2;
+      : 3;
     const state = new WorkbenchState(
       path,
       agentHomes,
@@ -310,7 +320,9 @@ export class WorkbenchState {
           ...summarizeEndpoint(this.config.narrator, this.providers, this.acpAgents),
           enabled: this.config.narrator.enabled,
           language: this.config.narrator.language,
-          stepReasoningEffort: this.config.narrator.stepReasoningEffort
+          stepReasoningEffort: this.config.narrator.stepReasoningEffort,
+          stepModel: this.config.narrator.stepModel,
+          autoEffortByStep: this.config.narrator.autoEffortByStep
         }
       },
       dshProviders: this.providers,
@@ -694,7 +706,10 @@ export class WorkbenchState {
     return this.sessionHistory.list();
   }
 
-  loadSavedSession(id: string): Promise<{ session: TourSession; graph: CodeGraph | null }> {
+  loadSavedSession(
+    id: string,
+    options: { sync?: boolean } = {}
+  ): Promise<{ session: TourSession; graph: CodeGraph | null }> {
     if (!SESSION_ID.test(id)) throw new InputError("Invalid session ID");
     return this.transition(async () => {
       const current = this.session?.id === id;
@@ -730,7 +745,7 @@ export class WorkbenchState {
         const breakdown: Partial<Record<StepNoiseReason, number>> = {
           ...(session.filteredNoiseBreakdown ?? {})
         };
-        for (const reason of ["loop-repeat", "hallucination", "empty-spin"] as const) {
+        for (const reason of ["loop-repeat", "hallucination", "empty-spin", "history-context"] as const) {
           if (pruned.removedByReason[reason] > 0) {
             breakdown[reason] = (breakdown[reason] ?? 0) + pruned.removedByReason[reason];
           }
@@ -770,6 +785,10 @@ export class WorkbenchState {
             }
           }
         }
+        this.recordSeenRawStepIds(
+          session,
+          pruned.removedSteps.map((r) => r.originalStepId).filter((v): v is string => Boolean(v))
+        );
         const mapped =
           selected >= 0 && selected < pruned.indexMap.length ? pruned.indexMap[selected] : selected;
         session.activeStepIndex = session.steps.length
@@ -779,6 +798,8 @@ export class WorkbenchState {
       } else {
         session.activeStepIndex = session.steps.length ? Math.min(session.steps.length - 1, Math.max(0, selected)) : -1;
       }
+      this.recordSeenRawStepIds(session, session.steps.map((s) => s.id));
+      this.syncSessionTurns(session);
       this.session = session;
       this.telemetryTracker.restore(session.telemetry);
       this.deletedSessionId = undefined;
@@ -801,7 +822,7 @@ export class WorkbenchState {
           const nextStep = session.steps[step.index + 1];
           const shouldRefreshHeuristic =
             step.narrator.source === "heuristic" &&
-            (sessionMutated || this.isStaleHeuristicNote(step.narrator));
+            (sessionMutated || this.isStaleHeuristicNote(step, nextStep));
           const shouldRefreshLlm =
             step.narrator.source === "llm" &&
             this.isStaleLlmNote(step, nextStep, pruned.removedCount > 0, normalizedIndices);
@@ -812,9 +833,13 @@ export class WorkbenchState {
         }
         if (sessionMutated) this.scheduleSessionSave();
         const input = this.dossierInput(session);
+        const dossierLang = this.config.narrator.language === "en" ? "en" : "zh";
+        const dossierQualityIssues = auditDossierQuality(session.dossier, session.steps, dossierLang);
+        const dossierHasHighIssue = dossierQualityIssues.some((issue) => issue.severity === "high");
         if (
           !session.dossier ||
           sessionMutated ||
+          dossierHasHighIssue ||
           /探索定位\s*·\s*tests\b/.test(session.dossier.summary) ||
           session.dossier.phases.some((phase) => /探索定位\s*·\s*tests\b/.test(phase.title))
         ) {
@@ -832,6 +857,9 @@ export class WorkbenchState {
       this.broadcast(this.sessionEvent());
       this.queueNarrationWindow(session, Math.max(0, session.activeStepIndex), 5);
       this.pumpNarrations(session);
+      if (options.sync !== false && session.dshLogPath) {
+        await this.syncExternalSessionLog(session, { startWatch: true }).catch(() => undefined);
+      }
       return { session, graph };
     });
   }
@@ -880,6 +908,8 @@ export class WorkbenchState {
       actorModel?: string;
       dshLogPath?: string;
       forkOrigin?: SessionForkOrigin;
+      turns?: ConversationTurnSummary[];
+      seenRawStepIds?: string[];
       filteredNoiseCount?: number;
       filteredNoiseBreakdown?: Partial<Record<StepNoiseReason, number>>;
       filteredNoiseSteps?: FilteredNoiseStepRecord[];
@@ -896,7 +926,7 @@ export class WorkbenchState {
   private createSession(
     options: Pick<
       TourSession,
-      "title" | "task" | "repoRoot" | "sourceKind" | "agentSource" | "status" | "actorModel" | "dshLogPath" | "forkOrigin" | "filteredNoiseCount" | "filteredNoiseBreakdown" | "filteredNoiseSteps"
+      "title" | "task" | "repoRoot" | "sourceKind" | "agentSource" | "status" | "actorModel" | "dshLogPath" | "forkOrigin" | "turns" | "seenRawStepIds" | "filteredNoiseCount" | "filteredNoiseBreakdown" | "filteredNoiseSteps"
     >,
     steps: TourStep[] = [],
     importedPrompts: string[] = []
@@ -927,6 +957,7 @@ export class WorkbenchState {
     this.lastDossierStepCount = 0;
     this.importedPrompts = importedPrompts;
     for (const step of steps) this.addStep(session, step, false);
+    this.syncSessionTurns(session, options.turns);
     if (options.forkOrigin) {
       this.pendingTurnAnchor = steps.length > 0;
       session.activeStepIndex = steps.length ? steps.length - 1 : -1;
@@ -1080,27 +1111,79 @@ export class WorkbenchState {
     return dossier;
   }
 
+  resolveStepReasoningEffort(step?: TourStep): ReasoningEffort | undefined {
+    const configured = this.config.narrator;
+    const rank: Record<ReasoningEffort, number> = {
+      off: 0,
+      low: 1,
+      medium: 2,
+      high: 3,
+      xhigh: 4,
+      max: 5
+    };
+    const capEffort = (a: ReasoningEffort | undefined, b: ReasoningEffort | undefined): ReasoningEffort | undefined => {
+      if (!a) return b;
+      if (!b) return a;
+      return rank[a] <= rank[b] ? a : b;
+    };
+
+    const autoTier = configured.autoEffortByStep !== false;
+    // Smart default cap: keep step cards at `medium` when main effort is high/xhigh/max unless user explicitly sets stepReasoningEffort.
+    const defaultCap: ReasoningEffort | undefined = configured.stepReasoningEffort
+      ?? (autoTier && configured.reasoningEffort && rank[configured.reasoningEffort] > rank.medium
+        ? "medium"
+        : configured.reasoningEffort);
+
+    if (!autoTier || !step) return defaultCap;
+
+    // Tier by step complexity: glob & simple small-hit find_symbol use `low`; dense reads/edits/summaries use up to `defaultCap`.
+    const isSimpleScan =
+      step.actionKind === "glob" ||
+      (step.actionKind === "grep" &&
+        step.toolName === "find_symbol" &&
+        (step.searchHits?.length ?? 0) <= 3);
+    if (isSimpleScan) {
+      return capEffort("low", defaultCap);
+    }
+
+    const lineSpan = step.focusRange
+      ? Math.max(0, step.focusRange.endLine - step.focusRange.startLine + 1)
+      : 0;
+    const isModerateStep =
+      step.actionKind === "grep" ||
+      (step.actionKind === "read" && lineSpan > 0 && lineSpan <= 60);
+    if (isModerateStep) {
+      return capEffort("medium", defaultCap);
+    }
+    return defaultCap;
+  }
+
   async narratorConfig(
     session?: TourSession,
     outerSignal?: AbortSignal,
-    mode?: "step" | "chat" | "dossier"
+    mode?: "step" | "chat" | "dossier",
+    stepHint?: TourStep
   ): Promise<NarratorLlmConfig> {
     const configured = this.config.narrator;
-    const reasoningEffort = mode === "step" && configured.stepReasoningEffort
-      ? configured.stepReasoningEffort
-      : configured.reasoningEffort;
+    const reasoningEffort =
+      mode === "step"
+        ? this.resolveStepReasoningEffort(stepHint)
+        : configured.reasoningEffort;
+    const stepModelOverride = mode === "step" ? configured.stepModel?.trim() || undefined : undefined;
     const acp = configured.enabled ? this.resolveAcpEndpoint("narrator") : null;
     const targetSession = session ?? this.session;
     if (acp) {
-      const runSerialized = <T>(fn: () => Promise<T>): Promise<T> => {
-        const next = this.acpNarratorQueue.then(fn, fn);
-        this.acpNarratorQueue = next.catch(() => undefined);
-        return next;
-      };
+      const effectiveAcpModel = stepModelOverride || acp.model;
+      const poolKey =
+        mode === "step"
+          ? "narrator-step"
+          : mode === "chat"
+            ? "narrator-chat"
+            : "narrator-dossier";
       return {
         ...configured,
         reasoningEffort,
-        model: acp.model || `${acp.agentId ?? "acp"}-cli`,
+        model: effectiveAcpModel || `${acp.agentId ?? "acp"}-cli`,
         enabled: true,
         ...(targetSession
           ? {
@@ -1113,25 +1196,25 @@ export class WorkbenchState {
           const combined = callSignal && outerSignal
             ? AbortSignal.any([outerSignal, callSignal])
             : (callSignal ?? outerSignal);
-          return runSerialized(() => {
-            if (combined?.aborted) {
-              return Promise.reject(combined.reason ?? new Error("Aborted"));
-            }
-            return runAcpTextPrompt({
-              agentId: acp.agentId,
-              command: acp.command,
-              args: acp.args,
-              transport: acp.transport,
-              model: acp.model,
-              cwd: this.graph?.repoRoot ?? process.cwd(),
-              permissionMode: acp.permissionMode,
-              reasoningEffort,
-              timeoutMs: 180_000,
-              messages,
-              signal: combined,
-              redact: this.redact,
-              onDelta
-            });
+          if (combined?.aborted) {
+            return Promise.reject(combined.reason ?? new Error("Aborted"));
+          }
+          return runAcpTextPrompt({
+            agentId: acp.agentId,
+            command: acp.command,
+            args: acp.args,
+            transport: acp.transport,
+            model: effectiveAcpModel,
+            reasoningEffort,
+            poolKey,
+            freshSession: mode !== "step",
+            cwd: this.graph?.repoRoot ?? process.cwd(),
+            permissionMode: acp.permissionMode,
+            timeoutMs: 180_000,
+            messages,
+            signal: combined,
+            redact: this.redact,
+            onDelta
           });
         }
       };
@@ -1141,6 +1224,7 @@ export class WorkbenchState {
     return {
       ...configured,
       ...endpoint,
+      ...(stepModelOverride ? { model: stepModelOverride } : {}),
       reasoningEffort,
       enabled: Boolean(endpoint),
       ...(targetSession
@@ -1240,8 +1324,303 @@ export class WorkbenchState {
     session.filteredNoiseSteps = [...(session.filteredNoiseSteps ?? []), ...records].slice(-80);
   }
 
+  recordSeenRawStepIds(session: TourSession, ids: Iterable<string>): void {
+    const existing = new Set(session.seenRawStepIds ?? []);
+    let changed = false;
+    for (const id of ids) {
+      if (id && !existing.has(id)) {
+        existing.add(id);
+        changed = true;
+      }
+    }
+    if (changed) {
+      session.seenRawStepIds = [...existing].slice(-4000);
+    }
+  }
+
+  collectSeenRawStepIds(session: TourSession): Set<string> {
+    const seen = new Set<string>(session.seenRawStepIds ?? []);
+    for (const step of session.steps) {
+      if (step.id) seen.add(step.id);
+    }
+    for (const filtered of session.filteredNoiseSteps ?? []) {
+      if (filtered.originalStepId) seen.add(filtered.originalStepId);
+    }
+    return seen;
+  }
+
+  nextTurnIndex(session: TourSession): number {
+    let maxTurn = 0;
+    for (const step of session.steps) {
+      if (typeof step.turnIndex === "number" && step.turnIndex > maxTurn) {
+        maxTurn = step.turnIndex;
+      }
+    }
+    for (const turn of session.turns ?? []) {
+      if (turn.turnIndex > maxTurn) maxTurn = turn.turnIndex;
+    }
+    if (maxTurn === 0 && session.steps.length > 0) maxTurn = 1;
+    return maxTurn + 1;
+  }
+
+  syncSessionTurns(
+    session: TourSession,
+    externalTurns?: readonly ConversationTurnSummary[]
+  ): void {
+    const byIndex = new Map<number, ConversationTurnSummary>();
+    for (const t of session.turns ?? []) {
+      if (t.turnIndex > 0) byIndex.set(t.turnIndex, { ...t });
+    }
+    for (const t of externalTurns ?? []) {
+      if (t.turnIndex > 0) {
+        const prev = byIndex.get(t.turnIndex);
+        byIndex.set(t.turnIndex, {
+          turnIndex: t.turnIndex,
+          prompt: t.prompt || prev?.prompt || "",
+          startedAt: t.startedAt ?? prev?.startedAt,
+          startStep: prev?.startStep,
+          endStep: prev?.endStep
+        });
+      }
+    }
+    for (const step of session.steps) {
+      const tIdx = typeof step.turnIndex === "number" && step.turnIndex > 0 ? step.turnIndex : 1;
+      const existing = byIndex.get(tIdx);
+      const fallbackPrompt =
+        step.turnPrompt ||
+        existing?.prompt ||
+        (tIdx === 1 ? compactTurnPrompt(session.task, 240) : `第 ${tIdx} 轮对话`);
+      if (!existing) {
+        byIndex.set(tIdx, {
+          turnIndex: tIdx,
+          prompt: fallbackPrompt,
+          startedAt: step.timestamp,
+          startStep: step.index,
+          endStep: step.index
+        });
+      } else {
+        existing.prompt ||= fallbackPrompt;
+        existing.startedAt ||= step.timestamp;
+        existing.startStep = existing.startStep === undefined ? step.index : Math.min(existing.startStep, step.index);
+        existing.endStep = existing.endStep === undefined ? step.index : Math.max(existing.endStep, step.index);
+      }
+    }
+    const sorted = [...byIndex.values()].sort((a, b) => a.turnIndex - b.turnIndex);
+    if (sorted.length) {
+      session.turns = sorted;
+    }
+  }
+
+  syncExternalActorMessages(
+    session: TourSession,
+    stepsToSync: readonly TourStep[],
+    externalTurns?: readonly ConversationTurnSummary[]
+  ): void {
+    if (this.session !== session || !stepsToSync.length) return;
+    const summarizeTurn = (turnSteps: readonly TourStep[]) => {
+      const latest = [...turnSteps].reverse();
+      const summary = latest.find((step) => step.actionKind === "summary" && step.assistantText)?.assistantText;
+      const plan = latest.find((step) => step.toolName === "propose_edit")?.toolOutputPreview;
+      const evidence = turnSteps.slice(-5).map((step) => step.toolSummary).join("\n");
+      return {
+        content: (summary || plan || evidence || "No exploration steps were recorded.").slice(0, 8_000),
+        reasoning: latest.find((step) => step.rawReasoning)?.rawReasoning.slice(0, 4_000),
+        stepRange: turnSteps.length
+          ? { from: turnSteps[0].index, to: turnSteps[turnSteps.length - 1].index }
+          : undefined,
+        model: session.actorModel,
+        status: "ready" as const
+      };
+    };
+
+    const promptByTurn = new Map<number, string>();
+    for (const t of externalTurns ?? session.turns ?? []) {
+      if (t.turnIndex > 0 && t.prompt) promptByTurn.set(t.turnIndex, t.prompt);
+    }
+
+    const touchedTurns = [...new Set(
+      stepsToSync.map((s) => (typeof s.turnIndex === "number" && s.turnIndex > 0 ? s.turnIndex : 1))
+    )].sort((a, b) => a - b);
+
+    for (const turnIdx of touchedTurns) {
+      const allTurnSteps = session.steps.filter(
+        (s) => (typeof s.turnIndex === "number" && s.turnIndex > 0 ? s.turnIndex : 1) === turnIdx
+      );
+      if (!allTurnSteps.length) continue;
+      const summary = summarizeTurn(allTurnSteps);
+      const turnStart = allTurnSteps[0].index;
+      const turnEnd = allTurnSteps[allTurnSteps.length - 1].index;
+      const existingAssistant = (session.actorMessages ?? []).find(
+        (m) =>
+          m.role === "assistant" &&
+          m.stepRange &&
+          m.stepRange.from <= turnEnd &&
+          m.stepRange.to >= turnStart
+      );
+      if (existingAssistant) {
+        this.updateChatMessage(session, "actor", existingAssistant.id, summary);
+      } else {
+        const prompt =
+          turnIdx === 1 && !(session.actorMessages?.length)
+            ? session.task
+            : (promptByTurn.get(turnIdx) ||
+                allTurnSteps[0].turnPrompt ||
+                (turnIdx === 1 ? session.task : `第 ${turnIdx} 轮对话`));
+        this.appendChatMessage(session, { channel: "actor", role: "user", content: prompt });
+        this.appendChatMessage(session, { channel: "actor", role: "assistant", ...summary });
+      }
+    }
+  }
+
+  attachExternalWatcher(
+    session: TourSession,
+    logPath: string,
+    agent: AgentSourceId,
+    graph: CodeGraph | null,
+    initialParsedSteps: readonly TourStep[]
+  ): AgentSessionWatcher {
+    this.watcher?.stop();
+    this.watcher = undefined;
+    let publishPending = Promise.resolve();
+    const watcher = new AgentSessionWatcher(logPath, {
+      agent,
+      graph,
+      initialSteps: [...initialParsedSteps],
+      initialSeenIds: this.collectSeenRawStepIds(session),
+      onSteps: (added, meta) => {
+        publishPending = publishPending.then(async () => {
+          if (this.session !== session || this.watcher !== watcher) return;
+          await this.refreshProviders();
+          if (this.session !== session || this.watcher !== watcher) return;
+          this.recordSeenRawStepIds(session, added.map((s) => s.id));
+          if (meta?.userPrompts?.length) {
+            this.importedPrompts = [...new Set([...this.importedPrompts, ...meta.userPrompts])].slice(-20);
+          }
+          const cleanAdded: TourStep[] = [];
+          const rollingHistory = [...session.steps];
+          for (const item of added) {
+            const noise = classifyStepNoise(item, rollingHistory);
+            if (noise) {
+              this.recordFilteredNoise(session, item, noise);
+              continue;
+            }
+            rollingHistory.push(item);
+            cleanAdded.push(item);
+          }
+          if (cleanAdded.length > 0) {
+            this.addStepsBatch(session, cleanAdded);
+            this.syncSessionTurns(session, meta?.turns);
+            this.syncExternalActorMessages(session, cleanAdded, meta?.turns);
+          }
+        }).catch(() => undefined);
+      }
+    });
+    this.watcher = watcher;
+    if (session.sourceKind === "dsh-replay") session.sourceKind = "dsh-live";
+    else if (session.sourceKind === "agent-replay") session.sourceKind = "agent-live";
+    this.setStatus(session, "watching");
+    watcher.start();
+    return watcher;
+  }
+
+  async syncExternalSessionLog(
+    session: TourSession,
+    options: { startWatch?: boolean } = {}
+  ): Promise<{ syncedCount: number; filteredCount: number; watching: boolean }> {
+    if (this.session !== session || !session.dshLogPath) {
+      return { syncedCount: 0, filteredCount: 0, watching: Boolean(this.watcher) };
+    }
+    await this.refreshProviders();
+    const resolved = await resolveAllowedAgentSessionPath(session.dshLogPath, this.agentHomes);
+    if (!resolved || this.session !== session) {
+      return { syncedCount: 0, filteredCount: 0, watching: Boolean(this.watcher) };
+    }
+    const agent = session.agentSource ?? resolved.agent;
+    const parsed = await parseAgentSessionFile(resolved.canonical, this.graph, agent).catch(() => null);
+    if (!parsed || this.session !== session) {
+      return { syncedCount: 0, filteredCount: 0, watching: Boolean(this.watcher) };
+    }
+
+    // Backfill turn metadata on existing saved steps created prior to turn tracking.
+    const parsedById = new Map(parsed.steps.map((s) => [s.id, s]));
+    let metadataChanged = false;
+    for (const existing of session.steps) {
+      const match = parsedById.get(existing.id);
+      if (match) {
+        if (!existing.turnIndex && match.turnIndex) {
+          existing.turnIndex = match.turnIndex;
+          metadataChanged = true;
+        }
+        if (!existing.turnPrompt && match.turnPrompt) {
+          existing.turnPrompt = match.turnPrompt;
+          metadataChanged = true;
+        }
+      }
+    }
+    if (parsed.userPrompts.length) {
+      this.importedPrompts = [...new Set([...this.importedPrompts, ...parsed.userPrompts])].slice(-20);
+    }
+
+    const seenIds = this.collectSeenRawStepIds(session);
+    const unseen = parsed.steps.filter((s) => !seenIds.has(s.id));
+    this.recordSeenRawStepIds(session, parsed.steps.map((s) => s.id));
+
+    const cleanAdded: TourStep[] = [];
+    let filteredCount = 0;
+    const rollingHistory = [...session.steps];
+    for (const item of unseen) {
+      const noise = classifyStepNoise(item, rollingHistory);
+      if (noise) {
+        this.recordFilteredNoise(session, item, noise);
+        filteredCount += 1;
+        continue;
+      }
+      rollingHistory.push(item);
+      cleanAdded.push(item);
+    }
+
+    if (cleanAdded.length > 0) {
+      this.addStepsBatch(session, cleanAdded);
+      this.syncSessionTurns(session, parsed.turns);
+      this.syncExternalActorMessages(session, cleanAdded, parsed.turns);
+      if (parsed.turns && parsed.turns.length > 1) {
+        this.refreshDossier(session);
+      }
+    } else if (metadataChanged || parsed.turns?.length) {
+      this.syncSessionTurns(session, parsed.turns);
+      this.scheduleSessionSave();
+      this.broadcast(this.sessionEvent());
+    }
+
+    if (options.startWatch !== false && !this.closing) {
+      this.attachExternalWatcher(session, resolved.canonical, agent, this.graph, parsed.steps);
+    } else if (options.startWatch === false) {
+      this.watcher?.stop();
+      this.watcher = undefined;
+      if (session.status === "watching") {
+        this.setStatus(session, "completed");
+      }
+    }
+
+    return {
+      syncedCount: cleanAdded.length,
+      filteredCount,
+      watching: Boolean(this.watcher)
+    };
+  }
+
+  pauseExternalWatch(session: TourSession): void {
+    if (this.session !== session) return;
+    this.watcher?.stop();
+    this.watcher = undefined;
+    if (session.status === "watching") {
+      this.setStatus(session, "stopped");
+    }
+  }
+
   recordFilteredNoise(session: TourSession, step: TourStep, noise: StepNoiseClassification): void {
     if (this.session !== session) return;
+    this.recordSeenRawStepIds(session, [step.id]);
     session.filteredNoiseCount = (session.filteredNoiseCount ?? 0) + 1;
     session.filteredNoiseBreakdown = {
       ...(session.filteredNoiseBreakdown ?? {}),
@@ -1267,6 +1646,8 @@ export class WorkbenchState {
       step.narrator = this.narrator.narrateInstant(this.narratorInput(session, step));
     }
     session.steps.push(step);
+    this.recordSeenRawStepIds(session, [step.id]);
+    this.syncSessionTurns(session);
     if (session.activeStepIndex < 0 || this.pendingTurnAnchor || (publish && session.liveFollow)) {
       session.activeStepIndex = step.index;
       this.pendingTurnAnchor = false;
@@ -1294,11 +1675,13 @@ export class WorkbenchState {
       step.narrator = this.narrator.narrateInstant(this.narratorInput(session, step));
       session.steps.push(step);
       addedSteps.push(step);
+      this.recordSeenRawStepIds(session, [step.id]);
       if (session.activeStepIndex < 0 || this.pendingTurnAnchor || session.liveFollow) {
         session.activeStepIndex = step.index;
         this.pendingTurnAnchor = false;
       }
     }
+    this.syncSessionTurns(session);
     if (addedSteps.length === 1) {
       this.broadcast({ type: "step.added", step: addedSteps[0], activeStepIndex: session.activeStepIndex });
     } else if (addedSteps.length > 1) {
@@ -1405,24 +1788,27 @@ export class WorkbenchState {
     });
   }
 
+  auditCurrentSession(session: TourSession) {
+    const lang = this.config.narrator.language === "en" ? "en" : "zh";
+    return auditSessionQuality(session, lang);
+  }
+
   private normalizeGrepStepTarget(step: TourStep, graph: CodeGraph | null): boolean {
     if (step.actionKind !== "grep" || !step.primaryFile) return false;
-    const noisePathRe =
-      /(?:^|\/)(?:tests?|__tests__|spec|specs|runs|scripts|fixtures|examples|artifacts|mocks?|bench|benchmarks|tmp|temp|build|dist|out|cache)\/|^(?:tests?|runs|tmp|temp)\/|(?:^|\/)(?:test_[^/]+|[^/]+(?:_test|\.test|\.spec)\.[^/]+)$/i;
-    if (!noisePathRe.test(step.primaryFile)) return false;
-    const coreHit = (step.searchHits ?? []).find((hit) => hit.file && !noisePathRe.test(hit.file));
+    if (!isNoisePath(step.primaryFile)) return false;
+    const coreHit = (step.searchHits ?? []).find((hit) => hit.file && !isNoisePath(hit.file));
     if (!coreHit) return false;
 
     step.primaryFile = coreHit.file;
     if (typeof coreHit.line === "number" && coreHit.line > 0) {
       step.focusRange = { startLine: coreHit.line, endLine: coreHit.line };
     }
-    const coreFiles = step.targetFiles.filter((f) => f && !noisePathRe.test(f));
-    const noiseFiles = step.targetFiles.filter((f) => f && noisePathRe.test(f));
+    const coreFiles = step.targetFiles.filter((f) => f && !isNoisePath(f));
+    const noiseFiles = step.targetFiles.filter((f) => f && isNoisePath(f));
     step.targetFiles = [...new Set([coreHit.file, ...coreFiles, ...noiseFiles])];
     if (step.discoveredFiles?.length) {
-      const coreDisc = step.discoveredFiles.filter((d) => !noisePathRe.test(d.file));
-      const noiseDisc = step.discoveredFiles.filter((d) => noisePathRe.test(d.file));
+      const coreDisc = step.discoveredFiles.filter((d) => !isNoisePath(d.file));
+      const noiseDisc = step.discoveredFiles.filter((d) => isNoisePath(d.file));
       step.discoveredFiles = [...coreDisc, ...noiseDisc];
     }
     if (graph) {
@@ -1442,36 +1828,28 @@ export class WorkbenchState {
     if (normalizedIndices.has(step.index) || (nextStep && normalizedIndices.has(nextStep.index))) {
       return true;
     }
-    const nextUsage = note.nextStepUsage ?? "";
-    if (nextStep && nextUsage) {
-      const expectedNextNo = nextStep.index + 1;
-      for (const match of nextUsage.matchAll(/#(\d+)\b/g)) {
-        const cited = Number(match[1]);
-        if (Number.isFinite(cited) && cited !== expectedNextNo) {
-          return true;
-        }
-      }
-      if (
-        nextStep.toolName !== "get_repo_overview" &&
-        /(?:回看全仓模块概览|全仓模块概览)/.test(nextUsage)
-      ) {
-        return true;
-      }
-      if (/片段外符号\s+sleep\b/.test(nextUsage)) {
-        return true;
-      }
-    }
-    if (note.discardedHypothesis && isMetaOnlyDiscardedHypothesis(note.discardedHypothesis)) {
+    const lang = this.config.narrator.language === "en" ? "en" : "zh";
+    const qualityIssues = auditNarratorNote(note, step, nextStep, lang);
+    if (qualityIssues.some((issue) => issue.severity === "high")) {
       return true;
     }
-    if (timelinePruned && nextStep && /#\d+/.test(nextUsage)) {
+    if (note.discardedHypothesis && isMetaOnlyDiscardedHypothesis(note.discardedHypothesis, lang)) {
+      return true;
+    }
+    if (timelinePruned && nextStep && /#\d+/.test(note.nextStepUsage ?? "")) {
       return true;
     }
     return false;
   }
 
-  private isStaleHeuristicNote(note: TourStep["narrator"]): boolean {
+  private isStaleHeuristicNote(step: TourStep, nextStep?: TourStep): boolean {
+    const note = step.narrator;
     if (note.source !== "heuristic") return false;
+    const lang = this.config.narrator.language === "en" ? "en" : "zh";
+    const qualityIssues = auditNarratorNote(note, step, nextStep, lang);
+    if (qualityIssues.some((issue) => issue.severity === "high")) {
+      return true;
+    }
     const hay = [note.title, note.why, note.whatFound, ...(note.pitfalls ?? [])].join("\n");
     return (
       hay.includes("[Loop Guard:") ||
@@ -1532,13 +1910,104 @@ export class WorkbenchState {
     this.narrationScheduler.pump(this.narrationHost(session));
   }
 
+  private isBatchEligibleStep(step: TourStep | undefined): boolean {
+    if (!step || step.narrator.source !== "heuristic") return false;
+    if (step.actionKind === "glob" || step.actionKind === "grep" || step.actionKind === "deps") {
+      return true;
+    }
+    if (step.actionKind === "read") {
+      const span = step.focusRange
+        ? Math.max(0, step.focusRange.endLine - step.focusRange.startLine + 1)
+        : 0;
+      return span > 0 && span <= 60;
+    }
+    return false;
+  }
+
   private narrationHost(session: TourSession) {
     return {
       isAlive: () => !this.closing && this.session === session,
       getSelectedIndex: () => session.activeStepIndex,
       canNarrateStep: (idx: number) => session.steps[idx]?.narrator.source === "heuristic",
-      narrateStep: (idx: number, signal: AbortSignal) => this.narrate(session, idx, signal)
+      narrateStep: (idx: number, signal: AbortSignal) => this.narrate(session, idx, signal),
+      canBatchStep: (idx: number) => this.isBatchEligibleStep(session.steps[idx]),
+      narrateBatch: (indices: number[], signal: AbortSignal) => this.narrateBatchSteps(session, indices, signal)
     };
+  }
+
+  async narrateBatchSteps(
+    session: TourSession,
+    indices: number[],
+    signal: AbortSignal = this.narrationScheduler.signal
+  ): Promise<void> {
+    if (this.session !== session || !indices.length) return;
+    const steps = indices
+      .map((idx) => session.steps[idx])
+      .filter((step): step is TourStep => Boolean(step));
+    if (steps.length <= 1) {
+      if (steps[0]) await this.narrate(session, steps[0].index, signal);
+      return;
+    }
+    // Use the highest complexity step in the batch as the effort hint.
+    const complexityHint =
+      steps.find((s) => s.actionKind === "read") ??
+      steps.find((s) => s.actionKind === "grep") ??
+      steps[0];
+    const llmConfig = await this.narratorConfig(session, signal, "step", complexityHint);
+    if (signal.aborted || this.session !== session) return;
+
+    const inputs = steps.map((step) => this.safe(this.narratorInput(session, step)));
+    const restoredStatuses = steps.map((step) =>
+      step.narrator.status === "pending" ? "ready" : step.narrator.status
+    );
+    let markedPending = false;
+    if (llmConfig.enabled) {
+      markedPending = true;
+      for (const step of steps) {
+        step.narrator = { ...step.narrator, status: "pending" };
+        this.broadcast({ type: "step.narration_status", stepIndex: step.index, status: "pending" });
+      }
+    }
+    const resetPendingStatuses = () => {
+      if (!markedPending) return;
+      let anyReset = false;
+      steps.forEach((step, idx) => {
+        if (step.narrator.status !== "pending") return;
+        const restored = restoredStatuses[idx];
+        step.narrator = { ...step.narrator, status: restored };
+        anyReset = true;
+        if (this.session === session) {
+          this.broadcast({ type: "step.narration_status", stepIndex: step.index, status: restored });
+        }
+      });
+      if (anyReset && this.session === session) {
+        this.scheduleSessionSave();
+      }
+    };
+
+    let batchResults: Map<number, NarratorNote>;
+    try {
+      batchResults = llmConfig.enabled
+        ? await this.narrator.narrateBatchWithLlm(inputs, llmConfig, signal)
+        : new Map(steps.map((step, i) => [step.index, this.narrator.narrateInstant(inputs[i])]));
+    } catch (error) {
+      resetPendingStatuses();
+      throw error;
+    }
+    if (signal.aborted || this.session !== session) {
+      resetPendingStatuses();
+      return;
+    }
+
+    for (const step of steps) {
+      const narrator = batchResults.get(step.index);
+      if (!narrator) continue;
+      step.narrator = narrator;
+      this.broadcast({ type: "step.narrated", stepIndex: step.index, narrator });
+    }
+    resetPendingStatuses();
+    session.updatedAt = new Date().toISOString();
+    this.scheduleSessionSave();
   }
 
   async narrate(
@@ -1548,7 +2017,7 @@ export class WorkbenchState {
   ): Promise<void> {
     if (this.session !== session || !session.steps[index]) throw new InputError("Step not found", 404);
     const step = session.steps[index];
-    const llmConfig = await this.narratorConfig(session, signal, "step");
+    const llmConfig = await this.narratorConfig(session, signal, "step", step);
     if (signal.aborted || this.session !== session) return;
     const input = this.narratorInput(session, step);
     const prevStatus = step.narrator.status;
@@ -1570,7 +2039,10 @@ export class WorkbenchState {
     let narrator: NarratorNote;
     try {
       narrator = llmConfig.enabled
-        ? await this.narrator.narrateWithLlm(this.safe(input), llmConfig, signal)
+        ? await this.narrator.narrateWithLlm(this.safe(input), llmConfig, signal, (patch) => {
+            if (signal.aborted || this.session !== session) return;
+            this.broadcast({ type: "step.narration_partial", stepIndex: index, patch });
+          })
         : this.narrator.narrateInstant(input);
     } catch (error) {
       resetPendingStatus();
@@ -1590,6 +2062,7 @@ export class WorkbenchState {
     this.closing = true;
     this.cancel();
     this.acpSessionPool.disposeAll();
+    disposeAcpTextPool();
     this.sessionActorOverride = undefined;
     await this.sessionTransition;
     await this.flushSession();

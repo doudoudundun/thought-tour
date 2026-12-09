@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { WebSocket } from "ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -213,6 +213,22 @@ describe("server evolution upgrades", () => {
     persisted = JSON.parse(await readFile(configPath, "utf8")) as DualModelConfig;
     expect(persisted.narrator.stepReasoningEffort).toBeUndefined();
     expect((await post("/api/config", { narrator: { stepReasoningEffort: "invalid" } })).status).toBe(400);
+
+    // Also verifies stepModel, autoEffortByStep persistence and complexity-tiered step effort.
+    await post("/api/config", {
+      narrator: { reasoningEffort: "max", stepModel: "fast-step-model", autoEffortByStep: true }
+    });
+    expect(app.state.configResponse().config.narrator.stepModel).toBe("fast-step-model");
+    expect(app.state.configResponse().config.narrator.autoEffortByStep).toBe(true);
+    const globStep = makeStep(0, { actionKind: "glob", toolName: "list_files" });
+    const denseReadStep = makeStep(1, { actionKind: "read", focusRange: { startLine: 1, endLine: 150 } });
+    expect(app.state.resolveStepReasoningEffort(globStep)).toBe("low");
+    expect(app.state.resolveStepReasoningEffort(denseReadStep)).toBe("medium");
+    const stepCfg = await app.state.narratorConfig(undefined, undefined, "step", globStep);
+    expect(stepCfg.model).toBe("fast-step-model");
+    expect(stepCfg.reasoningEffort).toBe("low");
+    const chatCfg = await app.state.narratorConfig(undefined, undefined, "chat");
+    expect(chatCfg.reasoningEffort).toBe("max");
   });
 
   it("queues batch narration and broadcasts pending before final notes", async () => {
@@ -226,30 +242,47 @@ describe("server evolution upgrades", () => {
         enabled: true
       }
     });
-    const starts: number[] = [];
-    const finishes = new Map<number, () => void>();
-    vi.spyOn(app.state.narrator, "narrateWithLlm").mockImplementation((input) => new Promise((resolve) => {
-      starts.push(input.stepIndex);
-      finishes.set(input.stepIndex, () => resolve({
+    const singleStarts: number[] = [];
+    const batchStarts: number[][] = [];
+    const finishes = new Map<string, () => void>();
+    vi.spyOn(app.state.narrator, "narrateWithLlm").mockImplementation((input, _cfg, _sig, onPartial) => new Promise((resolve) => {
+      singleStarts.push(input.stepIndex);
+      onPartial?.({ title: `流式标题 #${input.stepIndex + 1}` });
+      finishes.set(`single:${input.stepIndex}`, () => resolve({
         ...app.state.narrator.narrateInstant(input),
         source: "llm",
         status: "ready"
       }));
+    }));
+    vi.spyOn(app.state.narrator, "narrateBatchWithLlm").mockImplementation((inputs) => new Promise((resolve) => {
+      const idxs = inputs.map((i) => i.stepIndex);
+      batchStarts.push(idxs);
+      finishes.set(`batch:${idxs.join(",")}`, () => resolve(new Map(inputs.map((inp) => [
+        inp.stepIndex,
+        {
+          ...app.state.narrator.narrateInstant(inp),
+          source: "llm",
+          status: "ready"
+        }
+      ]))));
     }));
     const events = await socket();
 
     const response = await post("/api/steps/narrate-batch", { stepIndices: [0, 1, 2] });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ queued: [0, 1, 2], totalQueued: 3 });
-    await vi.waitFor(() => expect(starts).toEqual([0, 1]));
+    // Selected step 0 runs single-shot with streaming partial updates; contiguous short steps [1, 2] pack into 1 batch call.
+    await vi.waitFor(() => expect(singleStarts).toEqual([0]));
+    await vi.waitFor(() => expect(batchStarts).toEqual([[1, 2]]));
     await vi.waitFor(() => {
       const pending = events.filter((event) => event.type === "step.narration_status");
-      expect(pending.map((event) => event.stepIndex)).toEqual(expect.arrayContaining([0, 1]));
+      expect(pending.map((event) => event.stepIndex)).toEqual(expect.arrayContaining([0, 1, 2]));
     });
-    finishes.get(0)?.();
-    await vi.waitFor(() => expect(starts).toEqual([0, 1, 2]));
-    finishes.get(1)?.();
-    finishes.get(2)?.();
+    await vi.waitFor(() => {
+      expect(events.some((event) => event.type === "step.narration_partial" && event.stepIndex === 0)).toBe(true);
+    });
+    finishes.get("single:0")?.();
+    finishes.get("batch:1,2")?.();
     await vi.waitFor(() => expect(events.filter((event) => event.type === "step.narrated")).toHaveLength(3));
     expect(session.steps.map((step) => step.narrator.source)).toEqual(["llm", "llm", "llm"]);
     for (const stepIndex of [0, 1, 2]) {
@@ -375,5 +408,150 @@ describe("server evolution upgrades", () => {
     expect(refreshed.status).toBe(200);
     expect((await refreshed.json() as { dossier: TourSession["dossier"] }).dossier).toBeTruthy();
     expect(analyze).toHaveBeenCalledWith(app.state.session, true);
+  });
+
+  it("defaults external imports to live sync, filters history-context reads, splits turns, and resumes watching on reload", async () => {
+    const folder = join(dshHome, "sessions/work/sync-multi-turn");
+    await mkdir(folder, { recursive: true });
+    const logPath = join(folder, "session.jsonl");
+    const line = (value: object) => JSON.stringify(value) + "\n";
+
+    // Turn 1: Actor reads a historical transcript JSONL (must be filtered) + real repo file load.ts (must be kept).
+    await writeFile(
+      logPath,
+      line({ type: "session/header", title: "Sync Multi-Turn", cwd: repo }) +
+        line({ type: "user/message", content: "第一轮：分析 load.ts 入口" }) +
+        line({
+          type: "tool/call",
+          toolCallId: "hist-1",
+          toolName: "read_file",
+          args: { file_path: "/Users/dev/.claude/projects/demo/transcript.jsonl" }
+        }) +
+        line({
+          type: "tool/result",
+          toolCallId: "hist-1",
+          toolName: "read_file",
+          result: '{"role":"user","content":"old chat"}\n{"role":"assistant","content":"old reply"}'
+        }) +
+        line({
+          type: "tool/call",
+          toolCallId: "code-1",
+          toolName: "read_file",
+          args: { path: "load.ts" }
+        }) +
+        line({
+          type: "tool/result",
+          toolCallId: "code-1",
+          toolName: "read_file",
+          result: '1: export function load() {\n2:   return "workspace fixture";\n3: }'
+        })
+    );
+
+    const wsEvents = await socket();
+    // Omit liveWatch -> MUST default to live sync (watching)!
+    const imported = await post("/api/agent/import", { logPath });
+    expect(imported.status).toBe(200);
+    const importBody = (await imported.json()) as { session: TourSession };
+    expect(importBody.session.status).toBe("watching");
+    expect(importBody.session.steps).toHaveLength(1);
+    expect(importBody.session.steps[0]).toMatchObject({
+      primaryFile: "load.ts",
+      turnIndex: 1,
+      turnPrompt: "第一轮：分析 load.ts 入口"
+    });
+    expect(importBody.session.filteredNoiseBreakdown?.["history-context"]).toBe(1);
+    const sessionId = importBody.session.id;
+
+    // Pin a note on Step 0 so we prove reload & re-import preserve existing work in-place.
+    const pinResp = await post("/api/steps/0/notes", { content: "保留的拆解笔记" });
+    expect(pinResp.status).toBe(200);
+
+    // Turn 2 arrives live in the external log (with another conversation JSON read + real code read).
+    await appendFile(
+      logPath,
+      line({ type: "user/message", content: "第二轮：继续核对 load.ts 导出" }) +
+        line({
+          type: "tool/call",
+          toolCallId: "hist-2",
+          toolName: "read_file",
+          args: { file_path: "/tmp/chat_history_export.json" }
+        }) +
+        line({
+          type: "tool/result",
+          toolCallId: "hist-2",
+          toolName: "read_file",
+          result: '{"messages":[{"role":"user","content":"prev"},{"role":"assistant","content":"done"}]}'
+        }) +
+        line({
+          type: "tool/call",
+          toolCallId: "code-2",
+          toolName: "read_file",
+          args: { path: "load.ts" }
+        }) +
+        line({
+          type: "tool/result",
+          toolCallId: "code-2",
+          toolName: "read_file",
+          result: '1: export function load() {\n2:   return "workspace fixture";\n3: }'
+        })
+    );
+
+    await vi.waitFor(() => expect(app.state.session?.steps).toHaveLength(2), { timeout: 3000 });
+    expect(app.state.session?.steps[1]).toMatchObject({
+      primaryFile: "load.ts",
+      turnIndex: 2,
+      turnPrompt: "第二轮：继续核对 load.ts 导出"
+    });
+    expect(app.state.session?.filteredNoiseBreakdown?.["history-context"]).toBe(2);
+    expect(app.state.session?.turns?.map((t) => t.turnIndex)).toEqual([1, 2]);
+    expect(app.state.session?.dossier?.phases.map((p) => p.turnIndex)).toEqual([1, 2]);
+    expect(wsEvents.some((e) => e.type === "step.added" || e.type === "steps.batch")).toBe(true);
+
+    // Clear session (stops watcher), append Turn 3 offline, then reload saved history -> auto-syncs Turn 3 + resumes watching!
+    await post("/api/session/clear");
+    await appendFile(
+      logPath,
+      line({ type: "user/message", content: "第三轮：离线新增的一轮对话" }) +
+        line({ type: "assistant/message", content: "第三轮结论：load 函数返回固定字符串。" })
+    );
+
+    const reloaded = await post(`/api/sessions/${sessionId}/load`);
+    expect(reloaded.status).toBe(200);
+    const reloadedBody = (await reloaded.json()) as { session: TourSession };
+    expect(reloadedBody.session.id).toBe(sessionId);
+    expect(reloadedBody.session.status).toBe("watching");
+    expect(reloadedBody.session.steps).toHaveLength(3);
+    expect(reloadedBody.session.steps[0].pinnedNotes).toHaveLength(1);
+    expect(reloadedBody.session.steps[2]).toMatchObject({
+      turnIndex: 3,
+      turnPrompt: "第三轮：离线新增的一轮对话"
+    });
+
+    // Re-importing the same logPath reuses the existing session in-place!
+    const reimported = await post("/api/agent/import", { logPath });
+    expect(reimported.status).toBe(200);
+    const reimportedBody = (await reimported.json()) as { session: TourSession; resumed?: boolean };
+    expect(reimportedBody.resumed).toBe(true);
+    expect(reimportedBody.session.id).toBe(sessionId);
+
+    // Manual pause/resume sync API works cleanly.
+    const paused = await post("/api/session/sync", { action: "pause" });
+    expect(paused.status).toBe(200);
+    expect(((await paused.json()) as { watching: boolean }).watching).toBe(false);
+    expect(app.state.session?.status).toBe("stopped");
+
+    const resumed = await post("/api/session/sync", { action: "watch" });
+    expect(resumed.status).toBe(200);
+    expect(((await resumed.json()) as { watching: boolean }).watching).toBe(true);
+    expect(app.state.session?.status).toBe("watching");
+
+    // Sending a follow-up Actor message while watching succeeds seamlessly and stamps Turn 4!
+    const followUp = await post("/api/chat/actor", {
+      message: "第四轮：在工作台直接接续分析 load.ts",
+      mode: "local-guided"
+    });
+    expect(followUp.status).toBe(202);
+    await vi.waitFor(() => expect(app.state.session?.status).toBe("completed"), { timeout: 3000 });
+    expect(app.state.session?.steps.some((s) => s.turnIndex === 4)).toBe(true);
   });
 });

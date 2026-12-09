@@ -60,7 +60,11 @@ function isSessionFilename(name: string): boolean {
 }
 
 function summarizeSession(session: TourSession): SavedSessionSummary {
-  const { id, title, task, repoRoot, sourceKind, agentSource, status, actorModel, steps, createdAt, updatedAt, forkOrigin } = session;
+  const { id, title, task, repoRoot, sourceKind, agentSource, status, actorModel, steps, createdAt, updatedAt, forkOrigin, dshLogPath, turns } = session;
+  const distinctTurns = new Set(
+    steps.map((s) => s.turnIndex).filter((t): t is number => typeof t === "number" && t > 0)
+  );
+  const turnCount = Math.max(distinctTurns.size, turns?.length ?? 0);
   return {
     id,
     title,
@@ -73,6 +77,8 @@ function summarizeSession(session: TourSession): SavedSessionSummary {
     stepCount: steps.length,
     createdAt,
     updatedAt,
+    ...(dshLogPath ? { dshLogPath } : {}),
+    ...(turnCount > 0 ? { turnCount } : {}),
     ...(forkOrigin ? { forkOrigin } : {})
   };
 }
