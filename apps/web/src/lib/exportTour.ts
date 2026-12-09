@@ -1,10 +1,22 @@
 import {
+  aggregateSessionChanges,
   buildSessionOtelTrace,
+  extractStepEditDiff,
+  renderStepEditDiffUnified,
+  resolveStepCommandVerification,
+  type FileChangeKind,
   type SessionPhase,
   type SessionStageKind,
   type TourSession,
   type TourStep
 } from "@thought-tour/shared";
+
+const CHANGE_KIND_LABELS: Record<FileChangeKind, string> = {
+  modify: "修改",
+  create: "新建",
+  delete: "删除",
+  rename: "重命名"
+};
 
 const STAGE_KIND_LABELS: Record<SessionStageKind, string> = {
   discover: "探索",
@@ -63,6 +75,10 @@ function appendStepsMarkdown(lines: string[], steps: readonly TourStep[]): void 
     return;
   }
   for (const step of steps) {
+    const isEdit = step.actionKind === "edit" || step.actionKind === "write";
+    const editDiff = isEdit ? extractStepEditDiff(step) : null;
+    const diffCounts = editDiff ? `+${editDiff.totalAdditions} / -${editDiff.totalDeletions}` : "";
+    const verification = step.actionKind === "bash" ? resolveStepCommandVerification(step) : null;
     const heading = step.narrator.title || step.toolSummary;
     lines.push(`### 第 ${step.index + 1} 步：${heading}`, "");
     if (step.primaryFile) {
@@ -82,8 +98,11 @@ function appendStepsMarkdown(lines: string[], steps: readonly TourStep[]): void 
     if (step.narrator.whatFound) {
       lines.push(`- **发现的证据**: ${step.narrator.whatFound}`);
     }
+    if (diffCounts) {
+      lines.push(`- **增删行数** ${diffCounts}`);
+    }
     if (step.narrator.codeExplanation?.length) {
-      lines.push("- **代码释义**:");
+      lines.push(isEdit ? "- **改动释义**" : "- **代码释义**:");
       for (const item of step.narrator.codeExplanation) {
         lines.push(`  - ${item}`);
       }
@@ -110,6 +129,30 @@ function appendStepsMarkdown(lines: string[], steps: readonly TourStep[]): void 
       lines.push(`- **自测思考题**: ${step.narrator.socraticQuestion}`);
       if (step.narrator.socraticHint) {
         lines.push(`  - *提示*: ${step.narrator.socraticHint}`);
+      }
+    }
+    if (verification) {
+      const status = verification.status === "passed" ? "✓ 通过"
+        : verification.status === "failed" ? "✕ 失败" : "已执行";
+      lines.push(`- **验证结果** ${status}${verification.summary ? ` · ${verification.summary}` : ""}`);
+      for (const location of verification.failureLocations ?? []) {
+        lines.push(`  - \`${location.file}${formatLineRange(location.line)}\`${location.message ? ` · ${location.message}` : ""}`);
+      }
+    }
+    if (editDiff) {
+      const unifiedDiff = editDiff.unifiedDiff || renderStepEditDiffUnified(editDiff);
+      if (unifiedDiff) {
+        const backticks = unifiedDiff.match(/`+/g) ?? [];
+        const fence = "`".repeat(1 + backticks.reduce((max, run) => Math.max(max, run.length), 2));
+        lines.push("", "<details>", `<summary>代码差异 (${diffCounts})</summary>`, "",
+          `${fence}diff`, unifiedDiff, fence, "", "</details>");
+      }
+    }
+    if (step.pinnedNotes?.length) {
+      lines.push("", "#### 钉选笔记", "");
+      for (const note of step.pinnedNotes) {
+        if (note.question) lines.push(`**问题** ${note.question}`, "");
+        lines.push(note.content, "");
       }
     }
     if (step.rawReasoning) {
@@ -231,11 +274,19 @@ export function buildTourMarkdown(session: TourSession): string {
     }
   }
 
-  const editedFiles = collectEditedFiles(session.steps);
-  if (editedFiles.length > 0) {
-    lines.push("### 变更文件汇总", "");
-    for (const item of editedFiles) {
-      lines.push(`- \`${item.file}\`（${item.indices.map((n) => `#${n}`).join("、")}）`);
+  const changes = aggregateSessionChanges(session.steps);
+  if (changes.totalEditSteps > 0) {
+    lines.push("## 改动总览", "");
+    if (changes.files.length) {
+      lines.push("| 文件 | 变更类型 | 增删行数 | 涉及步骤 |", "| --- | --- | --- | --- |");
+      for (const file of changes.files) {
+        const path = file.filePath.replaceAll("|", "\\|").replace(/[\r\n]/g, " ");
+        const counts = `+${file.totalAdditions} / -${file.totalDeletions}`;
+        const steps = file.stepIndices.map((index) => `#${index + 1}`).join("、");
+        lines.push(`| \`${path}\` | ${CHANGE_KIND_LABELS[file.changeKind]} | ${counts} | ${steps} |`);
+      }
+    } else {
+      lines.push("_会话记录未包含改动文件路径。_");
     }
     lines.push("");
   }

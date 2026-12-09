@@ -14,12 +14,14 @@ import {
   X
 } from "lucide-react";
 import type { SessionPhase, SessionStageKind, StepActionKind, TourSession, TourStep } from "@thought-tour/shared";
+import { DiffCounts } from "../../components/UnifiedDiff.js";
 import { downloadStageMarkdown, downloadTourMarkdown } from "../../lib/exportTour.js";
 import type { StepEvidenceResult } from "../../lib/stepPresentation.js";
 import {
   cleanStepTitle,
   detectStageBottleneck,
   formatStageDuration,
+  getStepListBadge,
   matchesStepFilter,
   STEP_RENDER_BATCH,
   type StageModel,
@@ -360,8 +362,8 @@ export function GuidePopovers({
               {(
                 [
                   ["all", "全部"],
-                  ["pivots", "转折"],
-                  ["edits", "改动"]
+                  ["pivots", "关键转向"],
+                  ["changes", "改动与验证"]
                 ] as const
               ).map(([val, label]) => (
                 <button
@@ -393,33 +395,42 @@ export function GuidePopovers({
               const normalizedQuery = stepsQuery.trim().toLowerCase();
               const isFiltered = stepsFilter !== "all" || normalizedQuery.length > 0;
 
-              const renderRow = (step: TourStep, idx: number) => (
-                <button
-                  key={step.id}
-                  type="button"
-                  className={`guide-step-row ${idx === activeIndex ? "active" : ""}`}
-                  aria-current={idx === activeIndex ? "step" : undefined}
-                  onClick={() => {
-                    onPauseAutoPlay();
-                    onSelect(idx);
-                    onClose();
-                  }}
-                >
-                  <span className="guide-step-num input-mono">#{idx + 1}</span>
-                  {renderActionIcon(step.actionKind)}
-                  <span className="guide-step-title">{cleanStepTitle(step)}</span>
-                  {pivotSet.has(idx) && (
-                    <span className="guide-step-pivot-tag" title="思路转折">
-                      转折
-                    </span>
-                  )}
-                  {step.primaryFile && (
-                    <span className="guide-step-file input-mono">
-                      {fileBasename(step.primaryFile)}
-                    </span>
-                  )}
-                </button>
-              );
+              const renderRow = (step: TourStep, idx: number) => {
+                const badge = getStepListBadge(step);
+                return (
+                  <button
+                    key={step.id}
+                    type="button"
+                    className={`guide-step-row ${idx === activeIndex ? "active" : ""}`}
+                    aria-current={idx === activeIndex ? "step" : undefined}
+                    onClick={() => {
+                      onPauseAutoPlay();
+                      onSelect(idx);
+                      onClose();
+                    }}
+                  >
+                    <span className="guide-step-num input-mono">#{idx + 1}</span>
+                    {renderActionIcon(step.actionKind)}
+                    <span className="guide-step-title">{cleanStepTitle(step)}</span>
+                    {pivotSet.has(idx) && (
+                      <span className="guide-step-pivot-tag" title="思路转折">
+                        转折
+                      </span>
+                    )}
+                    {step.primaryFile && (
+                      <span className="guide-step-file input-mono" title={step.primaryFile}>
+                        {fileBasename(step.primaryFile)}
+                      </span>
+                    )}
+                    {badge?.kind === "edit" && <DiffCounts additions={badge.additions} deletions={badge.deletions} />}
+                    {badge?.kind === "bash" && (
+                      <span className={`verification-badge guide-step-verification is-${badge.status}`}>
+                        {badge.symbol} {badge.status === "passed" ? "通过" : "失败"}
+                      </span>
+                    )}
+                  </button>
+                );
+              };
 
               if (!validGrouped) {
                 const matched = steps

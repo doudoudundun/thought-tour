@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { CodeGraph, TourSession, TourStep } from "@thought-tour/shared";
+import { aggregateSessionChanges, type CodeGraph, type StepFileEditDiff, type TourSession, type TourStep } from "@thought-tour/shared";
 import {
   analyzeStepContractBridge,
   buildFallbackNextStepUsage,
@@ -61,6 +61,92 @@ function makeStep(index: number, patch: Partial<TourStep> = {}): TourStep {
 }
 
 describe("stepPresentation", () => {
+  it("formats edit and write diff stats and rolls up the same changes for the session overview", () => {
+    const editedFile: StepFileEditDiff = {
+      filePath: "src/editor.ts",
+      changeKind: "modify",
+      additions: 2,
+      deletions: 1,
+      hunks: [{
+        oldStart: 7, oldLines: 1, newStart: 7, newLines: 2,
+        lines: [
+          { kind: "del", oldLine: 7, text: "close();" },
+          { kind: "add", newLine: 7, text: "flush();" },
+          { kind: "add", newLine: 8, text: "close();" }
+        ]
+      }]
+    };
+    const newFile: StepFileEditDiff = {
+      filePath: "src/flush.ts",
+      changeKind: "create",
+      additions: 1,
+      deletions: 0,
+      hunks: [{
+        oldStart: 0, oldLines: 0, newStart: 1, newLines: 1,
+        lines: [{ kind: "add", newLine: 1, text: "export const flush = () => {};" }]
+      }]
+    };
+    const edit = makeStep(0, {
+      actionKind: "edit",
+      toolName: "apply_patch",
+      editDiff: { files: [editedFile, newFile], totalAdditions: 3, totalDeletions: 1 }
+    });
+    const write = makeStep(1, {
+      actionKind: "write",
+      toolName: "write_file",
+      editDiff: { files: [newFile], totalAdditions: 1, totalDeletions: 0 }
+    });
+
+    expect(formatStepAction(edit)).toMatchObject({
+      targetFile: "src/editor.ts",
+      scopeMetric: "2 文件 · +3 / -1",
+      diffStats: { additions: 3, deletions: 1, fileCount: 2 }
+    });
+    expect(describeStepAction(write)).toMatchObject({
+      scopeMetric: "+1 / -0 行",
+      diffStats: { additions: 1, deletions: 0, fileCount: 1 }
+    });
+    expect(aggregateSessionChanges([edit, write, makeStep(2)])).toMatchObject({
+      totalFiles: 2,
+      totalEditSteps: 2,
+      totalAdditions: 4,
+      totalDeletions: 1,
+      files: [
+        { filePath: "src/editor.ts", changeKind: "modify", stepIndices: [0] },
+        { filePath: "src/flush.ts", changeKind: "create", stepIndices: [0, 1], reasons: [
+          { stepIndex: 0, title: "探索步骤", summary: "找到入口文件" },
+          { stepIndex: 1, title: "探索步骤", summary: "找到入口文件" }
+        ] }
+      ]
+    });
+  });
+
+  it("preserves passed verification and resolves failure locations for older command steps", () => {
+    const passed = makeStep(0, {
+      actionKind: "bash",
+      toolName: "run_command",
+      commandVerification: {
+        status: "passed", kind: "test", command: "pnpm test", exitCode: 0,
+        summary: "测试通过", passedCount: 12, failedCount: 0
+      }
+    });
+    const failed = makeStep(1, {
+      actionKind: "bash",
+      toolName: "run_command",
+      toolSummary: "pnpm typecheck",
+      toolOutputPreview: "src/editor.ts(7,3): error TS2345: Argument type mismatch\nCommand exited with code 1"
+    });
+
+    expect(formatStepAction(passed).verification).toEqual(passed.commandVerification);
+    expect(describeStepAction(failed).verification).toMatchObject({
+      status: "failed",
+      kind: "typecheck",
+      exitCode: 1,
+      failedCount: 1,
+      failureLocations: [{ file: "src/editor.ts", line: 7, column: 3 }]
+    });
+  });
+
   it("formats action summaries for glob, grep, find_symbol, read, and deps steps", () => {
     const globFiles = Array.from({ length: 51 }, (_, i) => `packages/pkg-${i % 3}/src/f${i}.ts`).join("\n");
     expect(formatStepAction(makeStep(0, { toolOutputPreview: globFiles }))).toEqual({

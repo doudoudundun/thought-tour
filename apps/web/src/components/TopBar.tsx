@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ChevronDown,
   Compass,
+  FileDiff,
   FileUp,
   FolderGit2,
   FolderOpen,
@@ -19,7 +20,8 @@ import {
   Undo2,
   X
 } from "lucide-react";
-import type { ChatChannel, ClientsStatus, CodeGraph, TourSession } from "@thought-tour/shared";
+import type { ChatChannel, ClientsStatus, CodeGraph, SessionChangeSummary, TourSession } from "@thought-tour/shared";
+import { DiffCounts } from "./UnifiedDiff.js";
 import type { PickRepoResult } from "../hooks/useWorkbench.js";
 import {
   WORKBENCH_PANE_LABELS,
@@ -32,6 +34,8 @@ interface TopBarProps {
   graph: CodeGraph | null;
   workspaceFileCount?: number;
   session: TourSession | null;
+  changesSummary?: SessionChangeSummary | null;
+  onOpenChangesOverview?: () => void;
   clients: ClientsStatus;
   scanning: boolean;
   pickingRepo?: boolean;
@@ -88,6 +92,8 @@ export function TopBar({
   graph,
   workspaceFileCount,
   session,
+  changesSummary,
+  onOpenChangesOverview,
   clients,
   scanning,
   pickingRepo = false,
@@ -381,6 +387,19 @@ export function TopBar({
       </form>
 
       <div className="topbar-actions">
+        {changesSummary && changesSummary.totalEditSteps > 0 && onOpenChangesOverview && (
+          <button
+            type="button"
+            className="topbar-changes"
+            aria-haspopup="dialog"
+            aria-label={`改动总览，${changesSummary.totalFiles} 个文件，新增 ${changesSummary.totalAdditions} 行，删除 ${changesSummary.totalDeletions} 行`}
+            onClick={onOpenChangesOverview}
+          >
+            <FileDiff size={14} />
+            <span>改动总览<span className="topbar-changes-files"> · {changesSummary.totalFiles} 文件</span></span>
+            <DiffCounts additions={changesSummary.totalAdditions} deletions={changesSummary.totalDeletions} />
+          </button>
+        )}
         {!isVsCodeEmbed && clients.vscode > 0 && (
           <span
             className="vscode-dot-badge has-tooltip"

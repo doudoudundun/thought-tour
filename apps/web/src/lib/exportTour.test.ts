@@ -148,6 +148,12 @@ describe("exportTour", () => {
           primaryFile: "apps/server/src/state.ts",
           transitionLabel: "精读",
           blastRadiusFiles: [],
+          pinnedNotes: [{
+            id: "note-1",
+            question: "为什么要比较 inode？",
+            content: "**结论**\n\n- 用 `ino` 识别替换后的文件。",
+            createdAt: "2026-12-06T10:00:20.000Z"
+          }],
           narrator: { source: "heuristic", status: "ready", title: "精读 state.ts", why: "确认状态管理", whatFound: "在 sessionHistory 中" }
         },
         {
@@ -158,25 +164,53 @@ describe("exportTour", () => {
           actionKind: "edit",
           toolName: "edit_file",
           toolSummary: "Edit session-history.ts",
+          toolOutputPreview: "@@ -1 +1,2 @@\n-return cached;\n+if (cached.ino !== ino) return null;\n+return cached;",
           rawReasoning: "",
           targetFiles: ["apps/server/src/session-history.ts"],
           primaryFile: "apps/server/src/session-history.ts",
           transitionLabel: "改动",
           blastRadiusFiles: [],
-          narrator: { source: "heuristic", status: "ready", title: "更新缓存判断", why: "避免脏读", whatFound: "加入 ino 校验" }
+          narrator: {
+            source: "heuristic", status: "ready", title: "更新缓存判断", why: "避免脏读", whatFound: "加入 ino 校验",
+            codeExplanation: ["文件标识变化时清空缓存。"]
+          }
         }
       ]
     };
 
-    const fullMd = buildTourMarkdown(session);
+    const checks = (["failed", "passed"] as const).map((status, index) => ({
+      ...session.steps[0],
+      id: `check-${status}`,
+      index: index + 2,
+      actionKind: "bash" as const,
+      pinnedNotes: undefined,
+      commandVerification: {
+        status,
+        kind: "test" as const,
+        command: "pnpm test",
+        summary: status === "failed" ? "缓存用例失败" : "缓存用例通过",
+        failureLocations: status === "failed" ? [{ file: "src/cache.test.ts", line: 28, message: "断言失败" }] : []
+      }
+    }));
+    const fullMd = buildTourMarkdown({ ...session, steps: [...session.steps, ...checks] });
     expect(fullMd).toContain("类型：实现 · 主模块：`apps/server` · 改动 1 次 · 关键文件：`apps/server/src/session-history.ts`");
-    expect(fullMd).toContain("### 变更文件汇总");
-    expect(fullMd).toContain("- `apps/server/src/session-history.ts`（#2）");
+    expect(fullMd).toContain("## 改动总览");
+    expect(fullMd).toContain("| 文件 | 变更类型 | 增删行数 | 涉及步骤 |");
+    expect(fullMd).toContain("| `apps/server/src/session-history.ts` | 修改 | +2 / -1 | #2 |");
+    expect(fullMd.indexOf("## 改动总览")).toBeGreaterThan(fullMd.indexOf("## 会话意图总览"));
+    expect(fullMd.indexOf("## 改动总览")).toBeLessThan(fullMd.indexOf("## 逐步导览详情"));
+    expect(fullMd).toContain("**改动释义**\n  - 文件标识变化时清空缓存。");
+    expect(fullMd).toContain("<summary>代码差异 (+2 / -1)</summary>\n\n```diff\n");
+    expect(fullMd).toContain("\n-return cached;\n+if (cached.ino !== ino) return null;\n");
+    expect(fullMd).toContain("**验证结果** ✕ 失败 · 缓存用例失败\n  - `src/cache.test.ts:28` · 断言失败");
+    expect(fullMd).toContain("**验证结果** ✓ 通过 · 缓存用例通过");
+    expect(fullMd).toContain("#### 钉选笔记\n\n**问题** 为什么要比较 inode？\n\n**结论**\n\n- 用 `ino` 识别替换后的文件。");
 
     const stageMd = buildStageMarkdown(session, 1);
     expect(stageMd).toContain("# 修复状态缓存：阶段 2（实施修复）");
     expect(stageMd).toContain("## 本阶段变更文件");
     expect(stageMd).toContain("### 第 2 步：更新缓存判断");
+    expect(stageMd).toContain("```diff");
     expect(stageMd).not.toContain("### 第 1 步");
 
     const otelJson = JSON.parse(buildSessionOtelJson(session));

@@ -45,7 +45,6 @@ import {
   extractStepEvidence,
   extractStepPitfalls,
   formatScannablePoints,
-  formatStepAction,
   getHighlightedStepFiles,
   getNextStepLink,
   getPriorStepAnchor,
@@ -354,6 +353,7 @@ export function GuideDock({
     () => (activeStep ? extractStepEvidence(activeStep) : null),
     [activeStep]
   );
+  const action = useMemo(() => activeStep ? describeStepAction(activeStep) : null, [activeStep]);
 
   const globFileList = useMemo(() => {
     if (!activeStep || activeStep.actionKind !== "glob") return [];
@@ -376,12 +376,17 @@ export function GuideDock({
     for (const path of globFileList) add(path);
     if (activeStep) {
       add(activeStep.primaryFile);
+      add(action?.targetFile);
+      for (const file of activeStep.editDiff?.files ?? []) {
+        add(file.filePath);
+        add(file.oldFilePath);
+      }
       for (const path of activeStep.targetFiles) add(path);
       for (const hit of activeStep.searchHits ?? []) add(hit.file);
       for (const sig of activeStep.discoveredFiles ?? []) add(sig.file);
     }
     return out;
-  }, [activeStep, globFileList, graph?.nodes, knownFiles]);
+  }, [action?.targetFile, activeStep, globFileList, graph?.nodes, knownFiles]);
 
   const importantMap = useMemo(
     () => computeImportantFileMap(session, activeStep, graph ?? null, candidateFiles),
@@ -401,7 +406,7 @@ export function GuideDock({
     [activeStep, candidateFiles, graph, session]
   );
 
-  const richTargetFile = activeStep?.primaryFile ?? displayedFile ?? null;
+  const richTargetFile = activeStep?.primaryFile ?? (action?.diffStats ? action.targetFile : undefined) ?? displayedFile ?? null;
   const richFileContent =
     richTargetFile && richTargetFile === displayedFile ? fileContent?.content ?? null : null;
 
@@ -461,18 +466,28 @@ export function GuideDock({
   const renderRichText = useCallback(
     (text: string, keyPrefix: string) => {
       const segments = tokenizeRichHighlights(text, richOptions);
+      const isChangeExplanation = Boolean(action?.diffStats) && keyPrefix.startsWith("explain-");
+      const pinTarget = (target: CodeHoverTarget) => {
+        if (onPinTarget) onPinTarget(isChangeExplanation ? { ...target, preferDiff: true } : target);
+        else onInspectFile(target.file, target.line);
+      };
       return segments.map((seg, segIdx) => {
+        const hover = isChangeExplanation && seg.hoverTarget ? {
+          onMouseEnter: () => scheduleHover(seg.hoverTarget!),
+          onMouseLeave: clearHover
+        } : {};
         if (seg.file) {
           const isExcludedFile = excludedStepFiles.has(seg.file);
           return (
             <button
               key={`${keyPrefix}:${segIdx}:${seg.file}`}
               type="button"
+              {...hover}
               className={`guide-inline-file${isExcludedFile ? " is-excluded" : ""}`}
               onClick={() => {
                 clearHover();
-                if (seg.hoverTarget && onPinTarget) onPinTarget(seg.hoverTarget);
-                else onInspectFile(seg.file!, seg.hoverTarget?.line);
+                if (seg.hoverTarget) pinTarget(seg.hoverTarget);
+                else onInspectFile(seg.file!);
               }}
               title={
                 seg.gloss ||
@@ -490,13 +505,13 @@ export function GuideDock({
             <button
               key={`${keyPrefix}:${segIdx}:${target.term}:${target.line}`}
               type="button"
+              {...hover}
               className={`guide-inline-token is-${seg.kind ?? "field"}${
                 hovered ? " is-hovered" : ""
               }`}
               onClick={() => {
                 clearHover();
-                if (onPinTarget) onPinTarget(target);
-                else onInspectFile(target.file, target.line);
+                pinTarget(target);
               }}
               title={
                 seg.gloss ||
@@ -510,15 +525,14 @@ export function GuideDock({
         return <span key={`${keyPrefix}:${segIdx}`}>{seg.text}</span>;
       });
     },
-    [clearHover, excludedStepFiles, isHoveredTarget, onInspectFile, onPinTarget, richOptions, scheduleHover]
+    [action?.diffStats, clearHover, excludedStepFiles, isHoveredTarget, onInspectFile, onPinTarget, richOptions, scheduleHover]
   );
 
-  if (!activeStep || !evidence) return null;
+  if (!activeStep || !evidence || !action) return null;
 
   const blastCount = activeStep.blastRadiusFiles.length;
   const hitCount = activeStep.searchHits?.length ?? 0;
   const copiedCot = copiedStep === activeStep.id;
-  const action = describeStepAction(activeStep, formatStepAction(activeStep));
   const grounding = activeStep.narrator.grounding;
   const priorAnchor = getPriorStepAnchor(session, activeIndex);
   const nextStepLink = getNextStepLink(session, activeIndex);

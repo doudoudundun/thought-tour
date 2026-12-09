@@ -17,7 +17,7 @@ import {
   Terminal,
   X
 } from "lucide-react";
-import type { CodeGraph, StepActionKind, TourSession, TourStep } from "@thought-tour/shared";
+import { extractStepEditDiff, type CodeGraph, type StepActionKind, type TourSession, type TourStep } from "@thought-tour/shared";
 import {
   computeImportantFileMap,
   formatStepAction,
@@ -25,7 +25,6 @@ import {
   getNextStepDirection,
   highlightQuerySegments,
   parseDependencyResult,
-  parseDiffLines,
   parseGlobFileGroups,
   parseSearchResultGroups,
   type FileImportanceTier,
@@ -33,6 +32,8 @@ import {
   type NextStepDirection,
   type ToolPaneLayout
 } from "../lib/stepPresentation.js";
+import { VerificationBadge, VerificationLocations } from "./CommandVerification.js";
+import { ChangeKindTag, DiffCounts, UnifiedDiff } from "./UnifiedDiff.js";
 
 const INITIAL_HITS_PER_FILE = 8;
 
@@ -225,14 +226,8 @@ export function ToolResultPanel({
     () => (activeStep.actionKind === "deps" ? parseDependencyResult(activeStep) : null),
     [activeStep]
   );
-  const isDiffOutput =
-    activeStep.actionKind === "bash" &&
-    (activeStep.toolName === "git_diff" ||
-      (activeStep.toolOutputPreview ?? "").includes("diff --git "));
-  const diffLines = useMemo(
-    () => (isDiffOutput ? parseDiffLines(activeStep.toolOutputPreview ?? "") : []),
-    [activeStep.toolOutputPreview, isDiffOutput]
-  );
+  const stepEditDiff = useMemo(() => extractStepEditDiff(activeStep), [activeStep]);
+  const commandVerification = action.verification;
 
   const candidateFiles = useMemo(() => {
     const out: string[] = [];
@@ -251,9 +246,7 @@ export function ToolResultPanel({
       for (const f of depResult.directImporters) add(f);
       for (const f of depResult.affectedImporters) add(f);
     }
-    for (const line of diffLines) {
-      if (line.file) add(line.file);
-    }
+    for (const file of stepEditDiff?.files ?? []) add(file.filePath);
     add(activeStep.primaryFile);
     for (const f of activeStep.targetFiles) add(f);
     for (const sig of activeStep.discoveredFiles ?? []) add(sig.file);
@@ -264,10 +257,10 @@ export function ToolResultPanel({
     activeStep.primaryFile,
     activeStep.targetFiles,
     depResult,
-    diffLines,
     globGroups,
     graph?.nodes,
-    searchResult
+    searchResult,
+    stepEditDiff
   ]);
 
   const importantMap = useMemo(
@@ -451,8 +444,8 @@ export function ToolResultPanel({
               {action.targetLabel}
             </span>
           )}
-          {action.statLabel && (
-            <span className="tool-count-pill">{action.statLabel}</span>
+          {(action.scopeMetric ?? action.statLabel) && (
+            <span className="tool-count-pill">{action.scopeMetric ?? action.statLabel}</span>
           )}
         </div>
 
@@ -510,6 +503,17 @@ export function ToolResultPanel({
       </header>
 
       <div className="tool-panel-body">
+        {commandVerification && (
+          <div className={`tool-verification is-${commandVerification.status}`}>
+            <div className="tool-verification-meta">
+              <VerificationBadge verification={commandVerification} />
+              {commandVerification.passedCount !== undefined && <span>{commandVerification.passedCount} 项通过</span>}
+              {commandVerification.failedCount !== undefined && <span>{commandVerification.failedCount} 项失败</span>}
+              {commandVerification.exitCode !== undefined && <span>退出码 {commandVerification.exitCode}</span>}
+            </div>
+            <VerificationLocations verification={commandVerification} onInspectFile={onInspectFile} />
+          </div>
+        )}
         {activeStep.actionKind === "glob" && (
           <div className="tool-glob-view">
             {highlightFiles.length > 0 && totalGlobFiles > 6 && !needle && (
@@ -807,44 +811,36 @@ export function ToolResultPanel({
           </div>
         )}
 
-        {isDiffOutput && (
-          <div className="tool-diff-view">
-            {diffLines.length === 0 ? (
-              <div className="tool-empty-state">无 Git Diff 改动内容</div>
-            ) : (
-              diffLines.map((line, idx) => {
-                if (line.kind === "file" && line.file) {
-                  const imp = importantMap.get(line.file);
-                  return (
-                    <button
-                      key={idx}
-                      type="button"
-                      className={`tool-diff-line is-file${
-                        imp && imp.tier !== "entry" ? tierClassFor(imp.tier) : ""
-                      }`}
-                      onClick={() => onInspectFile(line.file!)}
-                      title={`点击查看 ${line.file}`}
-                    >
-                      <FileCode2 size={13} />
-                      <span>{line.text}</span>
-                      {renderTierBadge(line.file, true)}
-                    </button>
-                  );
-                }
-                return (
-                  <div key={idx} className={`tool-diff-line is-${line.kind}`}>
-                    {line.text || " "}
-                  </div>
-                );
-              })
-            )}
+        {stepEditDiff && (
+          <div className="tool-diff-files">
+            {stepEditDiff.files.map((file) => (
+              <section key={file.filePath} className="tool-diff-view">
+                <div className="tool-diff-file-header">
+                  <button
+                    type="button"
+                    className="tool-diff-file-link"
+                    onClick={() => onInspectFile(file.filePath)}
+                    title={file.filePath}
+                  >
+                    <FileCode2 size={13} />
+                    <span>{file.filePath}</span>
+                  </button>
+                  <ChangeKindTag kind={file.changeKind} />
+                  <DiffCounts additions={file.additions} deletions={file.deletions} />
+                </div>
+                <div className="tool-diff-scroll" tabIndex={0} aria-label={`${file.filePath} 的差异内容`}>
+                  <UnifiedDiff file={file} />
+                </div>
+                {file.truncated && <p className="code-diff-empty">仅展示部分改动</p>}
+              </section>
+            ))}
           </div>
         )}
 
         {activeStep.actionKind !== "glob" &&
           activeStep.actionKind !== "grep" &&
           activeStep.actionKind !== "deps" &&
-          !isDiffOutput && (
+          !stepEditDiff && (
             <div className="tool-generic-view">
               {(activeStep.narrator.whatFound || activeStep.assistantText) && (
                 <div className="tool-generic-summary">

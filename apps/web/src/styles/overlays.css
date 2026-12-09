@@ -2740,6 +2740,199 @@
   padding: 14px 16px;
 }
 
+.topbar-changes {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--accent-border);
+  border-radius: 999px;
+  padding: 4px 8px;
+  background: var(--accent-soft);
+  color: var(--text-strong);
+  font-size: var(--text-meta);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.topbar-changes > svg { color: var(--accent); }
+.topbar-changes:hover { background: var(--bg-hover); }
+
+@media (max-width: 620px) {
+  .topbar-changes-files,
+  .topbar-changes .diff-counts { display: none; }
+}
+
+@media (max-width: 420px) {
+  .topbar-changes > span { display: none; }
+}
+
+.changes-overview-modal {
+  width: min(710px, calc(100vw - 32px));
+  max-height: min(780px, 90vh);
+  overflow: hidden;
+  padding: 0;
+  color: var(--text);
+}
+
+.changes-overview-modal.is-net {
+  width: min(960px, calc(100vw - 32px));
+}
+
+.changes-overview-modal::backdrop {
+  background: rgba(0, 0, 0, 0.56);
+  backdrop-filter: blur(3px);
+}
+
+[data-theme="light"] .changes-overview-modal::backdrop {
+  background: rgba(15, 23, 42, 0.3);
+}
+
+.changes-overview-title {
+  margin: 0;
+  font-size: var(--text-title);
+}
+
+.changes-overview-tabs {
+  align-self: flex-start;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.changes-overview-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-top: 3px;
+  color: var(--text-muted);
+  font-size: var(--text-ui);
+}
+
+.changes-net-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  color: var(--text-muted);
+  font-size: var(--text-ui);
+}
+
+.changes-net-spinner {
+  flex: none;
+  color: var(--accent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .changes-net-spinner { animation: changes-net-spin 0.8s linear infinite; }
+}
+
+@keyframes changes-net-spin {
+  to { transform: rotate(360deg); }
+}
+
+.changes-net-source {
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-muted);
+  font-size: var(--text-meta);
+}
+
+.changes-overview-body {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.changes-overview-file {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-surface);
+}
+
+.changes-overview-file-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: var(--text-meta);
+}
+
+.changes-overview-file-head h3 {
+  flex: 1 1 160px;
+  min-width: 0;
+  margin: 0;
+  color: var(--text-strong);
+  font: 600 var(--text-ui)/1.45 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.changes-net-file h3 { margin: 0; }
+
+.changes-net-file-trigger {
+  width: 100%;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  text-align: start;
+  cursor: pointer;
+}
+
+.changes-net-file-trigger:hover { background: var(--bg-hover); }
+.changes-net-file-trigger[aria-expanded="true"] { border-radius: 7px 7px 0 0; }
+.changes-net-file-trigger[aria-expanded="true"] > svg { transform: rotate(90deg); }
+
+.changes-net-file-path {
+  flex: 1 1 120px;
+  min-width: 0;
+  color: var(--text-strong);
+  font: 600 var(--text-ui)/1.45 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.changes-net-file-diff {
+  max-height: min(430px, 50vh);
+  overflow: auto;
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 7px 7px;
+  background: var(--bg-inset);
+}
+
+.changes-overview-reasons {
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+}
+
+.changes-overview-reasons button {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 6px;
+  border: 0;
+  border-radius: 5px;
+  color: var(--text-muted);
+  background: transparent;
+  text-align: left;
+  font-size: var(--text-ui);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.changes-overview-reasons button:hover { background: var(--accent-soft); }
+.changes-overview-reasons strong { color: var(--text-strong); }
+
+.changes-overview-step {
+  flex: none;
+  min-width: 3ch;
+  color: var(--accent);
+  font-family: var(--font-mono);
+}
+
 .fork-field-group {
   display: flex;
   flex-direction: column;

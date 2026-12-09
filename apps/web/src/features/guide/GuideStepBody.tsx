@@ -2,6 +2,8 @@ import { useState, type ReactNode } from "react";
 import { AlertTriangle, ArrowRight } from "lucide-react";
 import type { StepActionKind, TourStep } from "@thought-tour/shared";
 import { ChatMarkdownBody } from "../../components/ChatMarkdownBody.js";
+import { VerificationBadge, VerificationLocations } from "../../components/CommandVerification.js";
+import { DiffCounts } from "../../components/UnifiedDiff.js";
 import type {
   CodeHoverTarget,
   ImportantFileInfo,
@@ -103,6 +105,10 @@ export function GuideStepBody({
   const codeExplanation = (activeStep.narrator.codeExplanation ?? [])
     .map((item) => item.trim())
     .filter(Boolean);
+  const isEditStep = activeStep.actionKind === "edit" || activeStep.actionKind === "write";
+  const explanationLabel = isEditStep ? "改动释义" : "代码释义";
+  const scopeMetric = action.scopeMetric ?? action.statLabel;
+  const verification = action.verification?.status === "neutral" ? undefined : action.verification;
   const summaryText = activeStep.actionKind === "summary" ? activeStep.assistantText?.trim() : undefined;
 
   return (
@@ -146,8 +152,10 @@ export function GuideStepBody({
             </span>
             <code className="guide-tool-name">{action.toolLabel}</code>
           </div>
-          {action.statLabel && (
-            <span className="guide-action-stat input-mono">{action.statLabel}</span>
+          {verification ? (
+            <VerificationBadge verification={verification} />
+          ) : scopeMetric && (
+            <span className="guide-action-stat input-mono">{scopeMetric}</span>
           )}
         </div>
 
@@ -223,6 +231,7 @@ export function GuideStepBody({
               )}
             </div>
           ) : null}
+          {verification && <VerificationLocations verification={verification} onInspectFile={onInspectFile} />}
         </div>
       </section>
 
@@ -408,11 +417,14 @@ export function GuideStepBody({
       </div>
 
       {codeExplanation.length > 0 && (
-        <section className="guide-code-explain-box" aria-label="代码释义">
+        <section className="guide-code-explain-box" aria-label={explanationLabel}>
           <div className="guide-code-explain-head">
-            <span className="guide-row-tag is-explain">代码释义</span>
+            <span className="guide-row-tag is-explain">{explanationLabel}</span>
+            {isEditStep && action.diffStats && <DiffCounts {...action.diffStats} />}
             <span className="guide-code-explain-hint">
-              逐段白话解读本步读到的代码（点击词条跳转高亮）
+              {isEditStep
+                ? `逐处白话解读增删代码（点击行号${action.diffStats ? "直跳红绿 Diff" : "跳转高亮"}）`
+                : "逐段白话解读本步读到的代码（点击词条跳转高亮）"}
             </span>
           </div>
           <ul className="guide-code-explain-list">

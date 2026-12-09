@@ -1,7 +1,10 @@
 import {
+  extractStepEditDiff,
   isNoisePath,
+  resolveStepCommandVerification,
   type CodeGraph,
   type StepActionKind,
+  type StepCommandVerification,
   type SymbolKind,
   type TourSession,
   type TourStep
@@ -15,6 +18,9 @@ export interface StepActionSummary {
   rangeLabel?: string;
   symbolLabel?: string;
   statLabel?: string;
+  scopeMetric?: string;
+  diffStats?: { additions: number; deletions: number; fileCount: number };
+  verification?: StepCommandVerification;
 }
 
 export type StepActionAccent = "search" | "read" | "edit" | "deps" | "bash" | "summary";
@@ -273,10 +279,20 @@ export function formatStepAction(step: TourStep): StepActionSummary {
     }
 
     default: {
-      const targetFile = step.primaryFile || stringArg(args, "path");
+      const diff = step.actionKind === "edit" || step.actionKind === "write" ? extractStepEditDiff(step) : null;
+      const verification = step.actionKind === "bash" ? resolveStepCommandVerification(step) : null;
+      const targetFile = step.primaryFile || diff?.files[0]?.filePath || stringArg(args, "path");
       const ref = step.toolName === "git_diff" ? stringArg(args, "ref") : undefined;
       const targetLabel =
         targetFile ?? (ref ? `ref: ${ref}` : step.toolSummary);
+      const diffStats = diff ? {
+        additions: diff.totalAdditions,
+        deletions: diff.totalDeletions,
+        fileCount: diff.files.length
+      } : undefined;
+      const scopeMetric = diffStats && (diffStats.fileCount > 1
+        ? `${diffStats.fileCount} 文件 · +${diffStats.additions} / -${diffStats.deletions}`
+        : `+${diffStats.additions} / -${diffStats.deletions} 行`);
       return {
         toolLabel,
         targetLabel,
@@ -285,7 +301,9 @@ export function formatStepAction(step: TourStep): StepActionSummary {
         rangeLabel,
         symbolLabel: step.focusRange?.symbolName,
         statLabel:
-          step.targetFiles.length > 1 ? `${step.targetFiles.length} 个文件` : undefined
+          step.targetFiles.length > 1 ? `${step.targetFiles.length} 个文件` : undefined,
+        ...(diffStats && { diffStats, scopeMetric }),
+        ...(verification && { verification })
       };
     }
   }
@@ -2141,6 +2159,7 @@ export interface CodeHoverTarget {
   endLine?: number;
   term: string;
   kind: "symbol" | "field" | "file" | "term" | "line";
+  preferDiff?: boolean;
 }
 
 export interface RichTextSegment {

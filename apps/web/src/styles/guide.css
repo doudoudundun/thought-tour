@@ -662,8 +662,13 @@
 }
 
 .guide-code-explain-hint {
+  flex: 1 1 190px;
   font-size: var(--text-meta);
   color: var(--text-muted);
+}
+
+.guide-action-body .verification-locations {
+  padding-top: 3px;
 }
 
 .guide-code-explain-list {
@@ -1459,9 +1464,25 @@
 }
 
 .guide-step-file {
-  flex: none;
+  flex: 0 1 auto;
+  max-width: 28%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--text-meta);
   color: var(--text-dim);
+}
+
+.guide-step-verification {
+  flex: none;
+  font-size: var(--text-meta);
+  font-weight: 600;
+}
+
+.guide-step-row .diff-counts > span,
+.guide-step-row .guide-step-verification {
+  padding: 1px 4px;
 }
 
 .guide-card-meta {

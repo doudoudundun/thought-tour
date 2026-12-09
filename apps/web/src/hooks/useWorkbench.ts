@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { extractStepEditDiff } from "@thought-tour/shared";
 import type {
   AcpAgentPreset,
   AcpPermissionMode,
@@ -31,6 +32,7 @@ import type {
   WorkspaceFilesResponse,
   WorkspacePickResponse
 } from "@thought-tour/shared";
+import { apiFetch } from "../lib/apiFetch.js";
 import { parseGlobFiles, pickPreferredStepFile } from "../lib/stepPresentation.js";
 
 export type ActorRunMode = "auto" | "acp-agent" | "open-cot-api" | "local-guided";
@@ -191,21 +193,6 @@ function synthesizeWorkspaceFiles(graph: CodeGraph | null): WorkspaceFileEntry[]
         isEntryPoint: node.isEntryPoint
       };
     });
-}
-
-async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(url, {
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers ?? {})
-    },
-    ...init
-  });
-  const data = (await resp.json().catch(() => ({}))) as T & { error?: string };
-  if (!resp.ok) {
-    throw new Error(data.error || `请求失败 (${resp.status})`);
-  }
-  return data;
 }
 
 export function useWorkbench() {
@@ -547,16 +534,26 @@ export function useWorkbench() {
     return pickPreferredStepFile(session, activeStep, graph, candidateFiles);
   }, [activeStep, graph, lastStepFile, session, workspaceFiles]);
 
+  const isEditStep = activeStep?.actionKind === "edit" || activeStep?.actionKind === "write";
+  const editedFiles = useMemo(
+    () => activeStep && isEditStep ? extractStepEditDiff(activeStep)?.files : undefined,
+    [activeStep, isEditStep]
+  );
+  const preferredEditFile = editedFiles?.find((file) =>
+    file.filePath === activeStep?.primaryFile || file.oldFilePath === activeStep?.primaryFile
+  )?.filePath ?? editedFiles?.[0]?.filePath;
+
   const activeFileToDisplay =
     currentInspection?.path ??
+    preferredEditFile ??
     lastStepFile ??
     preferredStepFile ??
     graph?.entryPoints[0] ??
     graph?.nodes[0]?.id ??
     workspaceFiles[0]?.relPath ??
     null;
-  const refreshAfterEdit = activeFileToDisplay === activeStep?.primaryFile &&
-    (activeStep?.actionKind === "edit" || activeStep?.actionKind === "write") ? [session?.id, activeStep.id] : null;
+  const refreshAfterEdit = isEditStep && (activeFileToDisplay === activeStep.primaryFile ||
+    editedFiles?.some((file) => file.filePath === activeFileToDisplay)) ? [session?.id, activeStep.id] : null;
   const fileRequest = activeFileToDisplay && graph
     ? JSON.stringify([graph.repoRoot, graph.scannedAt, activeFileToDisplay, refreshAfterEdit]) : null;
   const fileContent = fileRequest && fileResult?.request === fileRequest ? fileResult.content : null;

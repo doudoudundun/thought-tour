@@ -12,6 +12,7 @@ import {
   Sparkles,
   X
 } from "lucide-react";
+import { extractStepEditDiff } from "@thought-tour/shared";
 import type {
   CodeGraph,
   FileContentResponse,
@@ -34,6 +35,8 @@ import {
   type SelectionOccurrenceQuery
 } from "../lib/stepPresentation.js";
 import { tokenizeDocumentCached } from "../lib/syntaxHighlight.js";
+import { findMatchesInDiff, type DiffLayout } from "../lib/diffPresentation.js";
+import { ChangeKindTag, DiffCounts, DiffLayoutToggle, UnifiedDiff } from "./UnifiedDiff.js";
 
 export type FileDiscoveryState = ExplorationNodeKind | "active";
 
@@ -109,6 +112,37 @@ function getTextOffsetInElement(
   } catch {
     return null;
   }
+}
+
+function resolveDiffSelection(pane: HTMLElement, range: Range) {
+  const selected: Array<{ number: number; text: string }> = [];
+  const seen = new Set<string>();
+  for (const code of pane.querySelectorAll<HTMLElement>("[data-diff-line] > .code-diff-text")) {
+    if (!range.intersectsNode(code)) continue;
+    const data = code.parentElement?.dataset;
+    if (!data) continue;
+    const number = Number(data.diffSide === "old" || data.diffSign === "-"
+      ? data.diffOldLine
+      : data.diffNewLine);
+    if (!Number.isSafeInteger(number) || number < 1) continue;
+
+    const text = code.textContent ?? "";
+    const start = getTextOffsetInElement(code, range.startContainer, range.startOffset) ?? 0;
+    const end = getTextOffsetInElement(code, range.endContainer, range.endOffset) ?? text.length;
+    if (text && start >= end) continue;
+    const excerpt = text.slice(start, end);
+    const key = `${data.diffLine}:${start}:${end}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    selected.push({ number, text: `${data.diffSign ?? " "}${excerpt}` });
+  }
+  if (!selected.length) return null;
+  const numbers = selected.map((line) => line.number);
+  return {
+    startLine: Math.min(...numbers),
+    endLine: Math.max(...numbers),
+    selectedText: selected.map((line) => line.text).join("\n")
+  };
 }
 
 interface SelectionBoxRect {
@@ -240,6 +274,11 @@ export function CodeViewer({
   const [findMatchCase, setFindMatchCase] = useState(false);
   const [findWholeWord, setFindWholeWord] = useState(false);
   const [findMatchIndex, setFindMatchIndex] = useState(0);
+  const [diffLayout, setDiffLayout] = useState<DiffLayout>("unified");
+  const [viewModeOverride, setViewModeOverride] = useState<{
+    step: string;
+    mode: "source" | "diff";
+  } | null>(null);
   const [findBoxesByLine, setFindBoxesByLine] = useState<Map<number, FindBoxRect[]>>(
     () => new Map()
   );
@@ -250,8 +289,33 @@ export function CodeViewer({
   const symbolTrigger = useRef<HTMLButtonElement>(null);
   const fileTrigger = useRef<HTMLButtonElement>(null);
   const reader = useRef<HTMLDivElement>(null);
+  const diffReader = useRef<HTMLDivElement>(null);
   const anchor = useRef<HTMLDivElement>(null);
   const lastScrolledFile = useRef<FileContentResponse | null>(null);
+
+  const stepEditDiff = useMemo(() => activeStep ? extractStepEditDiff(activeStep) : null, [activeStep]);
+  const isEditStep = activeStep?.actionKind === "edit" || activeStep?.actionKind === "write";
+  const stepKey = JSON.stringify([session?.id, activeStep?.id]);
+  const activeFileDiff = isEditStep && displayedFile
+    ? stepEditDiff?.files.find((file) => file.filePath === displayedFile || file.oldFilePath === displayedFile)
+    : undefined;
+  const hasActiveFileDiff = Boolean(activeFileDiff);
+  const showDiff = hasActiveFileDiff &&
+    (viewModeOverride?.step !== stepKey || viewModeOverride.mode === "diff");
+
+  useEffect(() => {
+    setViewModeOverride((current) => current?.step === stepKey ? current : null);
+  }, [stepKey]);
+
+  useEffect(() => {
+    if (hasActiveFileDiff && pinnedTarget?.preferDiff && pinnedTarget.file === displayedFile) {
+      setViewModeOverride({ step: stepKey, mode: "diff" });
+    }
+  }, [displayedFile, hasActiveFileDiff, pinnedTarget, stepKey]);
+
+  const showCurrentSource = useCallback(() => {
+    setViewModeOverride({ step: stepKey, mode: "source" });
+  }, [stepKey]);
 
   const isViewingStepPrimary = !!displayedFile && displayedFile === activeStep?.primaryFile;
   const isInspectingOtherFile = !!activeStep?.primaryFile && !isViewingStepPrimary;
@@ -291,6 +355,17 @@ export function CodeViewer({
     if (pinnedTarget && pinnedTarget.file === displayedFile) return pinnedTarget;
     return null;
   }, [displayedFile, hoverTarget, pinnedTarget]);
+  const diffTargetLine = activeTermTarget?.line ?? inspectedLine ?? undefined;
+  const diffTargetEndLine = activeTermTarget?.endLine ?? diffTargetLine;
+
+  useEffect(() => {
+    const pane = diffReader.current;
+    const target = pane?.querySelector<HTMLElement>(".is-diff-target");
+    if (!pane || !target) return;
+    const top = pane.scrollTop + target.getBoundingClientRect().top - pane.getBoundingClientRect().top;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    pane.scrollTo({ top: Math.max(0, top - pane.clientHeight * 0.34), behavior: reduced ? "instant" : "smooth" });
+  }, [activeFileDiff, activeTermTarget, diffLayout, diffTargetEndLine, diffTargetLine, showDiff, stepKey]);
 
   const activeHitIndex = useMemo(() => {
     if (!sortedHitLines.length) return -1;
@@ -376,16 +451,14 @@ export function CodeViewer({
     return tokenizeDocumentCached(fileContent.content, fileContent.language);
   }, [fileContent]);
 
-  const findResult = useMemo(
-    () =>
-      findOpen && findQuery
-        ? findAllMatchesInLines(rawFileLines, findQuery, {
-            matchCase: findMatchCase,
-            wholeWord: findWholeWord
-          })
-        : { matches: [], truncated: false },
-    [findMatchCase, findOpen, findQuery, findWholeWord, rawFileLines]
-  );
+  const canFind = showDiff || Boolean(fileContent?.content);
+  const findResult = useMemo(() => {
+    if (!findOpen || !findQuery) return { matches: [], truncated: false };
+    const options = { matchCase: findMatchCase, wholeWord: findWholeWord };
+    return showDiff && activeFileDiff
+      ? findMatchesInDiff(activeFileDiff, findQuery, options)
+      : findAllMatchesInLines(rawFileLines, findQuery, options);
+  }, [activeFileDiff, findMatchCase, findOpen, findQuery, findWholeWord, rawFileLines, showDiff]);
   const findMatches = findResult.matches;
   const findMatchLines = useMemo(
     () => new Set(findMatches.map((match) => match.line)),
@@ -407,14 +480,15 @@ export function CodeViewer({
   );
 
   const openFind = useCallback(() => {
-    if (!fileContent?.content) return;
+    if (!canFind) return;
     let seed: string | null = null;
     const sel = window.getSelection();
-    if (sel && !sel.isCollapsed && sel.rangeCount > 0 && reader.current) {
+    const pane = showDiff ? diffReader.current : reader.current;
+    if (sel && !sel.isCollapsed && sel.rangeCount > 0 && pane) {
       const range = sel.getRangeAt(0);
       if (
-        reader.current.contains(range.startContainer) &&
-        reader.current.contains(range.endContainer)
+        pane.contains(range.startContainer) &&
+        pane.contains(range.endContainer)
       ) {
         const raw = sel.toString();
         if (raw && !/[\r\n]/.test(raw) && raw.trim().length > 0 && raw.length <= 120) {
@@ -426,19 +500,24 @@ export function CodeViewer({
     if (seed !== null) {
       setFindQuery(seed);
     }
-    requestAnimationFrame(() => {
+    findInputRef.current?.focus();
+    findInputRef.current?.select();
+  }, [canFind, showDiff]);
+
+  useLayoutEffect(() => {
+    if (findOpen && canFind) {
       findInputRef.current?.focus();
       findInputRef.current?.select();
-    });
-  }, [fileContent?.content]);
+    }
+  }, [canFind, findOpen]);
 
   const closeFind = useCallback(() => {
     setFindOpen(false);
-    reader.current?.focus({ preventScroll: true });
-  }, []);
+    (showDiff ? diffReader.current : reader.current)?.focus({ preventScroll: true });
+  }, [showDiff]);
 
   useEffect(() => {
-    if (!findOpen || !findMatches.length) {
+    if (showDiff || !findOpen || !findMatches.length) {
       setFindMatchIndex(0);
       return;
     }
@@ -448,27 +527,28 @@ export function CodeViewer({
       : anchorLine ?? 1;
     const nearestIdx = findMatches.findIndex((match) => match.line >= topVisibleLine);
     setFindMatchIndex(nearestIdx >= 0 ? nearestIdx : 0);
-  }, [displayedFile, fileContent, findMatchCase, findMatches, findOpen, findQuery, findWholeWord]);
+  }, [displayedFile, fileContent, findMatches, findOpen, showDiff]);
 
   useEffect(() => {
     function onGlobalKeyDown(event: KeyboardEvent) {
-      if (event.isComposing) return;
+      if (event.isComposing || event.defaultPrevented) return;
+      const activeEl = document.activeElement;
+      const externalDialog =
+        activeEl instanceof HTMLElement ? activeEl.closest('dialog, [role="dialog"]') : null;
+      if (externalDialog && !viewerRef.current?.contains(externalDialog)) return;
       if (
         (event.ctrlKey || event.metaKey) &&
         !event.altKey &&
         !event.shiftKey &&
         event.key.toLowerCase() === "f"
       ) {
-        if (!fileContent?.content) return;
-        const activeEl = document.activeElement;
-        const externalDialog =
-          activeEl instanceof HTMLElement ? activeEl.closest('[role="dialog"]') : null;
-        if (externalDialog && !viewerRef.current?.contains(externalDialog)) return;
+        if (!canFind) return;
         event.preventDefault();
         openFind();
         return;
       }
-      if (findOpen && event.key === "F3") {
+      if (findOpen && canFind && (event.key === "F3" ||
+        (event.key === "Enter" && diffReader.current === event.target))) {
         event.preventDefault();
         stepFindMatch(event.shiftKey ? -1 : 1);
         return;
@@ -487,7 +567,7 @@ export function CodeViewer({
     }
     window.addEventListener("keydown", onGlobalKeyDown);
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
-  }, [closeFind, fileContent?.content, findOpen, openFind, pickerOpen, stepFindMatch, symbolOpen]);
+  }, [canFind, closeFind, findOpen, openFind, pickerOpen, stepFindMatch, symbolOpen]);
 
   const fileSymbols = useMemo(() => {
     if (!graph || !displayedFile) return [];
@@ -506,15 +586,32 @@ export function CodeViewer({
   const isVirtualized = tokenizedLines.length > VIRTUAL_THRESHOLD;
 
   useEffect(() => {
-    if (!findOpen || !activeFindMatch || !reader.current) return;
-    const pane = reader.current;
+    if (!findOpen || !activeFindMatch) return;
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const behavior = reduced ? "instant" : "smooth";
+    if (showDiff) {
+      const pane = diffReader.current;
+      const match = pane?.querySelector<HTMLElement>(".code-diff-find-match.is-active");
+      if (!pane || !match) return;
+      const viewport = pane.getBoundingClientRect();
+      const rect = match.getBoundingClientRect();
+      const horizontalJump = rect.left < viewport.left || rect.right > viewport.right;
+      pane.scrollTo({
+        top: Math.max(0, pane.scrollTop + rect.top - viewport.top - pane.clientHeight * 0.36),
+        left: horizontalJump ? Math.max(0, pane.scrollLeft + rect.left - viewport.left - 24) : pane.scrollLeft,
+        behavior
+      });
+      return;
+    }
+
+    const pane = reader.current;
+    if (!pane) return;
     if (isVirtualized) {
       const targetTop = Math.max(
         0,
         CODE_TOP_PAD + (activeFindMatch.line - 1) * LINE_HEIGHT - pane.clientHeight * 0.36
       );
-      pane.scrollTo({ top: targetTop, behavior: reduced ? "instant" : "smooth" });
+      pane.scrollTo({ top: targetTop, behavior });
       setScrollState((prev) => ({ ...prev, scrollTop: targetTop }));
       return;
     }
@@ -526,9 +623,9 @@ export function CodeViewer({
       pane.scrollTop;
     pane.scrollTo({
       top: Math.max(0, top - pane.clientHeight * 0.36),
-      behavior: reduced ? "instant" : "smooth"
+      behavior
     });
-  }, [activeFindMatch?.end, activeFindMatch?.line, activeFindMatch?.start, findOpen, isVirtualized]);
+  }, [activeFindMatch, diffLayout, findOpen, isVirtualized, showDiff]);
   const visibleStart = isVirtualized
     ? Math.max(0, Math.floor(Math.max(0, scrollState.scrollTop - CODE_TOP_PAD) / LINE_HEIGHT) - VIRTUAL_OVERSCAN)
     : 0;
@@ -568,9 +665,12 @@ export function CodeViewer({
 
   useEffect(() => {
     setSymbolOpen(false);
+  }, [displayedFile, activeStep?.id]);
+
+  useEffect(() => {
     setSelectionPrompt(null);
     setSelectionOccurrence(null);
-  }, [displayedFile, activeStep?.id]);
+  }, [displayedFile, activeStep?.id, showDiff, diffLayout]);
 
   useEffect(() => {
     const pane = reader.current;
@@ -581,7 +681,7 @@ export function CodeViewer({
     });
     observer.observe(pane);
     return () => observer.disconnect();
-  }, [fileContent, tokenizedLines.length]);
+  }, [fileContent, showDiff, tokenizedLines.length]);
 
   useEffect(() => {
     if (!fileContent || !reader.current) return;
@@ -617,7 +717,7 @@ export function CodeViewer({
       top: Math.max(0, top - pane.clientHeight * 0.34),
       behavior: reduced ? "instant" : "smooth"
     });
-  }, [fileContent, anchorLine, activeStep?.id, isVirtualized]);
+  }, [fileContent, anchorLine, activeStep?.id, isVirtualized, showDiff]);
 
   useEffect(() => {
     if (!activeTermTarget || !fileContent || !reader.current) return;
@@ -649,7 +749,8 @@ export function CodeViewer({
     activeTermTarget?.line,
     activeTermTarget?.term,
     fileContent,
-    isVirtualized
+    isVirtualized,
+    showDiff
   ]);
 
   useEffect(() => {
@@ -662,9 +763,10 @@ export function CodeViewer({
         return;
       }
       const range = sel.getRangeAt(0);
+      const pane = showDiff ? diffReader.current : reader.current;
       if (
-        !reader.current?.contains(range.startContainer) ||
-        !reader.current?.contains(range.endContainer)
+        !pane?.contains(range.startContainer) ||
+        !pane.contains(range.endContainer)
       ) {
         setSelectionPrompt(null);
         setSelectionOccurrence(null);
@@ -682,73 +784,42 @@ export function CodeViewer({
       document.removeEventListener("selectionchange", onDocSelectionChange);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [selectionOccurrence, selectionPrompt]);
+  }, [selectionOccurrence, selectionPrompt, showDiff]);
 
   const inspectSelection = useCallback(() => {
-    if (!displayedFile || !reader.current || !viewerRef.current) return;
+    const pane = showDiff ? diffReader.current : reader.current;
+    if (!displayedFile || !pane || !viewerRef.current) return;
     const sel = window.getSelection();
-    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
-      setSelectionPrompt(null);
-      setSelectionOccurrence(null);
-      return;
-    }
-    const rawSelectedText = sel.toString();
-    const selectedText = rawSelectedText.trim();
-    if (!selectedText) {
-      setSelectionPrompt(null);
-      setSelectionOccurrence(null);
-      return;
-    }
-    const range = sel.getRangeAt(0);
-    if (
-      !reader.current.contains(range.startContainer) ||
-      !reader.current.contains(range.endContainer)
-    ) {
-      setSelectionPrompt(null);
-      setSelectionOccurrence(null);
-      return;
-    }
-    const lineA = findLineNumber(range.startContainer);
-    const lineB = findLineNumber(range.endContainer);
-    if (!lineA || !lineB) {
+    const range = sel && !sel.isCollapsed && sel.rangeCount ? sel.getRangeAt(0) : null;
+    const rawSelectedText = sel?.toString() ?? "";
+    if (!range || !rawSelectedText.trim() ||
+      !pane.contains(range.startContainer) || !pane.contains(range.endContainer)) {
       setSelectionPrompt(null);
       setSelectionOccurrence(null);
       return;
     }
 
-    if (lineA === lineB) {
-      const lineEl = reader.current.querySelector<HTMLElement>(`[data-line="${lineA}"]`);
-      const srcEl = lineEl?.querySelector<HTMLElement>(".code-src") ?? null;
-      if (srcEl) {
-        const offA = getTextOffsetInElement(srcEl, range.startContainer, range.startOffset);
-        const offB = getTextOffsetInElement(srcEl, range.endContainer, range.endOffset);
-        if (offA !== null && offB !== null) {
-          const lineText = srcEl.textContent ?? "";
-          setSelectionOccurrence(
-            buildSelectionOccurrenceQuery(
-              rawSelectedText,
-              lineText,
-              lineA,
-              Math.min(offA, offB),
-              Math.max(offA, offB)
-            )
-          );
-        } else {
-          setSelectionOccurrence(null);
-        }
-      } else {
-        setSelectionOccurrence(null);
+    let occurrence: SelectionOccurrenceQuery | null = null;
+    const lineA = showDiff ? null : findLineNumber(range.startContainer);
+    const lineB = showDiff ? null : findLineNumber(range.endContainer);
+    if (lineA && lineA === lineB) {
+      const source = pane.querySelector<HTMLElement>(`[data-line="${lineA}"] .code-src`);
+      const start = source && getTextOffsetInElement(source, range.startContainer, range.startOffset);
+      const end = source && getTextOffsetInElement(source, range.endContainer, range.endOffset);
+      if (source && start !== null && end !== null) {
+        occurrence = buildSelectionOccurrenceQuery(rawSelectedText, source.textContent ?? "", lineA, start, end);
       }
-    } else {
-      setSelectionOccurrence(null);
     }
+    setSelectionOccurrence(occurrence);
 
-    if (!onAskSelection && !onSendToNarrator) {
+    const selected = showDiff
+      ? resolveDiffSelection(pane, range)
+      : lineA && lineB ? { startLine: lineA, endLine: lineB, selectedText: rawSelectedText.trim() } : null;
+
+    if (!selected || (!onAskSelection && !onSendToNarrator)) {
       setSelectionPrompt(null);
       return;
     }
-    const startLine = Math.min(lineA, lineB);
-    const endLine = Math.max(lineA, lineB);
     const rect = range.getBoundingClientRect();
     const hostRect = viewerRef.current.getBoundingClientRect();
     const midX = (rect.left + rect.right) / 2 - hostRect.left;
@@ -758,12 +829,12 @@ export function CodeViewer({
       aboveTop >= 52
         ? aboveTop
         : Math.min(hostRect.height - 44, rect.bottom - hostRect.top + 8);
-    setSelectionPrompt({ startLine, endLine, selectedText, top, left });
-  }, [displayedFile, onAskSelection, onSendToNarrator]);
+    setSelectionPrompt({ ...selected, top, left });
+  }, [displayedFile, onAskSelection, onSendToNarrator, showDiff]);
 
   const findIntervalsByLine = useMemo(() => {
     const map = new Map<number, Array<HighlightInterval & { active: boolean }>>();
-    if (!findOpen || !findMatches.length || !renderedLines.length) return map;
+    if (showDiff || !findOpen || !findMatches.length || !renderedLines.length) return map;
     const minLine = visibleStart + 1;
     const maxLine = visibleEnd;
     const hoverStart = activeTermTarget?.line;
@@ -803,7 +874,7 @@ export function CodeViewer({
       else map.set(match.line, [entry]);
     }
     return map;
-  }, [activeFindMatch, activeTermTarget, findMatches, findOpen, renderedLines, visibleEnd, visibleStart]);
+  }, [activeFindMatch, activeTermTarget, findMatches, findOpen, renderedLines, showDiff, visibleEnd, visibleStart]);
 
   const selectionIntervalsByLine = useMemo(() => {
     const map = new Map<number, HighlightInterval[]>();
@@ -974,7 +1045,7 @@ export function CodeViewer({
   }
 
   return (
-    <section className="code-viewer" ref={viewerRef} aria-label="代码文件查看器">
+    <section className={`code-viewer${activeFileDiff ? " has-diff" : ""}`} ref={viewerRef} aria-label="代码文件查看器">
       <div className="pane-header code-viewer-header">
         <div className="file-picker" ref={picker}>
           <button
@@ -1065,7 +1136,15 @@ export function CodeViewer({
         </div>
 
         <div className="code-viewer-actions">
-          {isWideFocus && quickBridgeBookmark && displayedFile && (
+          {activeFileDiff && (
+            <div className="code-diff-mode" role="group" aria-label="源码与改动视图">
+              <button type="button" aria-pressed={showDiff} onClick={() => setViewModeOverride({ step: stepKey, mode: "diff" })}>
+                本步改动 (+{activeFileDiff.additions} / -{activeFileDiff.deletions})
+              </button>
+              <button type="button" aria-pressed={!showDiff} onClick={showCurrentSource}>当前源码</button>
+            </div>
+          )}
+          {!showDiff && isWideFocus && quickBridgeBookmark && displayedFile && (
             <button
               type="button"
               className="code-bridge-quick"
@@ -1087,13 +1166,13 @@ export function CodeViewer({
               工具结果
             </button>
           )}
-          {targetRange && (
+          {!showDiff && targetRange && (
             <span className="code-range-badge" title="当前焦点行区间">
               L{targetRange.startLine}
               {targetRange.endLine > targetRange.startLine ? `–${targetRange.endLine}` : ""}
             </span>
           )}
-          {(targetRange || hitLines.size > 0) && (
+          {!showDiff && (targetRange || hitLines.size > 0) && (
             <div className="focus-switch" role="group" aria-label="代码显示模式">
               <button type="button" aria-pressed={focusMode} onClick={() => setFocusMode(true)}>
                 聚焦
@@ -1103,7 +1182,7 @@ export function CodeViewer({
               </button>
             </div>
           )}
-          {fileContent?.content && (
+          {canFind && (
             <button
               type="button"
               className={`code-tool-toggle code-find-trigger${findOpen ? " active" : ""}`}
@@ -1207,15 +1286,15 @@ export function CodeViewer({
         </div>
       </div>
 
-      {findOpen && fileContent?.content && (
-        <div className="code-find-bar" role="search" aria-label="文件内查找">
+      {findOpen && canFind && (
+        <div className="code-find-bar" role="search" aria-label={showDiff ? "差异内查找" : "文件内查找"}>
           <div className="code-find-input-wrap">
             <Search size={13} className="code-find-icon" aria-hidden="true" />
             <input
               ref={findInputRef}
               type="text"
               className="code-find-input input-mono"
-              placeholder="在当前文件中查找… (Enter 下一个)"
+              placeholder={showDiff ? "在本步差异中查找…" : "在当前文件中查找… (Enter 下一个)"}
               aria-label="查找关键词"
               value={findQuery}
               onChange={(event) => setFindQuery(event.target.value)}
@@ -1364,7 +1443,53 @@ export function CodeViewer({
         </div>
       )}
 
-      {loadingFile ? (
+      {showDiff && activeFileDiff ? (
+        <>
+          <div className="code-diff-banner">
+            <ChangeKindTag kind={activeFileDiff.changeKind} />
+            <DiffCounts additions={activeFileDiff.additions} deletions={activeFileDiff.deletions} />
+            <span>{activeFileDiff.hunks.length} 个改动片段</span>
+            {activeFileDiff.truncated && <span className="code-diff-truncated">仅展示部分改动</span>}
+            <DiffLayoutToggle layout={diffLayout} onChange={setDiffLayout} />
+            {stepEditDiff && stepEditDiff.files.length > 1 && (
+              <div className="code-diff-files" role="group" aria-label="本步改动的文件">
+                {stepEditDiff.files.map((file) => (
+                  <button
+                    key={file.filePath}
+                    type="button"
+                    title={file.filePath}
+                    aria-label={file.filePath}
+                    aria-pressed={file === activeFileDiff}
+                    onClick={() => onSelectFile(file.filePath)}
+                  >
+                    {basename(file.filePath)}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          <div
+            key={JSON.stringify([stepKey, activeFileDiff.filePath])}
+            className="code-diff-scroll"
+            ref={diffReader}
+            tabIndex={0}
+            aria-label="本步改动"
+            onMouseUp={inspectSelection}
+            onDoubleClick={inspectSelection}
+            onKeyUp={inspectSelection}
+            onScroll={() => setSelectionPrompt(null)}
+          >
+            <UnifiedDiff
+              file={activeFileDiff}
+              targetLine={diffTargetLine}
+              targetEndLine={diffTargetEndLine}
+              layout={diffLayout}
+              matches={findMatches}
+              activeMatch={activeFindMatch}
+            />
+          </div>
+        </>
+      ) : loadingFile ? (
         <div className="code-placeholder" role="status">
           正在读取源码…
         </div>
@@ -1585,7 +1710,7 @@ export function CodeViewer({
             >
               <Sparkles size={12} />
               <span>
-                问拆解助手 L{selectionPrompt.startLine}
+                {showDiff ? "追问选区" : "问拆解助手"} L{selectionPrompt.startLine}
                 {selectionPrompt.endLine > selectionPrompt.startLine
                   ? `–${selectionPrompt.endLine}`
                   : ""}
@@ -1611,7 +1736,7 @@ export function CodeViewer({
             >
               <Paperclip size={12} />
               <span>
-                放入拆解 L{selectionPrompt.startLine}
+                {showDiff ? "发送到拆解" : "放入拆解"} L{selectionPrompt.startLine}
                 {selectionPrompt.endLine > selectionPrompt.startLine
                   ? `–${selectionPrompt.endLine}`
                   : ""}

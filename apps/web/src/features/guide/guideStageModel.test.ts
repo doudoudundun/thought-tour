@@ -4,6 +4,7 @@ import {
   buildStageModel,
   detectStageBottleneck,
   formatStageDuration,
+  getStepListBadge,
   MAX_SCRUBBER_BUCKETS,
   matchesStepFilter
 } from "./guideStageModel.js";
@@ -85,6 +86,37 @@ describe("Guide stage model helpers", () => {
     expect(matchesStepFilter(readStep, 0, "pivots", "", pivotSet)).toBe(false);
     expect(matchesStepFilter(editStep, 2, "edits", "app.ts", pivotSet)).toBe(true);
     expect(matchesStepFilter(pivotStep, 1, "edits", "", pivotSet)).toBe(false);
+  });
+
+  it("shows the failed check, edits and writes, then the passing check with their badges", () => {
+    const failed = makeStep(0, {
+      actionKind: "bash",
+      commandVerification: { status: "failed", kind: "test", command: "pnpm test", summary: "断言失败" }
+    });
+    const edit = makeStep(1, {
+      actionKind: "edit",
+      toolOutputPreview: "@@ -1 +1,2 @@\n-return 0;\n+const count = 1;\n+return count;"
+    });
+    const write = makeStep(2, { actionKind: "write" });
+    const passed = makeStep(3, {
+      actionKind: "bash",
+      commandVerification: { status: "passed", kind: "typecheck", command: "pnpm typecheck", summary: "类型检查通过" }
+    });
+    const neutral = makeStep(4, {
+      actionKind: "bash",
+      commandVerification: { status: "neutral", kind: "command", command: "ls", summary: "已执行" }
+    });
+    const read = makeStep(5, { phase: "edit" });
+    const visible = [failed, edit, write, passed, neutral, read]
+      .filter((step) => matchesStepFilter(step, step.index, "changes", "", new Set()));
+
+    expect(visible).toEqual([failed, edit, write, passed]);
+    expect(getStepListBadge(failed)).toEqual({ kind: "bash", status: "failed", symbol: "✕" });
+    expect(getStepListBadge(edit)).toEqual({ kind: "edit", additions: 2, deletions: 1 });
+    expect(getStepListBadge(passed)).toEqual({ kind: "bash", status: "passed", symbol: "✓" });
+    expect(getStepListBadge(neutral)).toBeNull();
+    expect(matchesStepFilter(edit, 1, "changes", "missing", new Set())).toBe(false);
+    expect(matchesStepFilter(read, 5, "edits", "", new Set())).toBe(true);
   });
 
   it("computes stage duration and detects repeat-edit vs repeat-verify bottlenecks", () => {

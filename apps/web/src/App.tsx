@@ -1,8 +1,9 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
-import type { ChatAttachment, ChatChannel, SessionPhase } from "@thought-tour/shared";
+import { aggregateSessionChanges, type ChatAttachment, type ChatChannel, type SessionPhase } from "@thought-tour/shared";
 import { useWorkbench, type ActorRunMode } from "./hooks/useWorkbench.js";
 import { TopBar } from "./components/TopBar.js";
+import { ChangesOverviewModal } from "./components/ChangesOverviewModal.js";
 import { CodeGraphView } from "./components/CodeGraphView.js";
 import { ForkSessionModal } from "./components/ForkSessionModal.js";
 import { FolderBrowserModal } from "./components/FolderBrowserModal.js";
@@ -55,6 +56,8 @@ export function App() {
   }, []);
 
   const wb = useWorkbench();
+  const sessionSteps = wb.session?.steps;
+  const changesSummary = useMemo(() => sessionSteps ? aggregateSessionChanges(sessionSteps) : null, [sessionSteps]);
   const [theme, setTheme] = useState<"dark" | "light">(embedParams.initialTheme);
   const [runMode, setRunMode] = useState<ActorRunMode>("auto");
   const [actorMaxSteps, setActorMaxSteps] = useState<number>(loadActorMaxSteps);
@@ -71,6 +74,7 @@ export function App() {
   const [hoverTarget, setHoverTarget] = useState<CodeHoverTarget | null>(null);
   const [pinnedTarget, setPinnedTarget] = useState<CodeHoverTarget | null>(null);
   const [forkDraft, setForkDraft] = useState<{ stepIndex: number; defaultGuidance?: string } | null>(null);
+  const [changesOverviewOpen, setChangesOverviewOpen] = useState(false);
   const [folderBrowser, setFolderBrowser] = useState<{ initialDir?: string; notice?: string } | null>(null);
   const codePaneRef = useRef<HTMLDivElement | null>(null);
   const onPaneDockedRef = useRef<(pane: WorkbenchPaneId) => void>(() => {});
@@ -115,6 +119,7 @@ export function App() {
     setGuidePopover("none");
     setPinBlast(false);
     setForkDraft(null);
+    setChangesOverviewOpen(false);
   }, [wb.session?.id]);
 
   const intentVisible = intentDocked || overlays.activeDrawer === "intent";
@@ -413,6 +418,11 @@ export function App() {
     setGuidePopover("none");
     setForkDraft({ stepIndex, defaultGuidance });
   }, []);
+
+  const revealChangesCodePane = () => {
+    layoutCtrl.ensurePaneDocked("code");
+    if (layoutCtrl.maximizedPane && layoutCtrl.maximizedPane !== "code") layoutCtrl.clearMaximized();
+  };
 
   const hasToolResult = Boolean(
     wb.activeStep &&
@@ -730,6 +740,8 @@ export function App() {
         graph={wb.graph}
         workspaceFileCount={wb.workspaceFiles.length}
         session={wb.session}
+        changesSummary={changesSummary}
+        onOpenChangesOverview={() => setChangesOverviewOpen(true)}
         clients={wb.clients}
         scanning={wb.scanning}
         pickingRepo={wb.pickingRepo}
@@ -825,6 +837,23 @@ export function App() {
         onAfterHandoff={() => openChat("actor")}
         onClose={overlays.closeDrawer}
       />
+
+      {changesOverviewOpen && changesSummary && wb.session && (
+        <ChangesOverviewModal
+          key={wb.session.id}
+          sessionId={wb.session.id}
+          summary={changesSummary}
+          onClose={() => setChangesOverviewOpen(false)}
+          onSelectStep={(index, file) => {
+            revealChangesCodePane();
+            void wb.selectStep(index, file);
+          }}
+          onInspectFile={(file) => {
+            revealChangesCodePane();
+            handleInspectFile(file);
+          }}
+        />
+      )}
 
       {forkDraft && wb.session && (
         <ForkSessionModal

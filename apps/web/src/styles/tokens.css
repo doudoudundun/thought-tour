@@ -44,6 +44,14 @@
   --emerald-soft: rgba(52, 211, 153, 0.13);
   --rose: #fb7185;
   --rose-soft: rgba(251, 113, 133, 0.13);
+  --diff-add-fg: #79dfa8;
+  --diff-del-fg: #ffa2ac;
+  --diff-add-bg: rgba(52, 211, 153, 0.11);
+  --diff-del-bg: rgba(251, 113, 133, 0.12);
+  --diff-context-bg: rgba(255, 255, 255, 0.016);
+  --diff-empty-bg: rgba(255, 255, 255, 0.047);
+  --diff-word-add-bg: rgba(52, 211, 153, 0.26);
+  --diff-word-del-bg: rgba(251, 113, 133, 0.28);
   --violet: #a78bfa;
 
   --guide-card-bg: #181d20;
@@ -135,6 +143,14 @@
   --emerald-soft: rgba(5, 150, 105, 0.1);
   --rose: #e11d48;
   --rose-soft: rgba(225, 29, 72, 0.1);
+  --diff-add-fg: #14633e;
+  --diff-del-fg: #a52942;
+  --diff-add-bg: #e9f6ed;
+  --diff-del-bg: #fceef0;
+  --diff-context-bg: rgba(15, 23, 42, 0.022);
+  --diff-empty-bg: rgba(15, 23, 42, 0.055);
+  --diff-word-add-bg: #c0e8cc;
+  --diff-word-del-bg: #f8cbd2;
   --violet: #7c3aed;
 
   --guide-card-bg: #f8faf8;

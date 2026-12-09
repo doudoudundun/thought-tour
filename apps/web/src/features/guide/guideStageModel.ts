@@ -1,9 +1,34 @@
-import type { SessionPhase, TourSession, TourStep } from "@thought-tour/shared";
+import {
+  extractStepEditDiff,
+  resolveStepCommandVerification,
+  type SessionPhase,
+  type TourSession,
+  type TourStep
+} from "@thought-tour/shared";
 
 export const MAX_SCRUBBER_BUCKETS = 80;
 export const STEP_RENDER_BATCH = 60;
 
-export type StepFilterKind = "all" | "pivots" | "edits";
+export type StepFilterKind = "all" | "pivots" | "changes" | "edits";
+
+type StepListBadge =
+  | { kind: "edit"; additions: number; deletions: number }
+  | { kind: "bash"; status: "passed" | "failed"; symbol: "✓" | "✕" };
+
+function isEditAction(step: TourStep): boolean {
+  return step.actionKind === "edit" || step.actionKind === "write";
+}
+
+export function getStepListBadge(step: TourStep): StepListBadge | null {
+  if (isEditAction(step)) {
+    const diff = extractStepEditDiff(step);
+    return diff ? { kind: "edit", additions: diff.totalAdditions, deletions: diff.totalDeletions } : null;
+  }
+  if (step.actionKind !== "bash") return null;
+  const status = resolveStepCommandVerification(step)?.status;
+  if (status !== "passed" && status !== "failed") return null;
+  return { kind: "bash", status, symbol: status === "passed" ? "✓" : "✕" };
+}
 
 export interface ScrubberItem {
   id: string;
@@ -157,14 +182,9 @@ export function matchesStepFilter(
   pivotSet: ReadonlySet<number>
 ): boolean {
   if (filter === "pivots" && !pivotSet.has(idx)) return false;
-  if (
-    filter === "edits" &&
-    step.phase !== "edit" &&
-    step.actionKind !== "edit" &&
-    step.actionKind !== "write"
-  ) {
-    return false;
-  }
+  const edit = isEditAction(step);
+  if (filter === "edits" && step.phase !== "edit" && !edit) return false;
+  if (filter === "changes" && !edit && getStepListBadge(step)?.kind !== "bash") return false;
   if (!normalizedQuery) return true;
   const haystack = [
     cleanStepTitle(step),
