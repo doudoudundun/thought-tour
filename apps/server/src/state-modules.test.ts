@@ -1,11 +1,14 @@
+import { execFile } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import {
+  buildStepEditDiffFromFileEdits,
   buildSessionOtelTrace,
   estimateCallCostUsd,
   validateOtelTracePayload,
@@ -664,6 +667,23 @@ rl.on("line", (line) => {
     send({
       jsonrpc: "2.0",
       method: "session/update",
+      params: { sessionId: "acp-s1", update: {
+        sessionUpdate: "tool_call", toolCallId: "edit-1", title: "Edit src/entry.ts", kind: "edit", status: "completed",
+        content: [{ type: "diff", path: "src/entry.ts", oldText: "export const entry = 'before';", newText: "export const entry = 'ok';" }]
+      } }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "acp-s1", update: {
+        sessionUpdate: "tool_call", toolCallId: "test-1", title: "Run tests", kind: "execute", status: "failed",
+        rawInput: { command: "pnpm vitest run" },
+        rawOutput: { exitCode: 1, output: "FAIL src/entry.test.ts\\n ❯ src/entry.test.ts:7:2" }
+      } }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
       params: { sessionId: "acp-s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ACP reply from src/entry.ts." } } }
     });
     send({
@@ -791,6 +811,14 @@ rl.on("line", (line) => {
       expect(completed?.sourceKind).toBe("acp-agent");
       expect(completed?.status).toBe("completed");
       expect(completed?.steps.some((s) => s.primaryFile === "src/entry.ts" && s.rawReasoning.includes("ACP thinking"))).toBe(true);
+      const edit = completed!.steps.find((step) => step.actionKind === "edit")!;
+      const command = completed!.steps.find((step) => step.actionKind === "bash")!;
+      expect(edit.editDiff).toMatchObject({ files: [{ filePath: "src/entry.ts", additions: 1, deletions: 1 }] });
+      expect(command.commandVerification).toMatchObject({ kind: "test", status: "failed", exitCode: 1,
+        failureLocations: [{ file: "src/entry.test.ts", line: 7, column: 2 }] });
+      const narrativeContext = { session: completed!, graph: srv.state.graph, language: "zh" as const };
+      expect(buildNarratorInput({ ...narrativeContext, step: edit }).editDiff).toEqual(edit.editDiff);
+      expect(buildNarratorInput({ ...narrativeContext, step: command }).commandVerification).toEqual(command.commandVerification);
 
       const chatRes = await fetch(srv.url + "/api/chat/narrator", {
         method: "POST",
@@ -805,6 +833,224 @@ rl.on("line", (line) => {
       await srv.close();
     }
   });
+
+  it("backfills redacted edit and command details when reading and reopening a legacy saved session", async () => {
+    const root = await mkdtemp(join(import.meta.dirname, ".state-legacy-diff-"));
+    tempRoots.push(root);
+    const repoRoot = join(root, "repo");
+    const sessionsDir = join(root, "sessions");
+    const secret = "synthetic-legacy-api-key";
+    await mkdir(join(repoRoot, "src"), { recursive: true });
+    await mkdir(sessionsDir);
+    await writeFile(join(repoRoot, "src/a.ts"), [
+      "// module", "export const first = 1;", "// changed setting", `export const token = "${secret}";`
+    ].join("\n"));
+    const legacy: TourSession = {
+      id: "legacy-diff-session",
+      title: "修复配置后运行测试",
+      task: "修复配置后运行测试",
+      status: "completed",
+      sourceKind: "open-cot-api",
+      repoRoot,
+      activeStepIndex: 0,
+      liveFollow: false,
+      createdAt: "2026-12-08T00:00:00Z",
+      updatedAt: "2026-12-08T00:00:00Z",
+      actorMessages: [{
+        id: "actor-legacy", channel: "actor", role: "user", content: "读取附件并检查配置", timestamp: "2026-12-08T00:00:00Z",
+        attachments: [{ kind: "image", id: "legacy-image", name: "legacy.png", mimeType: "image/png", size: 300_000,
+          dataUrl: "data:image/png;base64," + "a".repeat(270_000) }]
+      }],
+      steps: [
+        makeStep({
+          actionKind: "edit", phase: "edit", toolName: "Edit", toolSummary: "Edit src/a.ts",
+          toolArgs: { file_path: "src/a.ts", old_string: 'export const token = "";', new_string: `export const token = "${secret}";` }
+        }),
+        makeStep({
+          id: "step-1", index: 1, actionKind: "bash", phase: "command", toolName: "Bash", toolSummary: "Bash pnpm vitest run",
+          targetFiles: [], primaryFile: undefined,
+          toolArgs: { command: "pnpm vitest run" },
+          toolOutputPreview: `FAIL src/a.test.ts\n ❯ src/a.test.ts:9:2 - ${secret}\nCommand exited with code 1`
+        })
+      ]
+    };
+    const legacyPath = join(sessionsDir, legacy.id + ".json");
+    await writeFile(legacyPath, JSON.stringify(legacy));
+    const srv = await startServer({ port: 0, configPath: join(root, "config.json"), dshHome: join(root, "dsh"), sessionsDir });
+    const { state } = srv;
+    try {
+      await state.update({ actor: { source: "manual", apiKey: secret }, narrator: { enabled: false } });
+      const snapshot = await state.loadSessionSnapshot(legacy.id);
+      const { session, graph } = await state.loadSavedSession(legacy.id, { sync: false });
+      const [edit, command] = session.steps;
+      expect(snapshot?.steps[0].editDiff).toEqual(edit.editDiff);
+      expect(snapshot?.steps[1].commandVerification).toEqual(command.commandVerification);
+      expect(edit.editDiff?.files[0]?.hunks[0]?.lines).toContainEqual({
+        kind: "add", newLine: 4, text: 'export const token = "[redacted]";'
+      });
+      expect(command.commandVerification).toMatchObject({ kind: "test", status: "failed", exitCode: 1,
+        failureLocations: [{ file: "src/a.test.ts", line: 9, column: 2, message: "[redacted]" }] });
+      expect(buildNarratorInput({ session, graph, step: edit, language: "zh" }).editDiff).toEqual(edit.editDiff);
+      expect(buildNarratorInput({ session, graph, step: command, language: "zh" }).commandVerification).toEqual(command.commandVerification);
+      const audit = await fetch(srv.url + "/api/session/audit");
+      expect(audit.status).toBe(200);
+      const auditReport = await audit.json();
+      expect(auditReport, JSON.stringify(auditReport)).toMatchObject({
+        stepCount: legacy.steps.length, audit: { passed: true, highCount: 0 }
+      });
+      await state.listSavedSessions();
+      const diskText = await readFile(legacyPath, "utf8");
+      expect(diskText).not.toContain(secret);
+      const persisted = JSON.parse(diskText) as TourSession;
+      expect(persisted.steps[0].editDiff).toEqual(edit.editDiff);
+      expect(persisted.steps[1].commandVerification).toEqual(command.commandVerification);
+      expect(persisted.actorMessages?.[0]?.attachments?.[0]).toMatchObject({ id: "legacy-image", truncated: true });
+      expect(persisted.actorMessages?.[0]?.attachments?.[0]).not.toHaveProperty("dataUrl");
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("returns the session's net Git changes, including new files, without exposing secrets or escaped paths", async () => {
+    const root = await mkdtemp(join(tmpdir(), "thought-tour-net-diff-"));
+    tempRoots.push(root);
+    const repo = join(root, "repo");
+    const filePath = "src/with space.ts";
+    const newPath = "src/[new].ts";
+    const baseline = "export const value = 0;\n-- counter;\n";
+    const intermediate = "export const value = 1;\n-- counter;\n";
+    const secret = "synthetic-net-diff-fixture-key";
+    const final = `export const value = "${secret}";\n++ counter;\n`;
+    await mkdir(join(repo, "src"), { recursive: true });
+    const git = (...args: string[]) => promisify(execFile)("git", args, { cwd: repo, windowsHide: true });
+    await git("init", "-q");
+    await writeFile(join(repo, filePath), baseline);
+    await writeFile(join(repo, ".env"), "BASELINE=hidden\n");
+    await writeFile(join(repo, "unrelated.ts"), "export const unrelated = 0;\n");
+    await git("add", "--", filePath, ".env", "unrelated.ts");
+    await git("-c", "user.name=ThoughtTour", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "baseline");
+    await writeFile(join(repo, filePath), intermediate);
+    await git("add", "--", filePath);
+    await writeFile(join(repo, filePath), final);
+    await writeFile(join(repo, newPath), `export const fresh = "${secret}";\n`);
+    await writeFile(join(repo, "unrelated.ts"), "export const unrelated = 1;\n");
+    await writeFile(join(repo, ".env"), "EXCLUDED=secret-file-content\n");
+    const outside = join(root, "outside");
+    await mkdir(outside);
+    await writeFile(join(outside, "outside.ts"), "export const escaped = true;\n");
+    await symlink(outside, join(repo, "escape"), "junction");
+
+    const srv = await startServer({ port: 0, configPath: join(root, "config.json"), dshHome: join(root, "dsh"), sessionsDir: join(root, "sessions") });
+    const url = srv.url + "/api/session/net-diff";
+    try {
+      expect((await fetch(url)).status).toBe(404);
+      const { state } = srv;
+      await state.update({ actor: { source: "manual", apiKey: secret }, narrator: { enabled: false } });
+      const session = await state.ensureIdleSession(repo);
+      expect(await (await fetch(url)).json()).toEqual({
+        sessionId: session.id, available: true, source: "git-head", diff: null, editedFiles: []
+      });
+      const inputs = [
+        makeStep({ id: "stage-edit", phase: "edit", actionKind: "edit", targetFiles: [filePath], primaryFile: filePath,
+          editDiff: buildStepEditDiffFromFileEdits([{ filePath, oldText: baseline, newText: intermediate }]) ?? undefined }),
+        makeStep({ id: "worktree-edit", phase: "edit", actionKind: "edit", targetFiles: [filePath], primaryFile: filePath,
+          editDiff: buildStepEditDiffFromFileEdits([{ filePath, oldText: intermediate, newText: final }]) ?? undefined }),
+        makeStep({ id: "new-file", phase: "edit", actionKind: "write", targetFiles: [newPath], primaryFile: newPath }),
+        makeStep({ id: "forbidden-files", phase: "edit", actionKind: "edit", targetFiles: [".env", "../outside/outside.ts", "escape/outside.ts"] })
+      ];
+      for (const step of inputs) state.addStep(session, step, false);
+      const response = await fetch(url);
+      expect(response.status).toBe(200);
+      const body = await response.text();
+      const result = JSON.parse(body);
+      expect(result).toMatchObject({ sessionId: session.id, available: true, source: "git-head", diff: {
+        totalAdditions: 3, totalDeletions: 2,
+        files: expect.arrayContaining([
+          expect.objectContaining({ filePath, changeKind: "modify", additions: 2, deletions: 2 }),
+          expect.objectContaining({ filePath: newPath, changeKind: "create", additions: 1, deletions: 0 })
+        ])
+      } });
+      expect(result.editedFiles.sort()).toEqual([newPath, filePath]);
+      expect(result.diff.unifiedDiff).toContain("-export const value = 0;");
+      expect(result.diff.unifiedDiff).toContain("--- counter;");
+      expect(result.diff.unifiedDiff).toContain("+++ counter;");
+      expect(result.diff.unifiedDiff).toContain('+export const value = "[redacted]";');
+      expect(result.diff.unifiedDiff).toContain('+export const fresh = "[redacted]";');
+      for (const excluded of [secret, "export const value = 1;", ".env", "outside.ts", "EXCLUDED=", "unrelated.ts"]) {
+        expect(body).not.toContain(excluded);
+      }
+    } finally {
+      await srv.close();
+    }
+  }, 20_000);
+
+  it("reports non-Git workspaces and supports an unborn Git worktree", async () => {
+    const root = await mkdtemp(join(tmpdir(), "thought-tour-net-diff-no-head-"));
+    tempRoots.push(root);
+    const repo = join(root, "repo");
+    await mkdir(repo);
+    await writeFile(join(repo, "new.ts"), "export const newValue = 1;\n");
+    const srv = await startServer({ port: 0, configPath: join(root, "config.json"), dshHome: join(root, "dsh"), sessionsDir: join(root, "sessions") });
+    try {
+      const session = await srv.state.ensureIdleSession(repo);
+      srv.state.addStep(session, makeStep({ actionKind: "write", phase: "edit", targetFiles: ["new.ts"], primaryFile: "new.ts" }), false);
+      const url = srv.url + "/api/session/net-diff";
+      const nonGit = await fetch(url);
+      expect(nonGit.status).toBe(200);
+      expect(await nonGit.json()).toMatchObject({
+        sessionId: session.id, available: false, source: "unavailable", diff: null, editedFiles: ["new.ts"]
+      });
+      await promisify(execFile)("git", ["init", "-q"], { cwd: repo, windowsHide: true });
+      const unborn = await fetch(url);
+      expect(unborn.status).toBe(200);
+      expect(await unborn.json()).toMatchObject({
+        sessionId: session.id, available: true, source: "git-worktree", diff: {
+          files: [{ filePath: "new.ts", changeKind: "create", additions: 1 }]
+        }
+      });
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("debounces live batches and Actor edits into one graph.ready event", async () => {
+    const root = await mkdtemp(join(import.meta.dirname, ".state-graph-refresh-"));
+    tempRoots.push(root);
+    const repo = join(root, "repo");
+    await mkdir(repo);
+    await writeFile(join(repo, "entry.ts"), "export const original = 0;\n");
+    const srv = await startServer({ port: 0, repoRoot: repo, configPath: join(root, "config.json"), dshHome: join(root, "dsh"), sessionsDir: join(root, "sessions") });
+    let socket: WebSocket | undefined;
+    try {
+      const { state } = srv;
+      await state.update({ narrator: { enabled: false } });
+      const session = await state.ensureIdleSession(state.graph!.repoRoot);
+      const events: ServerWsEvent[] = [];
+      socket = new WebSocket(`${srv.url.replace("http://", "ws://")}/ws?role=web`);
+      socket.on("message", (raw) => events.push(JSON.parse(String(raw)) as ServerWsEvent));
+      await once(socket, "open");
+      await vi.waitFor(() => expect(events.some(({ type }) => type === "session.state")).toBe(true));
+      events.length = 0;
+      await writeFile(join(repo, "new.ts"), "export const added = 1;\n");
+      state.addStepsBatch(session, [makeStep({ id: "watch-write", actionKind: "write", phase: "edit", targetFiles: [], primaryFile: undefined,
+        editDiff: buildStepEditDiffFromFileEdits([{ filePath: "new.ts", newText: "export const added = 1;\n" }]) ?? undefined })]);
+      await writeFile(join(repo, "entry.ts"), 'import { added } from "./new.js";\nexport function updated() { return added; }\n');
+      state.addStep(session, makeStep({ id: "actor-edit", actionKind: "edit", phase: "edit", targetFiles: [], primaryFile: "entry.ts" }));
+      expect(events.filter(({ type }) => type === "graph.ready")).toHaveLength(0);
+      await vi.waitFor(() => expect(events.filter(({ type }) => type === "graph.ready")).toHaveLength(1), { timeout: 4_000 });
+      expect(events.find(({ type }) => type === "graph.ready")).toMatchObject({ type: "graph.ready", graph: {
+        edges: [expect.objectContaining({ source: "entry.ts", target: "new.ts" })],
+        nodes: expect.arrayContaining([
+          expect.objectContaining({ id: "entry.ts", symbols: [expect.objectContaining({ name: "updated" })] }),
+          expect.objectContaining({ id: "new.ts", symbols: [expect.objectContaining({ name: "added" })] })
+        ])
+      } });
+      expect(session.activeStepIndex).toBe(0);
+    } finally {
+      socket?.close();
+      await srv.close();
+    }
+  }, 10_000);
 
   it("distills external conversations, hands off to an ACP executor with pinned override, and reuses the pooled ACP session on follow-ups", async () => {
     const root = await mkdtemp(join(import.meta.dirname, ".state-handoff-fx-"));

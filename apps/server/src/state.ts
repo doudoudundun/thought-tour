@@ -10,7 +10,9 @@ import {
   deleteRepoMemoryEntry,
   distillMemoriesFromSession,
   formatRepoMemoriesForPrompt,
+  normalizeGraphRefreshPath,
   recallRepoMemories,
+  refreshRepositoryGraphFiles,
   scanCodeGraph,
   type RecallRepoMemoryResult,
   type UpsertRepoMemoryResult
@@ -30,15 +32,19 @@ import {
 import {
   AcpSessionPool,
   AgentSessionWatcher,
+  createDiffFileContentResolver,
   defaultAgentHomes,
   discoverAcpAgents,
   discoverProviders,
   disposeAcpTextPool,
   fetchRemoteProviderModels,
+  filterCommandFailureLocations,
+  filterRepositoryEditDiff,
   getAcpAgentSpec,
   getDefaultDshConfig,
   getProviderRedactions,
   listWorkspaceFiles,
+  normalizeCandidateRepoPath,
   parseAgentSessionFile,
   probeAcpAgentModels,
   resolveAcpPresetCommand,
@@ -55,8 +61,10 @@ import {
   auditSessionQuality,
   classifyStepNoise,
   compactTurnPrompt,
+  extractStepEditDiff,
   isNoisePath,
   pruneNoiseSteps,
+  resolveStepCommandVerification,
   toFilteredNoiseRecord,
   type AcpAgentPreset,
   type AcpPermissionMode,
@@ -103,6 +111,7 @@ import {
 import { buildNarratorInput, NarrationScheduler } from "./narration-scheduler.js";
 import { SecretVault } from "./secrets.js";
 import { hasSessionContent, SESSION_ID, SessionHistory } from "./session-history.js";
+import { buildSessionNetDiff, type SessionNetDiff } from "./session-net-diff.js";
 import { SessionTelemetryTracker } from "./telemetry-store.js";
 import { type ClientRole, WsClientHub } from "./ws-hub.js";
 
@@ -168,6 +177,10 @@ export class WorkbenchState {
   private skills: DissectionSkill[] = [];
   private skillRefresh?: { graph: CodeGraph | null; result: Promise<void> };
   private fileList?: { key: string; result: Promise<WorkspaceFilesResponse> };
+  private readonly pendingGraphRefreshFiles = new Set<string>();
+  private graphRefreshTimer?: ReturnType<typeof setTimeout>;
+  private graphRefreshRun: Promise<void> = Promise.resolve();
+  private graphRefreshEpoch = 0;
   private sessionDirty = false;
   private sessionSaveTimer?: ReturnType<typeof setTimeout>;
   private sessionWrite = Promise.resolve();
@@ -631,17 +644,65 @@ export class WorkbenchState {
   }
 
   private async replaceGraph(graph: CodeGraph | null): Promise<void> {
+    this.clearGraphRefresh();
     this.graph = graph;
     this.fileList = undefined;
     this.repoMemories = [];
     await this.refreshSkills();
-    if (graph) {
+    if (graph && this.graph === graph) {
       this.broadcast({ type: "graph.ready", graph });
       const recalled = await recallRepoMemories(graph.repoRoot, { graph }).catch(() => null);
       if (this.graph === graph && recalled) {
         this.repoMemories = recalled.active;
       }
     }
+  }
+
+  private clearGraphRefresh(): void {
+    clearTimeout(this.graphRefreshTimer);
+    this.graphRefreshTimer = undefined;
+    this.pendingGraphRefreshFiles.clear();
+    this.graphRefreshEpoch++;
+  }
+
+  private scheduleGraphRefreshForSteps(steps: readonly TourStep[]): void {
+    const root = this.graph?.repoRoot;
+    if (this.closing || !root || this.session?.repoRoot !== root) return;
+
+    let touched = false;
+    for (const step of steps) {
+      if (step.actionKind !== "edit" && step.actionKind !== "write") continue;
+      const paths = [step.primaryFile, ...step.targetFiles, ...(step.editDiff?.files.map((file) => file.filePath) ?? [])];
+      for (const path of paths) {
+        if (!path) continue;
+        const relative = normalizeCandidateRepoPath(path, root);
+        const normalized = relative && normalizeGraphRefreshPath(relative);
+        if (!normalized) continue;
+        this.pendingGraphRefreshFiles.add(normalized);
+        touched = true;
+      }
+    }
+    if (!touched) return;
+
+    const epoch = this.graphRefreshEpoch;
+    clearTimeout(this.graphRefreshTimer);
+    this.graphRefreshTimer = setTimeout(() => {
+      this.graphRefreshTimer = undefined;
+      const files = [...this.pendingGraphRefreshFiles];
+      this.pendingGraphRefreshFiles.clear();
+      // Serialize scans so a slower refresh cannot overwrite a later one or race its cache write.
+      this.graphRefreshRun = this.graphRefreshRun.then(async () => {
+        const currentGraph = this.graph;
+        if (this.closing || epoch !== this.graphRefreshEpoch || currentGraph?.repoRoot !== root) return;
+        const graph = await refreshRepositoryGraphFiles(currentGraph, files);
+        if (this.closing || epoch !== this.graphRefreshEpoch || this.graph !== currentGraph
+          || graph.repoRoot !== root || graph === currentGraph) return;
+        this.graph = graph;
+        this.fileList = undefined;
+        this.broadcast({ type: "graph.ready", graph });
+      }).catch(() => undefined);
+    }, 800);
+    this.graphRefreshTimer.unref();
   }
 
   async recallRepoMemory(query?: string, focusFiles?: readonly string[]): Promise<RecallRepoMemoryResult> {
@@ -704,6 +765,35 @@ export class WorkbenchState {
   async listSavedSessions(): Promise<import("@thought-tour/shared").SavedSessionSummary[]> {
     await this.flushSession();
     return this.sessionHistory.list();
+  }
+
+  async getSessionNetDiff(): Promise<SessionNetDiff> {
+    const session = this.session;
+    if (!session) throw new InputError("No active session", 404);
+    return this.safe(await buildSessionNetDiff(session, this.redact));
+  }
+
+  private backfillStepChanges(session: TourSession): boolean {
+    const root = session.repoRoot;
+    const normalizePath = (path: string) => normalizeCandidateRepoPath(path, root);
+    const fileContentResolver = isAbsolute(root) ? createDiffFileContentResolver(root, this.redact) : undefined;
+    let changed = false;
+    for (const step of session.steps) {
+      if ((step.actionKind === "edit" || step.actionKind === "write") && !step.editDiff) {
+        const diff = filterRepositoryEditDiff(root, extractStepEditDiff(this.safe(step), { normalizePath, fileContentResolver }));
+        if (diff) {
+          step.editDiff = diff;
+          changed = true;
+        }
+      } else if (step.actionKind === "bash" && !step.commandVerification) {
+        const verification = filterCommandFailureLocations(root, resolveStepCommandVerification(this.safe(step), normalizePath));
+        if (verification) {
+          step.commandVerification = verification;
+          changed = true;
+        }
+      }
+    }
+    return changed;
   }
 
   loadSavedSession(
@@ -799,6 +889,7 @@ export class WorkbenchState {
         session.activeStepIndex = session.steps.length ? Math.min(session.steps.length - 1, Math.max(0, selected)) : -1;
       }
       this.recordSeenRawStepIds(session, session.steps.map((s) => s.id));
+      const stepChangesBackfilled = this.backfillStepChanges(session);
       this.syncSessionTurns(session);
       this.session = session;
       this.telemetryTracker.restore(session.telemetry);
@@ -831,7 +922,7 @@ export class WorkbenchState {
             sessionMutated = true;
           }
         }
-        if (sessionMutated) this.scheduleSessionSave();
+        if (sessionMutated || stepChangesBackfilled) this.scheduleSessionSave();
         const input = this.dossierInput(session);
         const dossierLang = this.config.narrator.language === "en" ? "en" : "zh";
         const dossierQualityIssues = auditDossierQuality(session.dossier, session.steps, dossierLang);
@@ -890,11 +981,10 @@ export class WorkbenchState {
 
   async loadSessionSnapshot(id: string): Promise<TourSession | null> {
     if (!SESSION_ID.test(id)) throw new InputError("Invalid session ID");
-    if (this.session?.id === id) {
-      return this.safe(structuredClone(this.session));
-    }
-    const loaded = await this.sessionHistory.load(id);
-    return loaded ? this.safe(loaded) : null;
+    const loaded = this.session?.id === id ? structuredClone(this.session) : await this.sessionHistory.load(id);
+    if (!loaded) return null;
+    this.backfillStepChanges(loaded);
+    return this.safe(loaded);
   }
 
   newSession(
@@ -1639,7 +1729,7 @@ export class WorkbenchState {
 
   addStep(session: TourSession, input: TourStep, publish = true): TourStep | undefined {
     if (this.session !== session) return undefined;
-    const step = { ...input, index: session.steps.length };
+    const step = this.prepareStep(session, input);
     if (input.narrator?.source === "llm" && input.narrator.status === "ready") {
       step.narrator = structuredClone(input.narrator);
     } else {
@@ -1655,6 +1745,7 @@ export class WorkbenchState {
     session.updatedAt = new Date().toISOString();
     this.scheduleSessionSave();
     if (publish) {
+      this.scheduleGraphRefreshForSteps([step]);
       this.broadcast({ type: "step.added", step, activeStepIndex: session.activeStepIndex });
       this.analyzeInstant(session);
       this.queueNarration(session, step.index);
@@ -1666,12 +1757,21 @@ export class WorkbenchState {
     return step;
   }
 
+  private prepareStep(session: TourSession, input: TourStep): TourStep {
+    return {
+      ...input,
+      index: session.steps.length,
+      ...(input.editDiff ? { editDiff: this.safe(input.editDiff) } : {}),
+      ...(input.commandVerification ? { commandVerification: this.safe(input.commandVerification) } : {})
+    };
+  }
+
   addStepsBatch(session: TourSession, inputs: readonly TourStep[]): void {
     if (this.session !== session || !inputs.length) return;
     const startIndex = session.steps.length;
     const addedSteps: TourStep[] = [];
     for (const input of inputs) {
-      const step = { ...input, index: session.steps.length };
+      const step = this.prepareStep(session, input);
       step.narrator = this.narrator.narrateInstant(this.narratorInput(session, step));
       session.steps.push(step);
       addedSteps.push(step);
@@ -1682,6 +1782,7 @@ export class WorkbenchState {
       }
     }
     this.syncSessionTurns(session);
+    this.scheduleGraphRefreshForSteps(addedSteps);
     if (addedSteps.length === 1) {
       this.broadcast({ type: "step.added", step: addedSteps[0], activeStepIndex: session.activeStepIndex });
     } else if (addedSteps.length > 1) {
@@ -2060,11 +2161,13 @@ export class WorkbenchState {
 
   async close(): Promise<void> {
     this.closing = true;
+    this.clearGraphRefresh();
     this.cancel();
     this.acpSessionPool.disposeAll();
     disposeAcpTextPool();
     this.sessionActorOverride = undefined;
     await this.sessionTransition;
+    await this.graphRefreshRun;
     await this.flushSession();
   }
 }

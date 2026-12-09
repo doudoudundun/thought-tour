@@ -1359,6 +1359,9 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       if (state.session !== session) throw new InputError("Session changed during analysis", 409);
       return json(200, { dossier: session.dossier ?? null, activeSkillId: session.activeSkillId });
     }
+    if (method === "GET" && path === "/api/session/net-diff") {
+      return json(200, await state.getSessionNetDiff());
+    }
     if (method === "GET" && path === "/api/session/audit") {
       const session = state.session;
       if (!session) throw new InputError("No active session", 404);
