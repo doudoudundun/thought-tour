@@ -80,7 +80,9 @@ interface GuideDockProps {
   activeStep: TourStep | null;
   stepOrderMode?: StepOrderMode;
   readingOrder?: ReadingOrderModel;
+  reorderingReading?: boolean;
   onChangeStepOrderMode?: (mode: StepOrderMode) => void;
+  onReorderSessionForReading?: () => Promise<void> | void;
   popover: GuidePopover;
   pinBlast: boolean;
   collapsed?: boolean;
@@ -149,7 +151,9 @@ export function GuideDock({
   activeStep,
   stepOrderMode = "execution",
   readingOrder: readingOrderProp,
+  reorderingReading = false,
   onChangeStepOrderMode,
+  onReorderSessionForReading,
   popover,
   pinBlast,
   collapsed = false,
@@ -692,14 +696,30 @@ export function GuideDock({
                   }
                   title={
                     stepOrderMode === "reading"
-                      ? `阅读序：已自动将 ${readingOrder.reorderedCount} 处被并行调用打断的同文件续读聚拢到一起，点击切回原始执行时间序`
-                      : `执行序：按模型原始调用时间线展示；检测到 ${readingOrder.reorderedCount} 处同文件续读被并行打断，点击切到阅读序`
+                      ? readingOrder.physicallyReordered && !readingOrder.needsPhysicalReorder
+                        ? `阅读序：已将 ${readingOrder.reorderedCount} 处同文件续读正式编排为连续步骤号，点击可回看原始执行时间序`
+                        : `阅读序：已自动将 ${readingOrder.reorderedCount} 处被并行调用打断的同文件续读聚拢到一起，点击切回原始执行时间序`
+                      : `执行序：按模型原始调用时间线展示；点击切回同文件阅读序`
                   }
                 >
                   {stepOrderMode === "reading" ? <BookOpen size={11} /> : <Layers size={11} />}
                   <span>{stepOrderMode === "reading" ? "阅读序" : "执行序"}</span>
                 </button>
               )}
+              {readingOrder.needsPhysicalReorder &&
+                onReorderSessionForReading &&
+                !isStreaming && (
+                  <button
+                    type="button"
+                    className="guide-reorder-commit-btn"
+                    disabled={reorderingReading}
+                    onClick={() => void onReorderSessionForReading()}
+                    title={`将 ${readingOrder.reorderedCount} 处同文件续读正式重编为连续步骤号（如原 #10 变为真正 #9），并仅对受影响的相邻步骤重新精讲`}
+                  >
+                    <RefreshCw size={10} className={reorderingReading ? "spin" : undefined} />
+                    <span>{reorderingReading ? "重编中…" : "重编真序号"}</span>
+                  </button>
+                )}
               {activeOrderNote && (
                 <span
                   className={`guide-order-pill is-${activeOrderNote.kind}`}
@@ -1062,7 +1082,9 @@ export function GuideDock({
         stageModel={stageModel}
         stepOrderMode={stepOrderMode}
         readingOrder={readingOrder}
+        reorderingReading={reorderingReading}
         onChangeStepOrderMode={onChangeStepOrderMode}
+        onReorderSessionForReading={onReorderSessionForReading}
         evidence={evidence}
         pinBlast={pinBlast}
         hitCount={hitCount}

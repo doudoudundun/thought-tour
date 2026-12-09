@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { CodeGraph, TourSession, TourStep } from "@thought-tour/shared";
+import { reorderStepsForReading, type CodeGraph, type TourSession, type TourStep } from "@thought-tour/shared";
 import { buildReadingOrder, getAdjacentStepIndex } from "./readingOrder.js";
 
 function makeStep(index: number, patch: Partial<TourStep> = {}): TourStep {
@@ -204,5 +204,62 @@ describe("buildReadingOrder", () => {
     expect(reading.fileSegmentsByStepIndex.get(0)?.segments.length).toBe(2);
     expect(reading.fileSegmentsByStepIndex.get(1)?.currentSegmentIdx).toBe(1);
     expect(reading.fileSegmentsByStepIndex.get(0)?.coveredLines).toBe(240);
+  });
+
+  it("supports physical renumbering with executionIndex provenance and idempotent execution-mode toggle", () => {
+    const sharedReasoning = "Read orchestrator and constants in parallel.";
+    const rawSteps = [
+      makeStep(0, { primaryFile: "traceperf.py", focusRange: { startLine: 1, endLine: 100 } }),
+      makeStep(1, {
+        timestamp: "2026-12-08T07:30:21.143Z",
+        rawReasoning: sharedReasoning,
+        primaryFile: "orchestrator.py",
+        focusRange: { startLine: 119, endLine: 298 }
+      }),
+      makeStep(2, {
+        timestamp: "2026-12-08T07:30:21.146Z",
+        rawReasoning: sharedReasoning,
+        primaryFile: "constants.py",
+        focusRange: { startLine: 1, endLine: 50 }
+      }),
+      makeStep(3, {
+        timestamp: "2026-12-08T07:30:27.133Z",
+        primaryFile: "orchestrator.py",
+        focusRange: { startLine: 259, endLine: 378 }
+      }),
+      makeStep(4, { primaryFile: "metrics.py", focusRange: { startLine: 1, endLine: 90 } })
+    ];
+
+    const physical = reorderStepsForReading(rawSteps);
+    expect(physical.changed).toBe(true);
+    expect(physical.reorderedCount).toBe(1);
+    expect(physical.steps.map((s) => `${s.index}:${s.primaryFile}`)).toEqual([
+      "0:traceperf.py",
+      "1:orchestrator.py",
+      "2:orchestrator.py",
+      "3:constants.py",
+      "4:metrics.py"
+    ]);
+    expect(physical.steps[2].executionIndex).toBe(3);
+    expect(physical.steps[2].readingOrderRole).toBe("clustered-continuation");
+    expect(physical.steps[3].executionIndex).toBe(2);
+    expect(physical.steps[3].readingOrderRole).toBe("deferred-parallel");
+    expect(physical.affectedNewIndices).toEqual([1, 2, 3, 4]);
+
+    // Idempotency: re-running physical reorder produces no further changes
+    expect(reorderStepsForReading(physical.steps).changed).toBe(false);
+
+    // Frontend reading mode uses identity [0..4] (true numbers), while execution mode restores [0,1,3,2,4]
+    const physicalSession = makeSession(physical.steps);
+    const readingView = buildReadingOrder(physicalSession, "reading");
+    expect(readingView.physicallyReordered).toBe(true);
+    expect(readingView.needsPhysicalReorder).toBe(false);
+    expect(readingView.hasReordering).toBe(true);
+    expect(readingView.orderedStepIndices).toEqual([0, 1, 2, 3, 4]);
+    expect(readingView.stepNoteByIndex.get(2)?.label).toBe("同文件聚拢");
+    expect(readingView.stepNoteByIndex.get(3)?.label).toBe("并行延后");
+
+    const execView = buildReadingOrder(physicalSession, "execution");
+    expect(execView.orderedStepIndices).toEqual([0, 1, 3, 2, 4]);
   });
 });

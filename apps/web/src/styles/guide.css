@@ -2582,6 +2582,33 @@ button.guide-step-phase-head.is-current {
   color: var(--teal);
 }
 
+.guide-reorder-commit-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: filter 0.14s, opacity 0.14s;
+}
+
+.guide-reorder-commit-btn:hover:not(:disabled) {
+  filter: brightness(1.12);
+}
+
+.guide-reorder-commit-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
 .guide-order-pill,
 .guide-continuation-pill,
 .guide-step-order-tag {

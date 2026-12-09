@@ -17,6 +17,7 @@ import {
   compactTurnPrompt,
   DEFAULT_WINDOW_ID,
   pruneNoiseSteps,
+  reorderStepsForReading,
   WINDOW_ID_PATTERN,
   type AcpPermissionMode,
   type ActorExecutionOverride,
@@ -1027,6 +1028,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           ? (liveWatch ? "dsh-live" : "dsh-replay")
           : (liveWatch ? "agent-live" : "agent-replay");
         const prunedImport = pruneNoiseSteps(steps);
+        const readingImport = reorderStepsForReading(prunedImport.steps);
         const session = await targetState.newSession({
           title: meta.title, task: userPrompts[0] || meta.title, repoRoot: importGraph?.repoRoot ?? meta.cwd,
           sourceKind, agentSource: agent, status: liveWatch ? "watching" : "completed",
@@ -1041,7 +1043,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
                 filteredNoiseSteps: prunedImport.removedSteps
               }
             : {})
-        }, prunedImport.steps, userPrompts);
+        }, readingImport.steps, userPrompts);
         if (session.steps.length) {
           targetState.syncExternalActorMessages(session, session.steps, turns);
           targetState.refreshDossier(session);
@@ -1722,6 +1724,17 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       }
       const result = await state.syncExternalSessionLog(session, { startWatch: action === "watch" });
       return json(200, { session, ...result });
+    }
+    if (method === "POST" && path === "/api/session/reorder-reading") {
+      if (slot.workspaceBusy || slot.startingTask || state.session?.status === "running") {
+        throw new InputError("An operation is already running", 409);
+      }
+      const session = state.session;
+      if (!session) throw new InputError("No active session", 404);
+      req.resume();
+      await state.refreshProviders(true);
+      const result = await state.reorderSessionForReading(session);
+      return json(200, result);
     }
     if (method === "POST" && path === "/api/session/clear") {
       if (slot.workspaceBusy || slot.startingTask) throw new InputError("An operation is already in progress", 409);

@@ -1,10 +1,16 @@
-import type { CodeGraph, TourSession, TourStep } from "@thought-tour/shared";
+import {
+  computeReadingOrderPlan,
+  getExecutionOrderIndices,
+  hasPhysicalReadingOrder,
+  isClusterableFileRead,
+  type CodeGraph,
+  type TourSession,
+  type TourStep
+} from "@thought-tour/shared";
 
 export type StepOrderMode = "reading" | "execution";
 
 export const STEP_ORDER_STORAGE_KEY = "thought-tour.stepOrderMode";
-const MAX_INTERRUPTION_GAP = 3;
-const PARALLEL_TIMESTAMP_WINDOW_MS = 250;
 
 export interface FileReadSegment {
   stepIndex: number;
@@ -35,15 +41,21 @@ export interface ReadingOrderModel {
   mode: StepOrderMode;
   /** Canonical step indices in active display/navigation order. */
   orderedStepIndices: number[];
-  /** Always-computed reading-order indices (regardless of current mode). */
+  /** Reading-order indices (regardless of current mode). */
   readingStepIndices: number[];
+  /** Execution-order indices (reconstructed from executionIndex when physically reordered). */
+  executionStepIndices: number[];
   /** 0-based position in `orderedStepIndices` keyed by canonical step index. */
   positionByStepIndex: Map<number, number>;
-  /** Count of interrupted same-file continuations clustered in reading mode. */
+  /** Count of clustered same-file continuations (physical or virtual). */
   reorderedCount: number;
-  /** True when reading order differs from raw execution order. */
+  /** True when reading order differs from raw execution order (either physically or virtually). */
   hasReordering: boolean;
-  /** Explanations for moved/deferred steps (populated when reordered). */
+  /** True when steps were already physically renumbered into reading order on import/reorder. */
+  physicallyReordered: boolean;
+  /** True when this saved session can be permanently renumbered into reading order on the server. */
+  needsPhysicalReorder: boolean;
+  /** Explanations for moved/deferred steps in reading mode. */
   stepNoteByIndex: Map<number, ReadingOrderStepNote>;
   /** Same-file read segment groups keyed by canonical step index. */
   fileSegmentsByStepIndex: Map<number, FileReadSegmentGroup>;
@@ -53,34 +65,6 @@ function fileBasename(relPath?: string): string {
   if (!relPath) return "";
   const idx = relPath.lastIndexOf("/");
   return idx >= 0 ? relPath.slice(idx + 1) : relPath;
-}
-
-function getStepTurn(step?: TourStep): number {
-  return typeof step?.turnIndex === "number" && step.turnIndex > 0 ? step.turnIndex : 1;
-}
-
-function isClusterableFileRead(step?: TourStep): boolean {
-  return Boolean(step && step.actionKind === "read" && step.primaryFile);
-}
-
-function isReadOnlyStep(step?: TourStep): boolean {
-  if (!step) return false;
-  return (
-    step.actionKind === "read" ||
-    step.actionKind === "grep" ||
-    step.actionKind === "glob" ||
-    step.actionKind === "deps"
-  );
-}
-
-export function isParallelBatchPair(a?: TourStep, b?: TourStep): boolean {
-  if (!a || !b || getStepTurn(a) !== getStepTurn(b)) return false;
-  const ra = (a.rawReasoning ?? "").replace(/\s+/g, " ").trim();
-  const rb = (b.rawReasoning ?? "").replace(/\s+/g, " ").trim();
-  if (ra.length >= 20 && ra === rb) return true;
-  const ta = Date.parse(a.timestamp);
-  const tb = Date.parse(b.timestamp);
-  return Number.isFinite(ta) && Number.isFinite(tb) && Math.abs(tb - ta) <= PARALLEL_TIMESTAMP_WINDOW_MS;
 }
 
 function formatSegmentRange(step: TourStep): string {
@@ -136,9 +120,9 @@ export function saveStepOrderMode(mode: StepOrderMode): void {
 }
 
 /**
- * Computes a causality-safe reading order that clusters interrupted same-file read
- * continuations within the same turn and phase, without ever crossing write/command
- * barriers or mutating canonical step indices.
+ * Computes display/navigation step order and same-file read segments using the
+ * shared causality-safe reading-order engine. Supports both already-renumbered
+ * sessions (`executionIndex` present) and legacy saved sessions.
  */
 export function buildReadingOrder(
   session: TourSession | null,
@@ -147,128 +131,98 @@ export function buildReadingOrder(
 ): ReadingOrderModel {
   const steps = session?.steps ?? [];
   const n = steps.length;
-  const executionIndices = Array.from({ length: n }, (_, i) => i);
 
   if (n === 0) {
     return {
       mode,
       orderedStepIndices: [],
       readingStepIndices: [],
+      executionStepIndices: [],
       positionByStepIndex: new Map(),
       reorderedCount: 0,
       hasReordering: false,
+      physicallyReordered: false,
+      needsPhysicalReorder: false,
       stepNoteByIndex: new Map(),
       fileSegmentsByStepIndex: new Map()
     };
   }
 
-  // Map each step to its dossier phase index (if dossier phases cover the session).
-  const phaseByStep = new Int32Array(n).fill(-1);
-  const phases = session?.dossier?.phases ?? [];
-  for (let pIdx = 0; pIdx < phases.length; pIdx++) {
-    const phase = phases[pIdx];
-    const start = Math.max(0, phase.startStep);
-    const end = Math.min(n - 1, phase.endStep);
-    for (let s = start; s <= end; s++) {
-      phaseByStep[s] = pIdx;
-    }
-  }
+  const identity = Array.from({ length: n }, (_, i) => i);
+  const plan = computeReadingOrderPlan(steps, session?.dossier?.phases);
+  const physicallyReordered = hasPhysicalReadingOrder(steps);
+  const executionStepIndices = physicallyReordered ? getExecutionOrderIndices(steps) : identity;
+  const readingStepIndices = plan.hasReordering ? plan.orderedIndices : identity;
 
-  const visited = new Uint8Array(n);
-  const readingStepIndices: number[] = [];
   const stepNoteByIndex = new Map<number, ReadingOrderStepNote>();
-  let reorderedCount = 0;
 
-  for (let cursor = 0; cursor < n; cursor++) {
-    if (visited[cursor]) continue;
-    visited[cursor] = 1;
-    readingStepIndices.push(cursor);
-
-    const anchorStep = steps[cursor];
-    if (!isClusterableFileRead(anchorStep)) continue;
-
-    const targetFile = anchorStep.primaryFile!;
-    const anchorTurn = getStepTurn(anchorStep);
-    const anchorPhase = phaseByStep[cursor];
-    let lastEmitted = cursor;
-
-    // Repeatedly pull immediate or locally interrupted same-file read continuations.
-    while (true) {
-      let foundNext = -1;
-      const intervening: number[] = [];
-
-      for (let probe = lastEmitted + 1; probe < n; probe++) {
-        if (visited[probe]) continue;
-        const cand = steps[probe];
-        if (getStepTurn(cand) !== anchorTurn) break;
-        if (phaseByStep[probe] !== anchorPhase) break;
-        if (!isReadOnlyStep(cand)) break;
-
-        if (isClusterableFileRead(cand) && cand.primaryFile === targetFile) {
-          foundNext = probe;
-          break;
-        }
-
-        intervening.push(probe);
-        if (intervening.length > MAX_INTERRUPTION_GAP) break;
-      }
-
-      if (foundNext < 0) break;
-
-      if (intervening.length === 0) {
-        visited[foundNext] = 1;
-        readingStepIndices.push(foundNext);
-        lastEmitted = foundNext;
-        continue;
-      }
-
-      const hasParallelIntervening = intervening.some((mid) =>
-        isParallelBatchPair(steps[lastEmitted], steps[mid])
-      );
-      if (!hasParallelIntervening && intervening.length > 2) {
-        break;
-      }
-
-      visited[foundNext] = 1;
-      readingStepIndices.push(foundNext);
-      reorderedCount += 1;
-
-      const base = fileBasename(targetFile);
-      const skippedText = intervening.map((idx) => `#${idx + 1}`).join("、");
-      stepNoteByIndex.set(foundNext, {
-        kind: "clustered-continuation",
-        anchorStepIndex: lastEmitted,
-        file: targetFile,
-        label: "同文件聚拢",
-        tooltip: `原执行序 #${foundNext + 1}：已紧接 #${lastEmitted + 1} 连续精读 ${base}（延后展示中途只读旁支 ${skippedText}）`
-      });
-
-      for (const mid of intervening) {
-        if (stepNoteByIndex.has(mid)) continue;
-        const parallel = isParallelBatchPair(steps[lastEmitted], steps[mid]);
-        stepNoteByIndex.set(mid, {
+  // First record provenance notes for steps already physically reordered on import/reorder.
+  let physicalClusteredCount = 0;
+  if (physicallyReordered) {
+    for (let idx = 0; idx < n; idx++) {
+      const step = steps[idx];
+      if (!step.readingOrderRole) continue;
+      const origExecNum = (typeof step.executionIndex === "number" ? step.executionIndex : idx) + 1;
+      const base = fileBasename(step.primaryFile);
+      if (step.readingOrderRole === "clustered-continuation") {
+        physicalClusteredCount += 1;
+        stepNoteByIndex.set(idx, {
+          kind: "clustered-continuation",
+          anchorStepIndex: Math.max(0, idx - 1),
+          file: step.primaryFile,
+          label: "同文件聚拢",
+          tooltip: `已按阅读序重编为 #${idx + 1}（原执行序 #${origExecNum}）：紧接前段连续精读 ${base || "同一文件"}`
+        });
+      } else {
+        stepNoteByIndex.set(idx, {
           kind: "deferred-parallel",
-          anchorStepIndex: lastEmitted,
-          file: targetFile,
-          label: parallel ? "并行延后" : "延后展开",
-          tooltip: parallel
-            ? `原执行序 #${mid + 1}：与 #${lastEmitted + 1} 同轮并行发起，阅读序待 ${base} 连续读完后展开`
-            : `原执行序 #${mid + 1}：阅读序待 ${base} 连续精读完成后展开`
+          anchorStepIndex: Math.max(0, idx - 1),
+          file: step.primaryFile,
+          label: "并行延后",
+          tooltip: `已按阅读序重编为 #${idx + 1}（原执行序 #${origExecNum}）：原与前段同轮并行，已排在同文件连续精读之后`
         });
       }
-
-      lastEmitted = foundNext;
     }
   }
 
-  const hasReordering = reorderedCount > 0;
-  const orderedStepIndices = mode === "reading" && hasReordering ? readingStepIndices : executionIndices;
+  // Layer virtual reordering notes if additional uncompacted continuations exist.
+  if (plan.hasReordering) {
+    for (const [stepIdx, meta] of plan.movedMeta) {
+      const base = fileBasename(meta.file);
+      if (meta.kind === "clustered-continuation") {
+        const skippedText = (meta.skippedIndices ?? []).map((i) => `#${i + 1}`).join("、");
+        stepNoteByIndex.set(stepIdx, {
+          kind: "clustered-continuation",
+          anchorStepIndex: meta.anchorStepIndex,
+          file: meta.file,
+          label: "同文件聚拢",
+          tooltip: `原执行序 #${stepIdx + 1}：已紧接 #${meta.anchorStepIndex + 1} 连续精读 ${base}（延后展示中途只读旁支 ${skippedText}）`
+        });
+      } else {
+        stepNoteByIndex.set(stepIdx, {
+          kind: "deferred-parallel",
+          anchorStepIndex: meta.anchorStepIndex,
+          file: meta.file,
+          label: meta.isParallel ? "并行延后" : "延后展开",
+          tooltip: meta.isParallel
+            ? `原执行序 #${stepIdx + 1}：与 #${meta.anchorStepIndex + 1} 同轮并行发起，阅读序待 ${base} 连续读完后展开`
+            : `原执行序 #${stepIdx + 1}：阅读序待 ${base} 连续精读完成后展开`
+        });
+      }
+    }
+  }
+
+  const reorderedCount = Math.max(plan.reorderedCount, physicalClusteredCount);
+  const hasReordering = plan.hasReordering || physicallyReordered;
+  const needsPhysicalReorder = plan.hasReordering;
+  const orderedStepIndices =
+    mode === "reading" ? readingStepIndices : executionStepIndices;
+
   const positionByStepIndex = new Map<number, number>();
   for (let pos = 0; pos < orderedStepIndices.length; pos++) {
     positionByStepIndex.set(orderedStepIndices[pos], pos);
   }
 
-  // Build per-file read segments in active display order so progress chips match navigation flow.
   const lineCountByFile = new Map<string, number>();
   for (const node of graph?.nodes ?? []) {
     if (node.lineCount > 0) lineCountByFile.set(node.id, node.lineCount);
@@ -313,9 +267,12 @@ export function buildReadingOrder(
     mode,
     orderedStepIndices,
     readingStepIndices,
+    executionStepIndices,
     positionByStepIndex,
     reorderedCount,
     hasReordering,
+    physicallyReordered,
+    needsPhysicalReorder,
     stepNoteByIndex,
     fileSegmentsByStepIndex
   };

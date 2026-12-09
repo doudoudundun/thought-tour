@@ -551,7 +551,9 @@ export function App() {
                 activeStep={wb.activeStep}
                 stepOrderMode={wb.stepOrderMode}
                 readingOrder={wb.readingOrder}
+                reorderingReading={wb.reorderingReading}
                 onChangeStepOrderMode={wb.setStepOrderMode}
+                onReorderSessionForReading={wb.reorderSessionForReading}
                 popover={guidePopover}
                 pinBlast={pinBlast}
                 collapsed={guideCollapsed}

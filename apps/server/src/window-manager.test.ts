@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
-import type { ServerWsEvent, TourStep } from "@thought-tour/shared";
+import type { ServerWsEvent, TourSession, TourStep } from "@thought-tour/shared";
 import { GlobalNarrationSlotPool, NarrationScheduler } from "./narration-scheduler.js";
 import { startServer, type ThoughtTourServer } from "./server.js";
 
@@ -527,5 +527,124 @@ describe("Multi-window workspace isolation and single-owner session locks", () =
     expect(done2).toEqual([0, 1]);
     s1.dispose();
     s2.dispose();
+  });
+
+  it("auto-renumbers interrupted same-file reads on import and supports POST /api/session/reorder-reading", async () => {
+    const root = await makeTempDir("tt-reading-reorder-");
+    const repo = await makeRepo(root, "proj", "export const a = 1;\n");
+    await writeFile(join(repo, "src/b.ts"), "export const b = 2;\n");
+    const dshHome = join(root, "dsh-home");
+    const logDir = join(dshHome, "sessions", "proj-1", "s-order");
+    await mkdir(logDir, { recursive: true });
+    const logPath = join(logDir, "session.v1.jsonl");
+    const lines = [
+      JSON.stringify({ type: "session/header", id: "s-order", cwd: repo, model: "test-model", createdAt: "2026-01-01T00:00:00Z" }),
+      JSON.stringify({ type: "user/message", content: "Inspect index and b", timestamp: "2026-01-01T00:00:01Z" }),
+      JSON.stringify({
+        type: "assistant/message",
+        reasoning_content: "Read src/index.ts part 1 and src/b.ts in parallel.",
+        tool_calls: [
+          { id: "c1", function: { name: "read_file", arguments: JSON.stringify({ path: "src/index.ts", startLine: 1, limit: 10 }) } },
+          { id: "c2", function: { name: "read_file", arguments: JSON.stringify({ path: "src/b.ts", startLine: 1, limit: 10 }) } }
+        ],
+        timestamp: "2026-01-01T00:00:02.000Z"
+      }),
+      JSON.stringify({ type: "tool/result", toolCallId: "c1", output: "1: export const a = 1;\n", timestamp: "2026-01-01T00:00:02.010Z" }),
+      JSON.stringify({ type: "tool/result", toolCallId: "c2", output: "1: export const b = 2;\n", timestamp: "2026-01-01T00:00:02.013Z" }),
+      JSON.stringify({
+        type: "assistant/message",
+        reasoning_content: "Continue reading src/index.ts part 2.",
+        tool_calls: [
+          { id: "c3", function: { name: "read_file", arguments: JSON.stringify({ path: "src/index.ts", startLine: 11, limit: 10 }) } }
+        ],
+        timestamp: "2026-01-01T00:00:05.000Z"
+      }),
+      JSON.stringify({ type: "tool/result", toolCallId: "c3", output: "11: export const a2 = 2;\n", timestamp: "2026-01-01T00:00:05.010Z" })
+    ].join("\n") + "\n";
+    await writeFile(logPath, lines);
+
+    const srv = await startServer({
+      port: 0,
+      configPath: join(root, "config.json"),
+      sessionsDir: join(root, "sessions"),
+      dshHome
+    });
+    servers.push(srv);
+
+    // 1. Fresh external import automatically places src/index.ts part 2 right at index 1 (#2)
+    const imported = await jsonRequest(srv.url, "/api/agent/import", {
+      windowId: "default",
+      body: { logPath, liveWatch: false }
+    });
+    expect(imported.status).toBe(200);
+    const importedSteps = (imported.data.session as TourSession).steps;
+    expect(importedSteps.map((s) => `${s.index}:${s.primaryFile}`)).toEqual([
+      "0:src/index.ts",
+      "1:src/index.ts",
+      "2:src/b.ts"
+    ]);
+    expect(importedSteps[1].executionIndex).toBe(2);
+    expect(importedSteps[1].readingOrderRole).toBe("clustered-continuation");
+    expect(importedSteps[2].executionIndex).toBe(1);
+    expect(importedSteps[2].readingOrderRole).toBe("deferred-parallel");
+
+    // 2. Legacy saved session without physical reorder can be upgraded via POST /api/session/reorder-reading
+    const legacy = await srv.state.newSession(
+      { title: "Legacy", task: "Inspect", repoRoot: repo, sourceKind: "dsh-replay", status: "completed" },
+      [
+        {
+          ...sampleStep(0, "src/index.ts"),
+          id: "legacy-0",
+          timestamp: "2026-01-01T00:00:02.010Z",
+          rawReasoning: "Read src/index.ts and src/b.ts in parallel.",
+          focusRange: { startLine: 1, endLine: 10 },
+          narrator: { source: "llm", status: "ready", title: "Part 1", why: "w1", whatFound: "f1" }
+        },
+        {
+          ...sampleStep(1, "src/b.ts"),
+          id: "legacy-1",
+          timestamp: "2026-01-01T00:00:02.013Z",
+          rawReasoning: "Read src/index.ts and src/b.ts in parallel.",
+          focusRange: { startLine: 1, endLine: 10 },
+          narrator: { source: "llm", status: "ready", title: "Side B", why: "w2", whatFound: "f2" }
+        },
+        {
+          ...sampleStep(2, "src/index.ts"),
+          id: "legacy-2",
+          timestamp: "2026-01-01T00:00:05.010Z",
+          rawReasoning: "Continue reading src/index.ts.",
+          focusRange: { startLine: 11, endLine: 20 },
+          narrator: { source: "llm", status: "ready", title: "Part 2", why: "w3", whatFound: "f3" }
+        }
+      ]
+    );
+    srv.state.select(2);
+    expect(legacy.activeStepIndex).toBe(2);
+
+    const reorderedRes = await jsonRequest(srv.url, "/api/session/reorder-reading", {
+      method: "POST",
+      windowId: "default",
+      body: {}
+    });
+    expect(reorderedRes.status).toBe(200);
+    expect(reorderedRes.data.changed).toBe(true);
+    expect(reorderedRes.data.reorderedCount).toBe(1);
+    const updated = reorderedRes.data.session as TourSession;
+    expect(updated.steps.map((s) => `${s.index}:${s.id}`)).toEqual([
+      "0:legacy-0",
+      "1:legacy-2",
+      "2:legacy-1"
+    ]);
+    // Active step follows legacy-2 from old index 2 -> new index 1
+    expect(updated.activeStepIndex).toBe(1);
+
+    // Calling again is idempotent
+    const secondRes = await jsonRequest(srv.url, "/api/session/reorder-reading", {
+      method: "POST",
+      windowId: "default",
+      body: {}
+    });
+    expect(secondRes.status).toBe(200);
+    expect(secondRes.data.changed).toBe(false);
   });
 });

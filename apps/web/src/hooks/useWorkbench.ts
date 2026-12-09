@@ -226,6 +226,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
   const [graph, setGraph] = useState<CodeGraph | null>(null);
   const [session, setSession] = useState<TourSession | null>(null);
   const [stepOrderMode, setStepOrderModeState] = useState<StepOrderMode>(() => loadSavedStepOrderMode());
+  const [reorderingReading, setReorderingReading] = useState(false);
   const setStepOrderMode = useCallback((next: StepOrderMode) => {
     setStepOrderModeState(next);
     saveStepOrderMode(next);
@@ -1364,6 +1365,31 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
     [focusOrSwitchWindow, switchWindow]
   );
 
+  const reorderSessionForReading = useCallback(async () => {
+    const reqEpoch = windowEpochRef.current;
+    setReorderingReading(true);
+    setError(null);
+    try {
+      const res = await apiFetch<{
+        changed: boolean;
+        reorderedCount: number;
+        affectedStepIndices: number[];
+        session: TourSession;
+      }>("/api/session/reorder-reading", {
+        method: "POST",
+        body: "{}"
+      });
+      if (windowEpochRef.current !== reqEpoch) return;
+      if (res.session) setSession(res.session);
+      setStepOrderMode("reading");
+    } catch (err) {
+      if (windowEpochRef.current !== reqEpoch) return;
+      setError(err instanceof Error ? err.message : "按阅读序重编步骤失败");
+    } finally {
+      if (windowEpochRef.current === reqEpoch) setReorderingReading(false);
+    }
+  }, [setStepOrderMode]);
+
   const updateConfig = useCallback(async (payload: ConfigUpdatePayload) => {
     setError(null);
     const res = await apiFetch<{
@@ -1698,6 +1724,8 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
     stepOrderMode,
     setStepOrderMode,
     readingOrder,
+    reorderingReading,
+    reorderSessionForReading,
     toggleLiveFollow,
     inspectFile,
     sendEditorFocus,

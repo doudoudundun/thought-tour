@@ -58,6 +58,7 @@ import {
   isInjectedUserPrompt,
   isNoisePath,
   pruneNoiseSteps,
+  reorderStepsForReading,
   resolveStepCommandVerification,
   toFilteredNoiseRecord,
   type AcpAgentPreset,
@@ -1750,6 +1751,91 @@ export class WorkbenchState {
       syncedCount: cleanAdded.length,
       filteredCount,
       watching: Boolean(this.watcher)
+    };
+  }
+
+  async reorderSessionForReading(session: TourSession): Promise<{
+    changed: boolean;
+    reorderedCount: number;
+    affectedStepIndices: number[];
+    session: TourSession;
+  }> {
+    if (this.session !== session) {
+      throw new InputError("Session is no longer active", 409);
+    }
+    const result = reorderStepsForReading(session.steps, session.dossier?.phases);
+    if (!result.changed) {
+      return {
+        changed: false,
+        reorderedCount: 0,
+        affectedStepIndices: [],
+        session
+      };
+    }
+
+    this.narrationScheduler.cancel();
+    session.steps = result.steps;
+    const remap = (idx: number) => result.oldToNewIndex.get(idx) ?? idx;
+
+    if (session.activeStepIndex >= 0 && session.activeStepIndex < session.steps.length) {
+      session.activeStepIndex = remap(session.activeStepIndex);
+    }
+    if (session.dossier) {
+      if (session.dossier.structuredPivots?.length) {
+        session.dossier.structuredPivots = session.dossier.structuredPivots.map((pivot) => ({
+          ...pivot,
+          stepIndex: remap(pivot.stepIndex)
+        }));
+      }
+      if (session.dossier.phases?.length) {
+        session.dossier.phases = session.dossier.phases.map((phase) => ({
+          ...phase,
+          ...(phase.pivotStepIndices?.length
+            ? { pivotStepIndices: phase.pivotStepIndices.map((idx) => remap(idx)) }
+            : {})
+        }));
+      }
+    }
+    if (session.subagentRuns?.length) {
+      const idxByStepId = new Map(session.steps.map((step) => [step.id, step.index]));
+      session.subagentRuns = session.subagentRuns.map((run) => ({
+        ...run,
+        ...(run.parentStepId && idxByStepId.has(run.parentStepId)
+          ? { parentStepIndex: idxByStepId.get(run.parentStepId) }
+          : typeof run.parentStepIndex === "number"
+            ? { parentStepIndex: remap(run.parentStepIndex) }
+            : {})
+      }));
+    }
+    if (session.narratorMessages?.length) {
+      session.narratorMessages = session.narratorMessages.map((msg) =>
+        typeof msg.contextStepIndex === "number"
+          ? { ...msg, contextStepIndex: remap(msg.contextStepIndex) }
+          : msg
+      );
+    }
+
+    this.syncSessionTurns(session);
+    for (const idx of result.affectedNewIndices) {
+      const step = session.steps[idx];
+      if (!step) continue;
+      step.narrator = this.narrator.narrateInstant(this.narratorInput(session, step));
+    }
+
+    session.updatedAt = new Date().toISOString();
+    this.scheduleSessionSave();
+    await this.flushSession();
+    this.broadcast(this.sessionEvent());
+    this.windowHooks?.onSummaryChanged();
+    if (result.affectedNewIndices.length) {
+      this.queueNarrationBatch(session, result.affectedNewIndices);
+    }
+
+    return {
+      changed: true,
+      reorderedCount: result.reorderedCount,
+      affectedStepIndices: result.affectedNewIndices,
+      session
     };
   }
 

@@ -82,7 +82,9 @@ export interface GuidePopoversProps {
   stageModel: StageModel;
   stepOrderMode?: StepOrderMode;
   readingOrder?: ReadingOrderModel;
+  reorderingReading?: boolean;
   onChangeStepOrderMode?: (mode: StepOrderMode) => void;
+  onReorderSessionForReading?: () => Promise<void> | void;
   evidence: StepEvidenceResult;
   pinBlast: boolean;
   hitCount: number;
@@ -137,7 +139,9 @@ export function GuidePopovers({
   stageModel,
   stepOrderMode = "execution",
   readingOrder,
+  reorderingReading = false,
   onChangeStepOrderMode,
+  onReorderSessionForReading,
   evidence,
   pinBlast,
   hitCount,
@@ -438,6 +442,20 @@ export function GuidePopovers({
                 ))}
               </div>
             )}
+            {readingOrder?.needsPhysicalReorder &&
+              onReorderSessionForReading &&
+              session?.status !== "running" &&
+              session?.status !== "watching" && (
+                <button
+                  type="button"
+                  className="btn btn-sm guide-reorder-commit-btn"
+                  disabled={reorderingReading}
+                  onClick={() => void onReorderSessionForReading()}
+                  title={`正式按阅读序重编 ${readingOrder.reorderedCount} 处同文件续读的步骤号，并仅对受影响步骤重新精讲`}
+                >
+                  <span>{reorderingReading ? "重编中…" : "重编真序号"}</span>
+                </button>
+              )}
             <input
               type="search"
               className="guide-step-search input"

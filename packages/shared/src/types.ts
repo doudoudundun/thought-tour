@@ -630,6 +630,10 @@ export interface TourStep {
   turnIndex?: number;
   /** Concise user prompt that initiated this conversation turn. */
   turnPrompt?: string;
+  /** Original 0-based chronological execution index when steps were physically reordered into reading order. */
+  executionIndex?: number;
+  /** Provenance tag recorded when reading-order compaction repositioned this step. */
+  readingOrderRole?: "clustered-continuation" | "deferred-parallel";
 }
 
 export type AgentSourceId = "dsh" | "claude-code" | "codex" | "gemini-cli";
