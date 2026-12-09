@@ -1,11 +1,12 @@
-import type {
-  CodeEdge,
-  CodeGraph,
-  DiscoveredFileRole,
-  DiscoveredFileSignal,
-  StepActionKind,
-  TourSession,
-  TourStep
+import {
+  isNoisePath as isSharedNoisePath,
+  type CodeEdge,
+  type CodeGraph,
+  type DiscoveredFileRole,
+  type DiscoveredFileSignal,
+  type StepActionKind,
+  type TourSession,
+  type TourStep
 } from "@thought-tour/shared";
 
 export const explorationNodeWidth = 308;
@@ -41,9 +42,6 @@ export type ExplorationNodeKind =
   | "blast";
 
 export type ExplorationRevealScope = "built" | "phase" | "active";
-
-const NOISE_PATH_RE =
-  /(?:^|[\\/])(?:tests?|__tests__|specs?|runs|scripts|fixtures|examples|artifacts|mocks?|tmp|temp)[\\/]|(?:^|[\\/])(?:test_[^\\/]+|[^\\/]+(?:\.test\.|\.spec\.)[^\\/]+)$/i;
 
 export interface ExplorationDomain {
   id: string;
@@ -128,6 +126,9 @@ export interface ExplorationEdge {
   symbols?: string[];
   isPivot?: boolean;
   isParallel?: boolean;
+  /** True when this trail hop starts a new conversation turn. */
+  isNewTurn?: boolean;
+  turnIndex?: number;
   phaseTitle?: string;
 }
 
@@ -364,9 +365,18 @@ function extractTargetClue(step: TourStep): string | undefined {
   return sym || undefined;
 }
 
-function buildTrailLabel(step: TourStep, isParallel: boolean): string | undefined {
+function buildTrailLabel(
+  step: TourStep,
+  isParallel: boolean,
+  isNewTurn = false
+): string | undefined {
   const baseLabel = (step.narrator?.transitionLabel || step.transitionLabel)?.trim();
   const clue = extractTargetClue(step);
+  if (isNewTurn) {
+    const turnTag = `第 ${step.turnIndex ?? 2} 轮`;
+    const suffix = clue ?? baseLabel;
+    return suffix ? `${turnTag} · ${clipSummary(suffix, 20)}` : `${turnTag} · 新对话`;
+  }
   if (isParallel) {
     const suffix = clue ?? baseLabel;
     return suffix ? `⇄ 并行 · ${clipSummary(suffix, 24)}` : "⇄ 并行";
@@ -457,13 +467,15 @@ export function describeExplorationEdge(
         : typeof edge.stepIndex === "number"
           ? `第 ${edge.stepIndex + 1} 步`
           : "探索跳转";
-    const badge = edge.isPivot
-      ? edge.isParallel
-        ? `探索转折（并行）· ${stepSpan}`
-        : `探索转折 · ${stepSpan}`
-      : edge.isParallel
-        ? `并行探索 · ${stepSpan}`
-        : `探索轨迹 · ${stepSpan}`;
+    const badge = edge.isNewTurn
+      ? `新轮次 · 第 ${edge.turnIndex ?? 2} 轮 · ${stepSpan}`
+      : edge.isPivot
+        ? edge.isParallel
+          ? `探索转折（并行）· ${stepSpan}`
+          : `探索转折 · ${stepSpan}`
+        : edge.isParallel
+          ? `并行探索 · ${stepSpan}`
+          : `探索轨迹 · ${stepSpan}`;
     const label = edge.label?.trim();
     const summary = edge.summary?.trim();
     const baseDetail =
@@ -721,15 +733,26 @@ export function buildExplorationGraph(
       const id = `trail:${JSON.stringify([previousFile, primary])}`;
       const prevStep =
         typeof previousStepIndex === "number" ? session.steps[previousStepIndex] : undefined;
+      const isNewTurn = Boolean(
+        prevStep &&
+          typeof prevStep.turnIndex === "number" &&
+          typeof step.turnIndex === "number" &&
+          prevStep.turnIndex > 0 &&
+          step.turnIndex > 0 &&
+          prevStep.turnIndex !== step.turnIndex
+      );
       const isParallel =
+        !isNewTurn &&
         typeof previousStepIndex === "number" &&
         (index === previousStepIndex + 1
           ? areParallelTurnSteps(prevStep, step)
           : areParallelTurnSteps(prevStep, step) &&
             areParallelTurnSteps(session.steps[index - 1], step));
-      const label = buildTrailLabel(step, isParallel);
+      const label = buildTrailLabel(step, isParallel, isNewTurn);
       const summary = clipSummary(
-        step.narrator?.why || step.narrator?.title || step.toolSummary,
+        isNewTurn && step.turnPrompt
+          ? `第 ${step.turnIndex} 轮新对话：${step.turnPrompt}`
+          : step.narrator?.why || step.narrator?.title || step.toolSummary,
         110
       );
       const existing = trails.get(id);
@@ -753,6 +776,7 @@ export function buildExplorationGraph(
             summary,
             ...(isPivot ? { isPivot: true } : {}),
             ...(isParallel ? { isParallel: true } : {}),
+            ...(isNewTurn ? { isNewTurn: true, turnIndex: step.turnIndex } : {}),
             ...(phaseTitle ? { phaseTitle } : {})
           }
         });
@@ -773,6 +797,7 @@ export function buildExplorationGraph(
             summary,
             ...(isPivot || existing?.edge.isPivot ? { isPivot: true } : {}),
             ...(isParallel ? { isParallel: true } : {}),
+            ...(isNewTurn ? { isNewTurn: true, turnIndex: step.turnIndex } : {}),
             ...(phaseTitle ? { phaseTitle } : {})
           }
         });
@@ -795,7 +820,7 @@ export function buildExplorationGraph(
   const excludedReasons = new Map<string, string>();
   for (const d of discoveries.values()) {
     if (d.kind !== "candidate" || d.file === activePrimary) continue;
-    const isNoisePath = NOISE_PATH_RE.test(d.file);
+    const isNoisePath = isSharedNoisePath(d.file);
     const discardedReason = findDiscardedHypothesisMention(d.file, discardedEntries);
     if (isNoisePath || discardedReason) {
       excludedFiles.add(d.file);

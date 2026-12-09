@@ -47,8 +47,11 @@
   --violet: #a78bfa;
 
   --guide-card-bg: #181d20;
-  --guide-result-bg: rgba(138, 218, 195, 0.055);
-  --guide-result-border: rgba(138, 218, 195, 0.24);
+  --guide-action-bg: #1e2629;
+  --guide-action-border: rgba(45, 212, 191, 0.28);
+  --guide-action-query-bg: rgba(15, 20, 23, 0.62);
+  --guide-result-bg: rgba(138, 218, 195, 0.048);
+  --guide-result-border: rgba(138, 218, 195, 0.19);
   --important-next-bg: rgba(138, 218, 195, 0.14);
   --important-key-bg: rgba(45, 212, 191, 0.11);
   --important-key-border: rgba(45, 212, 191, 0.38);
@@ -133,8 +136,11 @@
   --violet: #7c3aed;
 
   --guide-card-bg: #f8faf8;
-  --guide-result-bg: rgba(20, 123, 102, 0.045);
-  --guide-result-border: rgba(20, 123, 102, 0.24);
+  --guide-action-bg: #eef7f5;
+  --guide-action-border: rgba(13, 148, 136, 0.26);
+  --guide-action-query-bg: rgba(255, 255, 255, 0.88);
+  --guide-result-bg: rgba(20, 123, 102, 0.042);
+  --guide-result-border: rgba(20, 123, 102, 0.19);
   --important-next-bg: rgba(20, 123, 102, 0.13);
   --important-key-bg: rgba(13, 148, 136, 0.11);
   --important-key-border: rgba(13, 148, 136, 0.36);
@@ -173,6 +179,9 @@
   --bg-inset: var(--tt-host-input-bg, color-mix(in srgb, var(--bg-canvas) 62%, var(--bg-surface)));
   --bg-panel-elevated: color-mix(in srgb, var(--text-strong) 7%, var(--bg-canvas));
   --guide-card-bg: var(--bg-surface);
+  --guide-action-bg: color-mix(in srgb, var(--teal) 7%, var(--bg-panel-elevated));
+  --guide-action-border: color-mix(in srgb, var(--teal) 28%, var(--border));
+  --guide-action-query-bg: var(--bg-inset);
   --bg-dot: color-mix(in srgb, var(--text-dim) 28%, transparent);
   --graph-node-bg: var(--bg-surface);
   --graph-node-border: color-mix(in srgb, var(--text-dim) 36%, transparent);
@@ -191,6 +200,9 @@
   --bg-inset: var(--tt-host-input-bg, color-mix(in srgb, var(--bg-canvas) 62%, var(--bg-surface)));
   --bg-panel-elevated: color-mix(in srgb, var(--text-strong) 4%, var(--bg-canvas));
   --guide-card-bg: var(--bg-surface);
+  --guide-action-bg: color-mix(in srgb, var(--teal) 6%, var(--bg-panel-elevated));
+  --guide-action-border: color-mix(in srgb, var(--teal) 26%, var(--border));
+  --guide-action-query-bg: var(--bg-inset);
   --bg-dot: color-mix(in srgb, var(--text-dim) 28%, transparent);
   --graph-node-bg: var(--bg-surface);
   --graph-node-border: color-mix(in srgb, var(--text-dim) 36%, transparent);

@@ -30,6 +30,7 @@ import type { ActorRunMode, FetchProviderModelsPayload } from "../hooks/useWorkb
 interface ConversationHandoffDrawerProps {
   open: boolean;
   hasGraph: boolean;
+  hasActiveRepoSession?: boolean;
   repoRoot?: string;
   config: DualModelConfigSummary | null;
   acpAgents: readonly AcpAgentPreset[];
@@ -52,6 +53,7 @@ interface ConversationHandoffDrawerProps {
     maxSteps?: number;
     actorOverride?: ActorExecutionOverride;
     persistAsDefault?: boolean;
+    continueCurrentSession?: boolean;
   }) => Promise<void>;
   onFetchProviderModels: (payload: FetchProviderModelsPayload) => Promise<RemoteModelListResponse>;
   onAfterHandoff: () => void;
@@ -138,6 +140,7 @@ function pickInitialAgentId(
 export function ConversationHandoffDrawer({
   open,
   hasGraph,
+  hasActiveRepoSession = false,
   repoRoot,
   config,
   acpAgents,
@@ -171,6 +174,7 @@ export function ConversationHandoffDrawer({
   const [probedModels, setProbedModels] = useState<DshModelOption[]>([]);
   const [probeMsg, setProbeMsg] = useState<string | null>(null);
   const [persistAsDefault, setPersistAsDefault] = useState(false);
+  const [continueCurrentSession, setContinueCurrentSession] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -322,7 +326,8 @@ export function ConversationHandoffDrawer({
       mode: actorOverride ? "acp-agent" : "auto",
       maxSteps: actorMaxSteps,
       actorOverride,
-      persistAsDefault
+      persistAsDefault,
+      continueCurrentSession: hasActiveRepoSession && continueCurrentSession
     });
     onClose();
     onAfterHandoff();
@@ -753,13 +758,23 @@ export function ConversationHandoffDrawer({
                 </label>
               </div>
             )}
+            {hasActiveRepoSession && (
+              <label className="hf-checkbox-line">
+                <input
+                  type="checkbox"
+                  checked={continueCurrentSession}
+                  onChange={(e) => setContinueCurrentSession(e.target.checked)}
+                />
+                <span>接续到当前同仓库会话（以「新轮次对话」分割追加，保留历史精讲与笔记）</span>
+              </label>
+            )}
           </section>
         </div>
 
         <div className="drawer-footer">
           <div className="drawer-footer-status">
             <span className="field-hint">
-              启动后将保持同一会话上下文，可在「干活模型」面板继续追问
+              干活模型将继承历史对话继续干活；拆解视图自动过滤历史对话读取并标注新轮次分割
             </span>
           </div>
           <div className="drawer-footer-actions">

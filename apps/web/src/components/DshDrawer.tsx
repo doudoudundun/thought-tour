@@ -426,7 +426,9 @@ export function DshDrawer({
                       : null;
                   const metaParts = [
                     `${item.stepCount} 步`,
+                    item.turnCount && item.turnCount > 1 ? `${item.turnCount} 轮对话` : null,
                     SOURCE_LABELS[item.sourceKind] ?? String(item.sourceKind),
+                    item.dshLogPath ? "支持自动同步" : null,
                     agentLabel,
                     item.actorModel || null,
                     formatRelativeTime(item.updatedAt)
@@ -608,20 +610,21 @@ export function DshDrawer({
                           type="button"
                           className="btn btn-sm"
                           disabled={busy}
-                          title="持续监听日志追加并实时更新图谱"
-                          onClick={() => void handleImport(item.logPath, true)}
+                          title="只读导入当前快照，不监听后续新对话"
+                          onClick={() => void handleImport(item.logPath, false)}
                         >
-                          <Radio size={13} />
-                          <span>实时跟随</span>
+                          <PlayCircle size={13} />
+                          <span>仅回放</span>
                         </button>
                         <button
                           type="button"
                           className="btn btn-sm btn-primary"
                           disabled={busy}
-                          onClick={() => void handleImport(item.logPath, false)}
+                          title="默认模式：导入或原地恢复已有会话，持续同步日志新轮次并自动过滤历史读取"
+                          onClick={() => void handleImport(item.logPath, true)}
                         >
-                          <PlayCircle size={13} />
-                          <span>{busy ? "导入中…" : "导入回放"}</span>
+                          <Radio size={13} />
+                          <span>{busy ? "同步中…" : "导入并同步"}</span>
                         </button>
                       </div>
                     </div>

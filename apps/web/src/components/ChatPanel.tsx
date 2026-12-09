@@ -670,7 +670,8 @@ export function ChatPanel({
   if (!open) return null;
 
   const isRunning =
-    runningTask || session?.status === "running" || session?.status === "watching";
+    runningTask || session?.status === "running";
+  const isWatching = session?.status === "watching";
   const actorMessages = session?.actorMessages ?? [];
   const narratorMessages = session?.narratorMessages ?? [];
   const activeSkill =
@@ -690,7 +691,7 @@ export function ChatPanel({
             >
               <Wrench size={13} />
               <span>干活模型</span>
-              {(isRunning || sendingActor) && <i className="chat-pulse-dot" />}
+              {(isRunning || sendingActor || isWatching) && <i className="chat-pulse-dot" />}
             </button>
             <button
               type="button"

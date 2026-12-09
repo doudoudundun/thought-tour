@@ -157,6 +157,8 @@ export function ConfigDrawer({
   const [narratorApiKey, setNarratorApiKey] = useState("");
   const [narratorEffort, setNarratorEffort] = useState<ReasoningEffort>("off");
   const [stepEffort, setStepEffort] = useState<ReasoningEffort | "">("");
+  const [stepModel, setStepModel] = useState("");
+  const [autoEffortByStep, setAutoEffortByStep] = useState(true);
 
   const [saving, setSaving] = useState(false);
   const [savedTip, setSavedTip] = useState(false);
@@ -204,6 +206,8 @@ export function ConfigDrawer({
     setNarratorApiKey("");
     setNarratorEffort(nextConfig.narrator.reasoningEffort ?? "off");
     setStepEffort(nextConfig.narrator.stepReasoningEffort ?? "");
+    setStepModel(nextConfig.narrator.stepModel ?? "");
+    setAutoEffortByStep(nextConfig.narrator.autoEffortByStep !== false);
   };
 
   useEffect(() => {
@@ -471,6 +475,8 @@ export function ConfigDrawer({
           enabled: narratorEnabled,
           language: narratorLang,
           stepReasoningEffort: stepEffort,
+          stepModel: stepModel.trim(),
+          autoEffortByStep,
           ...(narratorSource === "acp"
             ? {
                 source: "acp",
@@ -579,7 +585,9 @@ export function ConfigDrawer({
         narratorModel !== config.narrator.model ||
         narratorApiKey.trim() !== "" ||
         narratorEffort !== (config.narrator.reasoningEffort ?? "off") ||
-        stepEffort !== (config.narrator.stepReasoningEffort ?? ""))
+        stepEffort !== (config.narrator.stepReasoningEffort ?? "") ||
+        stepModel.trim() !== (config.narrator.stepModel ?? "") ||
+        autoEffortByStep !== (config.narrator.autoEffortByStep !== false))
   );
   isDirtyRef.current = isDirty;
 
@@ -936,7 +944,7 @@ export function ConfigDrawer({
 
                 <div className="field-group">
                   <label className="field-label" htmlFor="narrator-step-effort">
-                    步骤精讲推理档位
+                    步骤精讲推理档位上限
                   </label>
                   <select
                     id="narrator-step-effort"
@@ -947,7 +955,7 @@ export function ConfigDrawer({
                       setStepEffort(event.target.value as ReasoningEffort | "")
                     }
                   >
-                    <option value="">跟随追问档位</option>
+                    <option value="">智能默认（步骤上限 medium，追问保持主档位）</option>
                     <option value="off">off</option>
                     <option value="low">low</option>
                     <option value="medium">medium</option>
@@ -956,9 +964,34 @@ export function ConfigDrawer({
                     <option value="max">max</option>
                   </select>
                   <p className="field-hint">
-                    步骤卡片可用更快档位降低等待与消耗；对话追问仍使用上方的主推理档位。
+                    默认会按步骤复杂度自动分层（扫描/简单搜索用 low，代码精读用 medium），左侧追问与总结仍使用主推理档位。
                   </p>
                 </div>
+
+                <div className="field-group">
+                  <label className="field-label" htmlFor="narrator-step-model">
+                    步骤精讲专用模型（可选）
+                  </label>
+                  <input
+                    id="narrator-step-model"
+                    className="input"
+                    type="text"
+                    value={stepModel}
+                    disabled={!narratorEnabled}
+                    placeholder="留空沿用主模型（如填入轻快模型名加速单步卡片）"
+                    onChange={(event) => setStepModel(event.target.value)}
+                  />
+                </div>
+
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={autoEffortByStep}
+                    disabled={!narratorEnabled}
+                    onChange={(event) => setAutoEffortByStep(event.target.checked)}
+                  />
+                  <span>按步骤复杂度自动分层推理档位（扫描/单命中搜索自动降档为 low）</span>
+                </label>
               </div>
             </section>
           )}

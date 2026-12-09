@@ -513,6 +513,7 @@ export function App() {
                 onNext={wb.nextStep}
                 onSelect={(index) => void wb.selectStep(index)}
                 onToggleLiveFollow={wb.toggleLiveFollow}
+                onSyncSession={(action) => void wb.syncSession(action)}
                 onSetPopover={setGuidePopover}
                 onTogglePin={() => setPinBlast((value) => !value)}
                 onRenarrate={wb.renarrateStep}

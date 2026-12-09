@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { AlertTriangle, ArrowRight, RefreshCw, ShieldCheck, ShieldAlert } from "lucide-react";
+import { AlertTriangle, ArrowRight } from "lucide-react";
 import type { StepActionKind, TourStep } from "@thought-tour/shared";
 import { ChatMarkdownBody } from "../../components/ChatMarkdownBody.js";
 import type {
@@ -8,7 +8,7 @@ import type {
   NextStepLinkInfo,
   PriorStepAnchor,
   ScannableTextBlocks,
-  StepActionSummary,
+  StepActionPresentation,
   StepContractBridge,
   StepEvidenceResult
 } from "../../lib/stepPresentation.js";
@@ -23,7 +23,7 @@ export interface GuideStepBodyProps {
   activeStep: TourStep;
   stepDirection: "forward" | "backward";
   isVsCodeEmbed: boolean;
-  action: StepActionSummary;
+  action: StepActionPresentation;
   renderActionIcon: (kind: StepActionKind) => ReactNode;
   priorAnchor: PriorStepAnchor | null;
   nextStepLink?: NextStepLinkInfo | null;
@@ -99,9 +99,7 @@ export function GuideStepBody({
   onUnpinNote,
   onOpenContextPopover
 }: GuideStepBodyProps) {
-  const [groundingOpen, setGroundingOpen] = useState(false);
   const [summaryOpen, setSummaryOpen] = useState(true);
-  const grounding = activeStep.narrator.grounding;
   const codeExplanation = (activeStep.narrator.codeExplanation ?? [])
     .map((item) => item.trim())
     .filter(Boolean);
@@ -109,13 +107,53 @@ export function GuideStepBody({
 
   return (
     <div className="guide-card-scroll">
-      <div className="guide-action-bar">
-        <span className="guide-row-tag is-action">做了</span>
-        <span className="guide-action-main">
-          {renderActionIcon(activeStep.actionKind)}
-          <code className="guide-tool-name">{action.toolLabel}</code>
-          {action.targetLabel &&
-            (action.targetFile ? (
+      {priorAnchor?.isCrossTurn && (
+        <div className="guide-turn-divider" role="note" aria-label="新对话轮次分割提示">
+          <div className="guide-turn-divider-head">
+            <span className="guide-turn-divider-pill">
+              新轮次 · 第 {priorAnchor.currentTurnIndex ?? (activeStep.turnIndex ?? 2)} 轮对话
+            </span>
+            <button
+              type="button"
+              className="guide-turn-divider-prev"
+              onClick={() => {
+                onPauseAutoPlay();
+                onSelect(priorAnchor.stepIndex);
+              }}
+              title={`回看上一轮（第 ${priorAnchor.priorTurnIndex ?? 1} 轮）的最后一步 #${priorAnchor.stepIndex + 1}`}
+            >
+              上轮止于 #{priorAnchor.stepIndex + 1}
+            </button>
+          </div>
+          {priorAnchor.currentTurnPrompt && (
+            <p className="guide-turn-divider-prompt" title={priorAnchor.currentTurnPrompt}>
+              本轮提问：{priorAnchor.currentTurnPrompt}
+            </p>
+          )}
+        </div>
+      )}
+
+      <section
+        className={`guide-action-card is-accent-${action.accent}`}
+        aria-label="本步执行动作"
+      >
+        <div className="guide-action-head">
+          <div className="guide-action-kicker">
+            <span className="guide-action-tag">做了</span>
+            <span className="guide-action-verb">
+              {renderActionIcon(activeStep.actionKind)}
+              <span>{action.verb}</span>
+            </span>
+            <code className="guide-tool-name">{action.toolLabel}</code>
+          </div>
+          {action.statLabel && (
+            <span className="guide-action-stat input-mono">{action.statLabel}</span>
+          )}
+        </div>
+
+        <div className="guide-action-body">
+          {action.targetFile ? (
+            <div className="guide-action-target-row">
               <button
                 type="button"
                 className="guide-action-target is-link"
@@ -126,88 +164,67 @@ export function GuideStepBody({
               >
                 {isVsCodeEmbed ? fileBasename(action.targetFile) : action.targetLabel}
               </button>
-            ) : (
+              {action.rangeLabel && (
+                <span className="guide-action-range input-mono">{action.rangeLabel}</span>
+              )}
+              {!isVsCodeEmbed && action.symbolLabel && (
+                <span className="guide-action-symbol input-mono" title={action.symbolLabel}>
+                  {action.symbolLabel}
+                </span>
+              )}
+            </div>
+          ) : action.queryText ? (
+            <div className="guide-action-query-wrap">
+              <span className="guide-action-query" title={action.queryText}>
+                {action.queryText}
+              </span>
+              {(action.scopeLabel || (action.focusFiles && action.focusFiles.length > 0)) && (
+                <div className="guide-action-submeta">
+                  {action.scopeLabel && (
+                    <span className="guide-action-subtag input-mono">
+                      范围 {action.scopeLabel}
+                    </span>
+                  )}
+                  {action.focusFiles && action.focusFiles.length > 0 && (
+                    <span className="guide-action-focus-group">
+                      <span className="guide-action-focus-label">聚焦</span>
+                      {action.focusFiles.map((file) => (
+                        <button
+                          key={file}
+                          type="button"
+                          className="guide-action-focus-chip input-mono"
+                          onClick={() => onInspectFile(file)}
+                          title={`点击查看聚焦文件 ${file}`}
+                        >
+                          {fileBasename(file)}
+                        </button>
+                      ))}
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : action.commandText ? (
+            <code className="guide-action-command" title={action.commandText}>
+              $ {action.commandText}
+            </code>
+          ) : action.targetLabel ? (
+            <div className="guide-action-target-row">
               <span className="guide-action-target" title={action.targetLabel}>
                 {action.targetLabel}
               </span>
-            ))}
-          {action.rangeLabel && (
-            <span className="guide-action-badge input-mono">{action.rangeLabel}</span>
-          )}
-          {!isVsCodeEmbed && action.symbolLabel && (
-            <span className="guide-action-badge is-symbol input-mono" title={action.symbolLabel}>
-              {action.symbolLabel}
-            </span>
-          )}
-        </span>
-        {activeStep.narrator.status === "pending" && (
-          <span className="guide-grounding-pill is-pending" role="status">
-            <RefreshCw size={11} className="spin" />
-            <span>AI 精讲中…</span>
-          </span>
-        )}
-        {activeStep.narrator.status !== "pending" && grounding && (
-          grounding.status === "flagged" ? (
-            <button
-              type="button"
-              className="guide-grounding-pill is-flagged"
-              onClick={() => setGroundingOpen((v) => !v)}
-              aria-expanded={groundingOpen}
-              title={`引用核验分数 ${Math.round(grounding.score * 100)}%，点击查看待核验详情`}
-            >
-              <ShieldAlert size={11} />
-              <span>待核验 {grounding.issues.length}</span>
-            </button>
-          ) : (
-            <span
-              className={`guide-grounding-pill is-${grounding.status}`}
-              title={
-                grounding.status === "repaired"
-                  ? `检测到幻觉引用后已自动修复 (核验率 ${Math.round(grounding.score * 100)}%)`
-                  : `文件路径与 AST 符号引用核验通过 (${grounding.verifiedClaims}/${grounding.checkedClaims})`
-              }
-            >
-              <ShieldCheck size={11} />
-              <span>{grounding.status === "repaired" ? "自动修复" : "引用已核验"}</span>
-            </span>
-          )
-        )}
-        {activeStep.narrator.status !== "pending" &&
-          !grounding &&
-          activeStep.narrator.source === "heuristic" && (
-          <span
-            className="guide-grounding-pill is-heuristic"
-            title="当前展示即时规则摘要，后台解说模型精讲完成后将自动更新，也可点击下方「AI 精讲」立即刷新"
-          >
-            <span>快速摘要</span>
-          </span>
-        )}
-        {activeStep.narrator.status !== "pending" &&
-          !grounding &&
-          activeStep.narrator.source === "llm" && (
-          <span
-            className="guide-grounding-pill is-verified"
-            title={
-              activeStep.narrator.model
-                ? `由解说模型 ${activeStep.narrator.model} 精讲生成`
-                : "由解说模型精讲生成"
-            }
-          >
-            <span>AI 精讲</span>
-          </span>
-        )}
-        {action.statLabel && <span className="guide-action-stat input-mono">{action.statLabel}</span>}
-      </div>
-      {grounding?.status === "flagged" && groundingOpen && (
-        <div className="guide-grounding-popover" role="region" aria-label="未核验引用详情">
-          {grounding.issues.slice(0, 5).map((issue, idx) => (
-            <div key={idx} className="guide-grounding-issue">
-              <code>{issue.token}</code>
-              <span>{issue.detail}</span>
+              {action.rangeLabel && (
+                <span className="guide-action-range input-mono">{action.rangeLabel}</span>
+              )}
+              {!isVsCodeEmbed && action.symbolLabel && (
+                <span className="guide-action-symbol input-mono" title={action.symbolLabel}>
+                  {action.symbolLabel}
+                </span>
+              )}
             </div>
-          ))}
+          ) : null}
         </div>
-      )}
+      </section>
 
       <div className="guide-why-row">
         <span className="guide-row-tag is-why">为何</span>
@@ -215,14 +232,20 @@ export function GuideStepBody({
           {priorAnchor && (
             <button
               type="button"
-              className="guide-prev-ref"
+              className={`guide-prev-ref${priorAnchor.isCrossTurn ? " is-cross-turn" : ""}`}
               onClick={() => {
                 onPauseAutoPlay();
                 onSelect(priorAnchor.stepIndex);
               }}
-              title={`对照第 #${priorAnchor.stepIndex + 1} 步结果：${priorAnchor.whatFound}`}
+              title={
+                priorAnchor.isCrossTurn
+                  ? `跨轮对照上一轮第 #${priorAnchor.stepIndex + 1} 步：${priorAnchor.whatFound}`
+                  : `对照第 #${priorAnchor.stepIndex + 1} 步结果：${priorAnchor.whatFound}`
+              }
             >
-              ← 接 #{priorAnchor.stepIndex + 1}
+              {priorAnchor.isCrossTurn
+                ? `上轮 #${priorAnchor.stepIndex + 1}`
+                : `← 接 #${priorAnchor.stepIndex + 1}`}
             </button>
           )}
           {priorAnchor?.isParallelWithPrior && (
@@ -294,23 +317,43 @@ export function GuideStepBody({
         {showEvidenceChips && (
           <div className="guide-evidence-chips">
             {isBucketedGlob &&
-              strongHighlightFiles.map((item) => (
-                <button
-                  key={`hl:${item.file}`}
-                  type="button"
-                  className={`guide-evidence-chip is-tier-${item.tier}`}
-                  onClick={() => onInspectFile(item.file)}
-                  title={`重点文件 · ${item.file}（点击查看）`}
-                >
-                  <span className="guide-evidence-label">{fileBasename(item.file)}</span>
-                  <span className={`guide-evidence-tier is-${item.tier}`}>{item.badge}</span>
-                </button>
-              ))}
+              strongHighlightFiles.map((item) => {
+                const badgeTone =
+                  item.tier === "next"
+                    ? "next"
+                    : item.stepIndex !== undefined
+                      ? "upcoming"
+                      : "key";
+                return (
+                  <button
+                    key={`hl:${item.file}`}
+                    type="button"
+                    className={`guide-evidence-chip is-tier-${badgeTone}`}
+                    onClick={() => onInspectFile(item.file)}
+                    title={`重点文件 · ${item.file}（点击查看）`}
+                  >
+                    <span className="guide-evidence-label">{fileBasename(item.file)}</span>
+                    <span className={`guide-evidence-tier is-${badgeTone}`}>{item.badge}</span>
+                  </button>
+                );
+              })}
 
             {evidence.chips.map((chip, idx) => {
-              const imp = chip.file ? importantMap.get(chip.file) : undefined;
-              const tierClass =
-                !isBucketedGlob && imp && imp.tier !== "entry" ? ` is-tier-${imp.tier}` : "";
+              const imp = !chip.excluded && chip.file ? importantMap.get(chip.file) : undefined;
+              const isImmediateNext = !isBucketedGlob && imp?.tier === "next";
+              const isUpcomingBadge =
+                !isBucketedGlob &&
+                imp &&
+                imp.tier !== "next" &&
+                imp.tier !== "entry" &&
+                imp.stepIndex !== undefined;
+              const tierClass = chip.excluded
+                ? " is-excluded"
+                : isImmediateNext
+                  ? " is-tier-next"
+                  : !isBucketedGlob && imp && imp.tier === "key" && imp.stepIndex === undefined
+                    ? " is-tier-key"
+                    : "";
               return chip.file ? (
                 <button
                   key={`${idx}:${chip.file}:${chip.line ?? ""}`}
@@ -321,9 +364,13 @@ export function GuideStepBody({
                 >
                   <span className="guide-evidence-label">{chip.label}</span>
                   {chip.meta && <span className="guide-evidence-meta">{chip.meta}</span>}
-                  {!isBucketedGlob && imp && imp.tier !== "entry" && (
-                    <span className={`guide-evidence-tier is-${imp.tier}`}>{imp.badge}</span>
-                  )}
+                  {chip.excluded ? (
+                    <span className="guide-evidence-tier is-excluded">已排除</span>
+                  ) : isImmediateNext && imp ? (
+                    <span className="guide-evidence-tier is-next">{imp.badge}</span>
+                  ) : isUpcomingBadge && imp ? (
+                    <span className="guide-evidence-tier is-upcoming">{imp.badge}</span>
+                  ) : null}
                 </button>
               ) : (
                 <span
@@ -411,18 +458,26 @@ export function GuideStepBody({
             {(nextStepLink || contractBridge) && (
               <button
                 type="button"
-                className="guide-next-ref"
+                className={`guide-next-ref${nextStepLink?.isNewTurnStart ? " is-new-turn" : ""}`}
                 onClick={() => {
                   onPauseAutoPlay();
                   onSelect(nextStepLink?.stepIndex ?? contractBridge!.nextStepIndex);
                 }}
-                title={`跳转到第 #${
-                  (nextStepLink?.stepIndex ?? contractBridge!.nextStepIndex) + 1
-                } 步${nextStepLink?.targetLabel ? `（${nextStepLink.toolLabel} ${nextStepLink.targetLabel}）` : "对照使用位置"}`}
+                title={
+                  nextStepLink?.isNewTurnStart
+                    ? `进入第 ${nextStepLink.nextTurnIndex ?? 2} 轮新对话（#${nextStepLink.stepIndex + 1}）${nextStepLink.nextTurnPrompt ? `：${nextStepLink.nextTurnPrompt}` : ""}`
+                    : `跳转到第 #${
+                        (nextStepLink?.stepIndex ?? contractBridge!.nextStepIndex) + 1
+                      } 步${nextStepLink?.targetLabel ? `（${nextStepLink.toolLabel} ${nextStepLink.targetLabel}）` : "对照使用位置"}`
+                }
               >
                 <ArrowRight size={11} />
-                <span>#{(nextStepLink?.stepIndex ?? contractBridge!.nextStepIndex) + 1}</span>
-                {nextStepLink && (
+                <span>
+                  {nextStepLink?.isNewTurnStart
+                    ? `第 ${nextStepLink.nextTurnIndex ?? 2} 轮 #${nextStepLink.stepIndex + 1}`
+                    : `#${(nextStepLink?.stepIndex ?? contractBridge!.nextStepIndex) + 1}`}
+                </span>
+                {nextStepLink && !nextStepLink.isNewTurnStart && (
                   <span className="guide-next-ref-target">
                     {nextStepLink.targetLabel
                       ? `${nextStepLink.toolLabel} ${nextStepLink.targetLabel}`

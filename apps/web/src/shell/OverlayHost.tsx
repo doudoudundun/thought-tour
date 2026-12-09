@@ -104,6 +104,9 @@ export function OverlayHost({
         <LazyConversationHandoffDrawer
           open
           hasGraph={Boolean(wb.graph)}
+          hasActiveRepoSession={Boolean(
+            wb.graph && wb.session && wb.session.repoRoot === wb.graph.repoRoot && wb.session.steps.length > 0
+          )}
           repoRoot={wb.graph?.repoRoot}
           config={wb.config}
           acpAgents={wb.acpAgents}

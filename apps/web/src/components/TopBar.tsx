@@ -208,7 +208,7 @@ export function TopBar({
   };
 
   const isActiveSessionRunning =
-    runningTask || session?.status === "running" || session?.status === "watching";
+    runningTask || session?.status === "running";
 
   const handleTaskSubmit = (e: FormEvent) => {
     e.preventDefault();

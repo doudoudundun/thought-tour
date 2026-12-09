@@ -38,7 +38,8 @@ const STAGE_KIND_BADGES: Record<SessionStageKind, string> = {
 const NOISE_REASON_LABELS = {
   "loop-repeat": "重复打转",
   hallucination: "幻觉路径",
-  "empty-spin": "空转思考"
+  "empty-spin": "空转思考",
+  "history-context": "读取历史对话"
 } as const;
 
 function fileBasename(relPath?: string): string {
@@ -204,11 +205,28 @@ export function GuidePopovers({
               const hasHeuristic = steps
                 .slice(phase.startStep, phase.endStep + 1)
                 .some((step) => step.narrator.source === "heuristic");
+              const phaseTurn = phase.turnIndex ?? steps[phase.startStep]?.turnIndex ?? 1;
+              const prevPhase = pIdx > 0 ? stageModel.phases[pIdx - 1] : undefined;
+              const prevPhaseTurn = prevPhase
+                ? (prevPhase.turnIndex ?? steps[prevPhase.startStep]?.turnIndex ?? 1)
+                : 0;
+              const showTurnBanner = stageModel.turnCount > 1 && (pIdx === 0 || phaseTurn !== prevPhaseTurn);
+              const turnSummary = session?.turns?.find((t) => t.turnIndex === phaseTurn);
+              const turnPrompt =
+                phase.turnPrompt || turnSummary?.prompt || steps[phase.startStep]?.turnPrompt;
               return (
-                <div
-                  key={`${phase.startStep}-${pIdx}`}
-                  className={`guide-stage-item${isCurrent ? " is-current" : ""}`}
-                >
+                <div key={`${phase.startStep}-${pIdx}`} className="guide-stage-slot">
+                  {showTurnBanner && (
+                    <div className="guide-turn-banner" role="separator" aria-label={`第 ${phaseTurn} 轮对话`}>
+                      <span className="guide-turn-banner-tag">第 {phaseTurn} 轮对话</span>
+                      {turnPrompt && (
+                        <span className="guide-turn-banner-prompt" title={turnPrompt}>
+                          {turnPrompt}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  <div className={`guide-stage-item${isCurrent ? " is-current" : ""}`}>
                   <button
                     type="button"
                     className="guide-stage-item-main"
@@ -291,6 +309,7 @@ export function GuidePopovers({
                         <span>导出阶段</span>
                       </button>
                     )}
+                  </div>
                   </div>
                 </div>
               );
@@ -416,7 +435,30 @@ export function GuidePopovers({
                 const visibleRows = hasActiveOutside ? [...shown, hasActiveOutside] : shown;
                 return matched.length ? (
                   <>
-                    {visibleRows.map(({ step, idx }) => renderRow(step, idx))}
+                    {visibleRows.map(({ step, idx }, rowPos) => {
+                      const curTurn = step.turnIndex ?? 1;
+                      const prevRowTurn =
+                        rowPos > 0 ? (visibleRows[rowPos - 1]?.step.turnIndex ?? 1) : 0;
+                      const showFlatTurnBanner =
+                        stageModel.turnCount > 1 && (rowPos === 0 || curTurn !== prevRowTurn);
+                      const turnSummary = session?.turns?.find((t) => t.turnIndex === curTurn);
+                      const flatPrompt = step.turnPrompt || turnSummary?.prompt;
+                      return (
+                        <div key={step.id}>
+                          {showFlatTurnBanner && (
+                            <div className="guide-turn-banner" role="separator">
+                              <span className="guide-turn-banner-tag">第 {curTurn} 轮对话</span>
+                              {flatPrompt && (
+                                <span className="guide-turn-banner-prompt" title={flatPrompt}>
+                                  {flatPrompt}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          {renderRow(step, idx)}
+                        </div>
+                      );
+                    })}
                     {matched.length > visibleRows.length && (
                       <button
                         type="button"
@@ -456,8 +498,28 @@ export function GuidePopovers({
                     !slicedRows.some((item) => item.idx === activeIndex) &&
                     slice.find((item) => item.idx === activeIndex);
                   const shownRows = extraActive ? [...slicedRows, extraActive] : slicedRows;
+                  const phaseTurn = phase.turnIndex ?? steps[phase.startStep]?.turnIndex ?? 1;
+                  const prevPhase = pIdx > 0 ? phases[pIdx - 1] : undefined;
+                  const prevPhaseTurn = prevPhase
+                    ? (prevPhase.turnIndex ?? steps[prevPhase.startStep]?.turnIndex ?? 1)
+                    : 0;
+                  const showGroupTurnBanner =
+                    stageModel.turnCount > 1 && (pIdx === 0 || phaseTurn !== prevPhaseTurn);
+                  const turnSummary = session?.turns?.find((t) => t.turnIndex === phaseTurn);
+                  const groupTurnPrompt =
+                    phase.turnPrompt || turnSummary?.prompt || steps[phase.startStep]?.turnPrompt;
                   return (
                     <div key={`${phase.startStep}-${pIdx}`} className="guide-step-phase-group">
+                      {showGroupTurnBanner && (
+                        <div className="guide-turn-banner" role="separator">
+                          <span className="guide-turn-banner-tag">第 {phaseTurn} 轮对话</span>
+                          {groupTurnPrompt && (
+                            <span className="guide-turn-banner-prompt" title={groupTurnPrompt}>
+                              {groupTurnPrompt}
+                            </span>
+                          )}
+                        </div>
+                      )}
                       <button
                         type="button"
                         className={`guide-step-phase-head${isCurrentPhase ? " is-current" : ""}`}
@@ -509,7 +571,7 @@ export function GuidePopovers({
       {popover === "noise" && (
         <>
           <div className="guide-popover-head">
-            <span>已精简 {session?.filteredNoiseCount ?? session?.filteredNoiseSteps?.length ?? 0} 步打转</span>
+            <span>已精简 {session?.filteredNoiseCount ?? session?.filteredNoiseSteps?.length ?? 0} 步无关项</span>
             <button type="button" className="btn-icon" onClick={onClose} aria-label="关闭精简详情">
               <X size={13} />
             </button>

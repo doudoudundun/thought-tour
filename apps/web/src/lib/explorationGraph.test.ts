@@ -740,4 +740,36 @@ describe("exploration graph", () => {
     expect(sequentialSymbolEdge.isParallel).toBeUndefined();
     expect(sequentialSymbolEdge.label).toBe("→ splitSentences");
   });
+
+  it("marks cross-turn trail hops with isNewTurn and turn labels instead of treating them as parallel", () => {
+    const sameReasoning = "Continue exploring the next file from the repository architecture.";
+    const multiTurnTimeline = [
+      step(0, {
+        turnIndex: 1,
+        turnPrompt: "第一轮分析入口",
+        phase: "read",
+        actionKind: "read",
+        primaryFile: serverEntry,
+        rawReasoning: sameReasoning
+      }),
+      step(1, {
+        turnIndex: 2,
+        turnPrompt: "第二轮追踪加载器",
+        phase: "read",
+        actionKind: "read",
+        primaryFile: loader,
+        rawReasoning: sameReasoning
+      })
+    ];
+
+    const res = buildExplorationGraph(graph, session(1, multiTurnTimeline));
+    const hop = res.edges.find(
+      (e) => e.kind === "trail" && e.from === serverEntry && e.to === loader
+    )!;
+    expect(hop.isNewTurn).toBe(true);
+    expect(hop.turnIndex).toBe(2);
+    expect(hop.isParallel).toBeUndefined();
+    expect(hop.label).toContain("第 2 轮");
+    expect(describeExplorationEdge(hop, graph).badge).toContain("新轮次 · 第 2 轮");
+  });
 });

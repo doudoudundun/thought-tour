@@ -11,6 +11,8 @@ export interface ScrubberItem {
   end: number;
   targetIdx: number;
   phaseBoundary: boolean;
+  turnBoundary?: boolean;
+  turnIndex?: number;
   hasPivot: boolean;
 }
 
@@ -19,6 +21,9 @@ export interface StageModel {
   activePhaseIdx: number;
   pivotSet: Set<number>;
   scrubberItems: ScrubberItem[];
+  turnCount: number;
+  activeTurnIndex: number;
+  turnStarts: Set<number>;
 }
 
 export function cleanStepTitle(step: TourStep): string {
@@ -83,6 +88,24 @@ export function buildStageModel(session: TourSession | null, activeIndex: number
 
   const n = steps.length;
   const phaseStarts = new Set(phases.map((p) => p.startStep).filter((s) => s > 0));
+  const turnStarts = new Set<number>();
+  const distinctTurns = new Set<number>();
+  for (let i = 0; i < n; i++) {
+    const t = typeof steps[i]?.turnIndex === "number" && steps[i]!.turnIndex! > 0 ? steps[i]!.turnIndex! : 1;
+    distinctTurns.add(t);
+    if (i > 0) {
+      const prevT =
+        typeof steps[i - 1]?.turnIndex === "number" && steps[i - 1]!.turnIndex! > 0
+          ? steps[i - 1]!.turnIndex!
+          : 1;
+      if (t !== prevT) turnStarts.add(i);
+    }
+  }
+  const turnCount = Math.max(distinctTurns.size, session?.turns?.length ?? 0);
+  const activeTurnIndex =
+    typeof steps[activeIndex]?.turnIndex === "number" && steps[activeIndex]!.turnIndex! > 0
+      ? steps[activeIndex]!.turnIndex!
+      : 1;
   const scrubberItems: ScrubberItem[] = [];
 
   if (n > 0 && n <= MAX_SCRUBBER_BUCKETS) {
@@ -93,6 +116,8 @@ export function buildStageModel(session: TourSession | null, activeIndex: number
         end: i,
         targetIdx: i,
         phaseBoundary: phaseStarts.has(i),
+        turnBoundary: turnStarts.has(i),
+        turnIndex: steps[i].turnIndex,
         hasPivot: pivotSet.has(i)
       });
     }
@@ -101,9 +126,11 @@ export function buildStageModel(session: TourSession | null, activeIndex: number
       const start = Math.floor((b * n) / MAX_SCRUBBER_BUCKETS);
       const end = Math.max(start, Math.floor(((b + 1) * n) / MAX_SCRUBBER_BUCKETS) - 1);
       let phaseBoundary = false;
+      let turnBoundary = false;
       let hasPivot = false;
       for (let s = start; s <= end; s++) {
         if (phaseStarts.has(s)) phaseBoundary = true;
+        if (turnStarts.has(s)) turnBoundary = true;
         if (pivotSet.has(s)) hasPivot = true;
       }
       scrubberItems.push({
@@ -112,12 +139,14 @@ export function buildStageModel(session: TourSession | null, activeIndex: number
         end,
         targetIdx: activeIndex >= start && activeIndex <= end ? activeIndex : start,
         phaseBoundary,
+        turnBoundary,
+        turnIndex: steps[start]?.turnIndex,
         hasPivot
       });
     }
   }
 
-  return { phases, activePhaseIdx, pivotSet, scrubberItems };
+  return { phases, activePhaseIdx, pivotSet, scrubberItems, turnCount, activeTurnIndex, turnStarts };
 }
 
 export function matchesStepFilter(

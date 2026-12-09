@@ -896,3 +896,20 @@
   justify-content: center;
   height: 28px;
 }
+
+.exploration-edge.trail.is-new-turn {
+  stroke: var(--amber, #f59e0b);
+  stroke-dasharray: 6 4;
+  stroke-width: 2.1;
+}
+
+.edge-transition-pill.is-new-turn rect {
+  fill: var(--bg-surface-solid);
+  stroke: var(--amber, #f59e0b);
+  stroke-dasharray: 4 2;
+}
+
+.edge-transition-pill.is-new-turn text {
+  fill: var(--amber, #f59e0b);
+  font-weight: 700;
+}

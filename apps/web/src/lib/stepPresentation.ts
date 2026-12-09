@@ -1,4 +1,11 @@
-import type { CodeGraph, StepActionKind, SymbolKind, TourSession, TourStep } from "@thought-tour/shared";
+import {
+  isNoisePath,
+  type CodeGraph,
+  type StepActionKind,
+  type SymbolKind,
+  type TourSession,
+  type TourStep
+} from "@thought-tour/shared";
 
 export interface StepActionSummary {
   toolLabel: string;
@@ -10,6 +17,17 @@ export interface StepActionSummary {
   statLabel?: string;
 }
 
+export type StepActionAccent = "search" | "read" | "edit" | "deps" | "bash" | "summary";
+
+export interface StepActionPresentation extends StepActionSummary {
+  verb: string;
+  accent: StepActionAccent;
+  queryText?: string;
+  scopeLabel?: string;
+  focusFiles?: string[];
+  commandText?: string;
+}
+
 export type StepEvidenceTone = "teal" | "emerald" | "violet" | "amber" | "neutral";
 
 export interface StepEvidenceChip {
@@ -18,6 +36,7 @@ export interface StepEvidenceChip {
   file?: string;
   line?: number;
   tone: StepEvidenceTone;
+  excluded?: boolean;
   tooltip?: string;
 }
 
@@ -34,6 +53,11 @@ export interface PriorStepAnchor {
   title: string;
   whatFound: string;
   isParallelWithPrior?: boolean;
+  /** True when the current step starts a brand-new conversation turn after the previous step. */
+  isCrossTurn?: boolean;
+  priorTurnIndex?: number;
+  currentTurnIndex?: number;
+  currentTurnPrompt?: string;
 }
 
 export interface NextStepLinkInfo {
@@ -41,6 +65,10 @@ export interface NextStepLinkInfo {
   toolLabel: string;
   targetLabel?: string;
   isParallelWithCurrent: boolean;
+  /** True when the next step starts a new conversation turn. */
+  isNewTurnStart?: boolean;
+  nextTurnIndex?: number;
+  nextTurnPrompt?: string;
 }
 
 function basename(path: string): string {
@@ -263,6 +291,150 @@ export function formatStepAction(step: TourStep): StepActionSummary {
   }
 }
 
+function resolveActionVerb(step: TourStep, toolLabel: string): string {
+  switch (toolLabel) {
+    case "pack_context":
+      return "语义召回";
+    case "find_symbol":
+      return "定位符号";
+    case "find_references":
+      return "查找引用";
+    case "search_code":
+      return "搜索代码";
+    case "read_symbol":
+      return "精读符号";
+    case "read_file":
+      return "阅读源码";
+    case "get_repo_overview":
+      return "项目全景";
+    case "list_files":
+      return "扫描目录";
+    case "inspect_dependencies":
+      return "追踪依赖";
+    case "propose_edit":
+    case "edit_file":
+      return "修改代码";
+    case "write_file":
+      return "写入文件";
+    case "git_diff":
+      return "查看变更";
+    default:
+      break;
+  }
+  switch (step.actionKind) {
+    case "grep":
+      return "搜索代码";
+    case "glob":
+      return "扫描目录";
+    case "read":
+      return "阅读源码";
+    case "deps":
+      return "追踪依赖";
+    case "edit":
+      return "修改代码";
+    case "write":
+      return "写入文件";
+    case "bash":
+      return "执行命令";
+    case "summary":
+      return "阶段总结";
+    default:
+      return "推理分析";
+  }
+}
+
+function resolveActionAccent(kind: StepActionKind): StepActionAccent {
+  switch (kind) {
+    case "grep":
+    case "glob":
+      return "search";
+    case "read":
+      return "read";
+    case "edit":
+    case "write":
+      return "edit";
+    case "deps":
+      return "deps";
+    case "bash":
+      return "bash";
+    default:
+      return "summary";
+  }
+}
+
+/** Enrich a step's action summary with human-readable Chinese verb, structured query/scope, and accent category. */
+export function describeStepAction(
+  step: TourStep,
+  baseSummary?: StepActionSummary
+): StepActionPresentation {
+  const base = baseSummary ?? formatStepAction(step);
+  const args = step.toolArgs;
+  const verb = resolveActionVerb(step, base.toolLabel);
+  const accent = resolveActionAccent(step.actionKind);
+
+  const queryText =
+    step.actionKind === "grep"
+      ? stringArg(args, "query") ?? stringArg(args, "name") ?? stringArg(args, "pattern")
+      : undefined;
+  const scopeLabel = step.actionKind === "grep" ? stringArg(args, "path") : undefined;
+  const rawFocus = args?.focusFiles;
+  const focusFiles = Array.isArray(rawFocus)
+    ? rawFocus
+        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+        .map((item) => item.trim())
+        .slice(0, 6)
+    : undefined;
+  const commandText =
+    step.actionKind === "bash" && base.toolLabel !== "git_diff"
+      ? stringArg(args, "command") ?? stringArg(args, "cmd")
+      : undefined;
+
+  const targetLabel =
+    step.actionKind === "summary" && (!base.targetLabel || base.targetLabel === "summary")
+      ? "汇总探索脉络与架构结论"
+      : base.targetLabel;
+
+  return {
+    ...base,
+    targetLabel,
+    verb,
+    accent,
+    ...(queryText ? { queryText } : {}),
+    ...(scopeLabel ? { scopeLabel } : {}),
+    ...(focusFiles && focusFiles.length > 0 ? { focusFiles } : {}),
+    ...(commandText ? { commandText } : {})
+  };
+}
+
+/** Return files explicitly discarded or noise-path artifacts for a step (unless directly read/edited). */
+export function extractExcludedStepFiles(
+  step: TourStep | null,
+  candidateFiles: string[]
+): Set<string> {
+  const excluded = new Set<string>();
+  if (!step) return excluded;
+  const pool = dedupeStrings([
+    ...candidateFiles,
+    ...(step.primaryFile ? [step.primaryFile] : []),
+    ...step.targetFiles,
+    ...(step.searchHits ?? []).map((hit) => hit.file).filter(Boolean)
+  ]);
+  const discarded = step.narrator.discardedHypothesis?.trim();
+  if (discarded) {
+    for (const file of extractMentionedFiles([discarded], pool)) {
+      excluded.add(file);
+    }
+  }
+  const isDirectInspect =
+    step.actionKind === "read" || step.actionKind === "edit" || step.actionKind === "write";
+  for (const file of pool) {
+    if (!isNoisePath(file)) continue;
+    if (isDirectInspect && step.primaryFile === file) continue;
+    excluded.add(file);
+  }
+  return excluded;
+}
+
 /** Extract concrete post-execution results and clickable evidence chips for a step. */
 export function extractStepEvidence(step: TourStep): StepEvidenceResult {
   const rawOutput = step.toolOutputPreview?.trim() || undefined;
@@ -356,20 +528,26 @@ export function extractStepEvidence(step: TourStep): StepEvidenceResult {
           });
         }
       }
-      const sorted = [...byFile.entries()].sort(
-        (a, b) => b[1].count - a[1].count || a[1].order - b[1].order
-      );
+      const excludedFiles = extractExcludedStepFiles(step, [...byFile.keys()]);
+      const sorted = [...byFile.entries()].sort((a, b) => {
+        const aEx = excludedFiles.has(a[0]) ? 1 : 0;
+        const bEx = excludedFiles.has(b[0]) ? 1 : 0;
+        if (aEx !== bEx) return aEx - bEx;
+        return b[1].count - a[1].count || a[1].order - b[1].order;
+      });
       overflowCount = Math.max(0, sorted.length - 5);
       for (const [file, info] of sorted.slice(0, 5)) {
+        const isExcluded = excludedFiles.has(file);
         chips.push({
           label: `${basename(file)}${info.line ? `:${info.line}` : ""}`,
           meta: info.count > 1 ? `×${info.count}` : undefined,
           file,
           line: info.line,
-          tone: "teal",
+          tone: isExcluded ? "neutral" : "teal",
+          ...(isExcluded ? { excluded: true } : {}),
           tooltip: `${file}${info.line ? `:${info.line}` : ""}${
-            info.preview ? `\n${info.preview}` : ""
-          }`
+            isExcluded ? "（已排噪/排除）" : ""
+          }${info.preview ? `\n${info.preview}` : ""}`
         });
       }
       return { resultText, chips, overflowCount, rawOutput, rawLineCount };
@@ -491,8 +669,19 @@ export function sanitizeDiscardedHypothesis(text?: string): string | undefined {
   return clean;
 }
 
-function areParallelSteps(a?: TourStep, b?: TourStep): boolean {
+function isCrossTurnPair(a?: TourStep, b?: TourStep): boolean {
   if (!a || !b) return false;
+  return Boolean(
+    typeof a.turnIndex === "number" &&
+      typeof b.turnIndex === "number" &&
+      a.turnIndex > 0 &&
+      b.turnIndex > 0 &&
+      a.turnIndex !== b.turnIndex
+  );
+}
+
+function areParallelSteps(a?: TourStep, b?: TourStep): boolean {
+  if (!a || !b || isCrossTurnPair(a, b)) return false;
   const ra = (a.rawReasoning ?? "").replace(/\s+/g, " ").trim();
   const rb = (b.rawReasoning ?? "").replace(/\s+/g, " ").trim();
   return ra.length >= 20 && ra === rb;
@@ -514,12 +703,24 @@ export function getPriorStepAnchor(
     prev.narrator.whatFound.trim() ||
     clipOneLine(prev.toolOutputPreview, 160) ||
     prev.toolSummary;
-  const isParallelWithPrior = areParallelSteps(prev, curr);
+  const isCrossTurn = isCrossTurnPair(prev, curr);
+  const isParallelWithPrior = !isCrossTurn && areParallelSteps(prev, curr);
+  const currentTurnPrompt =
+    curr?.turnPrompt ||
+    session.turns?.find((t) => t.turnIndex === curr?.turnIndex)?.prompt;
   return {
     stepIndex: activeIndex - 1,
     title,
     whatFound,
-    ...(isParallelWithPrior ? { isParallelWithPrior: true } : {})
+    ...(isParallelWithPrior ? { isParallelWithPrior: true } : {}),
+    ...(isCrossTurn
+      ? {
+          isCrossTurn: true,
+          priorTurnIndex: prev.turnIndex,
+          currentTurnIndex: curr?.turnIndex,
+          ...(currentTurnPrompt ? { currentTurnPrompt } : {})
+        }
+      : {})
   };
 }
 
@@ -539,11 +740,22 @@ export function getNextStepLink(
   } else if (nextAction.targetLabel) {
     targetLabel = clipOneLine(nextAction.targetLabel, 36);
   }
+  const isNewTurnStart = isCrossTurnPair(curr, next);
+  const nextTurnPrompt =
+    next.turnPrompt ||
+    session.turns?.find((t) => t.turnIndex === next.turnIndex)?.prompt;
   return {
     stepIndex: next.index ?? activeIndex + 1,
     toolLabel: nextAction.toolLabel,
     targetLabel,
-    isParallelWithCurrent: areParallelSteps(curr, next)
+    isParallelWithCurrent: !isNewTurnStart && areParallelSteps(curr, next),
+    ...(isNewTurnStart
+      ? {
+          isNewTurnStart: true,
+          nextTurnIndex: next.turnIndex,
+          ...(nextTurnPrompt ? { nextTurnPrompt } : {})
+        }
+      : {})
   };
 }
 
@@ -744,12 +956,14 @@ export function computeImportantFileMap(
         pool
       )
     : new Set<string>();
+  const excludedSet = extractExcludedStepFiles(activeStep, pool);
 
   for (const file of pool) {
     const upcoming = upcomingMap.get(file);
     const isMentioned = mentionedSet.has(file);
     const isPrimary = activeStep?.primaryFile === file;
     const isEntry = entrySet.has(file);
+    const isExcluded = excludedSet.has(file);
 
     if (upcoming?.isImmediateNext) {
       map.set(file, {
@@ -764,7 +978,7 @@ export function computeImportantFileMap(
       continue;
     }
 
-    if (isPrimary || isMentioned) {
+    if ((isPrimary || isMentioned) && (!isExcluded || futurePrimarySet.has(file))) {
       map.set(file, {
         file,
         tier: "key",
@@ -789,7 +1003,7 @@ export function computeImportantFileMap(
       continue;
     }
 
-    if (isEntry) {
+    if (isEntry && !isExcluded) {
       map.set(file, {
         file,
         tier: "entry",
@@ -1472,7 +1686,7 @@ export function extractCodeBridgeBookmarks(
   if (activeStep.actionKind !== "read" || activeStep.primaryFile !== displayedFile) return [];
   const activeIndex = activeStep.index ?? session.activeStepIndex;
   const next = session.steps[activeIndex + 1];
-  if (!next) return [];
+  if (!next || next.actionKind === "glob" || isCrossTurnPair(activeStep, next)) return [];
 
   const terms: string[] = [];
   const addTerm = (value?: unknown) => {
@@ -1602,7 +1816,7 @@ export function analyzeStepContractBridge(
   const activeIndex = activeStep.index ?? session.activeStepIndex;
   if (activeIndex < 0) return null;
   const next = session.steps[activeIndex + 1];
-  if (!next || next.actionKind === "glob") return null;
+  if (!next || next.actionKind === "glob" || isCrossTurnPair(activeStep, next)) return null;
 
   const node = graph.nodes.find((n) => n.id === activeStep.primaryFile);
   if (!node || node.symbols.length === 0) return null;
@@ -1992,15 +2206,13 @@ export function tokenizeRichHighlights(
       if (edge.source === targetFile) upstreamFiles.add(edge.target);
     }
   }
-  const NOISE_GLOSS_FILE_RE =
-    /(?:^|\/)(?:tests?|__tests__|spec|runs|scripts|fixtures|examples|artifacts|mocks?|tmp)\/|^(?:tests?|runs)\/|(?:^|\/)(?:test_[^/]+|[^/]+(?:_test|\.test|\.spec)\.[^/]+)$/i;
   const crossFileSymbolMap = new Map<
     string,
     { file: string; startLine: number; endLine: number; kind: SymbolKind; signature?: string; score: number }
   >();
   if (options.graph) {
     for (const gNode of options.graph.nodes) {
-      if (gNode.id === targetFile || NOISE_GLOSS_FILE_RE.test(gNode.id)) continue;
+      if (gNode.id === targetFile || isNoisePath(gNode.id)) continue;
       const isUpstream = upstreamFiles.has(gNode.id);
       for (const sym of gNode.symbols) {
         if (sym.name.length < 3) continue;

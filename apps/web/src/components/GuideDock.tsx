@@ -16,6 +16,8 @@ import {
   Radio,
   RefreshCw,
   Search,
+  ShieldAlert,
+  ShieldCheck,
   Terminal
 } from "lucide-react";
 import type {
@@ -38,6 +40,8 @@ import {
   analyzeStepContractBridge,
   buildFallbackNextStepUsage,
   computeImportantFileMap,
+  describeStepAction,
+  extractExcludedStepFiles,
   extractStepEvidence,
   extractStepPitfalls,
   formatScannablePoints,
@@ -82,6 +86,7 @@ interface GuideDockProps {
   onNext: () => void;
   onSelect: (index: number) => void;
   onToggleLiveFollow: (liveFollow: boolean) => void;
+  onSyncSession?: (action: "sync" | "watch" | "pause") => void;
   onSetPopover: (popover: GuidePopover) => void;
   onTogglePin: () => void;
   onRenarrate: (stepIndex: number) => Promise<void>;
@@ -145,6 +150,7 @@ export function GuideDock({
   onNext,
   onSelect,
   onToggleLiveFollow,
+  onSyncSession,
   onSetPopover,
   onTogglePin,
   onRenarrate,
@@ -165,6 +171,7 @@ export function GuideDock({
   const [speedIndex, setSpeedIndex] = useState(1);
   const [whyExpanded, setWhyExpanded] = useState(false);
   const [rawOpen, setRawOpen] = useState(false);
+  const [groundingOpen, setGroundingOpen] = useState(false);
   const [stepsFilter, setStepsFilter] = useState<StepFilterKind>("all");
   const [stepsQuery, setStepsQuery] = useState("");
   const [phaseExpandOverride, setPhaseExpandOverride] = useState<Record<number, boolean>>({});
@@ -211,6 +218,7 @@ export function GuideDock({
   useEffect(() => {
     setWhyExpanded(false);
     setRawOpen(false);
+    setGroundingOpen(false);
     if (hoverTimerRef.current !== null) {
       window.clearTimeout(hoverTimerRef.current);
       hoverTimerRef.current = null;
@@ -380,6 +388,11 @@ export function GuideDock({
     [activeStep, candidateFiles, graph, session]
   );
 
+  const excludedStepFiles = useMemo(
+    () => extractExcludedStepFiles(activeStep, candidateFiles),
+    [activeStep, candidateFiles]
+  );
+
   const strongHighlightFiles = useMemo(
     () =>
       getHighlightedStepFiles(session, activeStep, graph ?? null, candidateFiles, 12)
@@ -448,13 +461,14 @@ export function GuideDock({
       const segments = tokenizeRichHighlights(text, richOptions);
       return segments.map((seg, segIdx) => {
         if (seg.file) {
+          const isExcludedFile = excludedStepFiles.has(seg.file);
           return (
             <button
               key={`${keyPrefix}:${segIdx}:${seg.file}`}
               type="button"
-              className="guide-inline-file"
+              className={`guide-inline-file${isExcludedFile ? " is-excluded" : ""}`}
               onClick={() => onInspectFile(seg.file!)}
-              title={`在代码区打开 ${seg.file}`}
+              title={`${isExcludedFile ? "已排除/外围文件 · " : ""}在代码区打开 ${seg.file}`}
             >
               {seg.text}
             </button>
@@ -487,7 +501,7 @@ export function GuideDock({
         return <span key={`${keyPrefix}:${segIdx}`}>{seg.text}</span>;
       });
     },
-    [clearHover, isHoveredTarget, onInspectFile, onPinTarget, richOptions, scheduleHover]
+    [clearHover, excludedStepFiles, isHoveredTarget, onInspectFile, onPinTarget, richOptions, scheduleHover]
   );
 
   if (!activeStep || !evidence) return null;
@@ -495,7 +509,8 @@ export function GuideDock({
   const blastCount = activeStep.blastRadiusFiles.length;
   const hitCount = activeStep.searchHits?.length ?? 0;
   const copiedCot = copiedStep === activeStep.id;
-  const action = formatStepAction(activeStep);
+  const action = describeStepAction(activeStep, formatStepAction(activeStep));
+  const grounding = activeStep.narrator.grounding;
   const priorAnchor = getPriorStepAnchor(session, activeIndex);
   const nextStepLink = getNextStepLink(session, activeIndex);
   const discardedText = sanitizeDiscardedHypothesis(activeStep.narrator.discardedHypothesis);
@@ -559,7 +574,7 @@ export function GuideDock({
                     isActiveSeg ? " active" : isVisitedSeg ? " visited" : ""
                   }${isAutoSeg ? " is-autoplay" : ""}${
                     seg.phaseBoundary ? " is-phase-boundary" : ""
-                  }${seg.hasPivot ? " has-pivot" : ""}`}
+                  }${seg.turnBoundary ? " is-turn-boundary" : ""}${seg.hasPivot ? " has-pivot" : ""}`}
                   onClick={() => {
                     setAutoPlaying(false);
                     onSelect(seg.targetIdx);
@@ -584,6 +599,22 @@ export function GuideDock({
                 />
               )}
               <span className="guide-step-badge">#{activeIndex + 1}</span>
+              {activeStep.narrator.status === "pending" && (
+                <span className="guide-pending-badge" role="status" title="解说模型正在生成本步精讲">
+                  <RefreshCw size={10} className="spin" />
+                  <span>精讲中</span>
+                </span>
+              )}
+              {stageModel.turnCount > 1 && (
+                <button
+                  type="button"
+                  className="guide-turn-badge"
+                  onClick={() => togglePopover("steps")}
+                  title={`当前处于第 ${stageModel.activeTurnIndex} 轮对话（共 ${stageModel.turnCount} 轮），点击查看各轮分割`}
+                >
+                  第 {stageModel.activeTurnIndex}/{stageModel.turnCount} 轮
+                </button>
+              )}
               {stageModel.phases.length > 1 && (
                 <button
                   type="button"
@@ -739,6 +770,17 @@ export function GuideDock({
               onOpenContextPopover={() => togglePopover("context")}
             />
 
+            {grounding?.status === "flagged" && groundingOpen && (
+              <div className="guide-grounding-popover" role="region" aria-label="未核验引用详情">
+                {grounding.issues.slice(0, 5).map((issue, idx) => (
+                  <div key={idx} className="guide-grounding-issue">
+                    <code>{issue.token}</code>
+                    <span>{issue.detail}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
             <div className="guide-footer">
               <div className="guide-actions">
                 <button
@@ -832,38 +874,98 @@ export function GuideDock({
                 )}
               </div>
 
-              {Boolean(session?.filteredNoiseCount) && (
-                <button
-                  type="button"
-                  className={`guide-noise-badge${popover === "noise" ? " active" : ""}`}
-                  onClick={() => togglePopover("noise")}
-                  aria-haspopup="dialog"
-                  aria-expanded={popover === "noise"}
-                  title={(() => {
-                    const b = session?.filteredNoiseBreakdown;
-                    const parts: string[] = [];
-                    if (b?.["loop-repeat"]) parts.push(`重复打转 ${b["loop-repeat"]}`);
-                    if (b?.hallucination) parts.push(`幻觉报错 ${b.hallucination}`);
-                    if (b?.["empty-spin"]) parts.push(`无效空转 ${b["empty-spin"]}`);
-                    return `已自动精简 ${session?.filteredNoiseCount} 步无用打转${parts.length ? `（${parts.join(" · ")}）` : ""}，正常探索与排除错误答案的步骤均已保留。点击查看明细`;
-                  })()}
-                >
-                  已精简 {session?.filteredNoiseCount} 步打转
-                </button>
-              )}
+              <div className="guide-footer-meta">
+                {activeStep.narrator.status !== "pending" && grounding?.status === "flagged" && (
+                  <button
+                    type="button"
+                    className="guide-grounding-pill is-flagged"
+                    onClick={() => setGroundingOpen((v) => !v)}
+                    aria-expanded={groundingOpen}
+                    title={`引用核验分数 ${Math.round(grounding.score * 100)}%，点击查看待核验详情`}
+                  >
+                    <ShieldAlert size={11} />
+                    <span>待核验 {grounding.issues.length}</span>
+                  </button>
+                )}
 
-              {isStreaming && (
-                <button
-                  type="button"
-                  className={`guide-chip-btn ${session?.liveFollow ? "active" : ""}`}
-                  onClick={() => onToggleLiveFollow(!(session?.liveFollow ?? true))}
-                  aria-pressed={session?.liveFollow ?? false}
-                  title="开启后将自动跳到最新一步"
-                >
-                  <Radio size={11} />
-                  <span>Live</span>
-                </button>
-              )}
+                {activeStep.narrator.status !== "pending" &&
+                  grounding &&
+                  grounding.status !== "flagged" && (
+                  <span
+                    className="guide-verify-meta"
+                    title={
+                      grounding.status === "repaired"
+                        ? `检测到偏差引用后已自动校正（核验率 ${Math.round(grounding.score * 100)}%）`
+                        : `文件路径与 AST 符号引用核验通过（${grounding.verifiedClaims}/${grounding.checkedClaims}）`
+                    }
+                  >
+                    <ShieldCheck size={11} />
+                    <span>已核验</span>
+                  </span>
+                )}
+
+                {activeStep.narrator.status !== "pending" &&
+                  !grounding &&
+                  activeStep.narrator.source === "heuristic" && (
+                  <span
+                    className="guide-verify-meta"
+                    title="当前展示即时本地规则摘要，后台精讲完成后将自动更新，也可点击左侧「AI 精讲」立即刷新"
+                  >
+                    <span>快速摘要</span>
+                  </span>
+                )}
+
+                {Boolean(session?.filteredNoiseCount) && (
+                  <button
+                    type="button"
+                    className={`guide-noise-badge${popover === "noise" ? " active" : ""}`}
+                    onClick={() => togglePopover("noise")}
+                    aria-haspopup="dialog"
+                    aria-expanded={popover === "noise"}
+                    title={(() => {
+                      const b = session?.filteredNoiseBreakdown;
+                      const parts: string[] = [];
+                      if (b?.["loop-repeat"]) parts.push(`重复打转 ${b["loop-repeat"]}`);
+                      if (b?.hallucination) parts.push(`幻觉报错 ${b.hallucination}`);
+                      if (b?.["empty-spin"]) parts.push(`无效空转 ${b["empty-spin"]}`);
+                      if (b?.["history-context"]) parts.push(`读取历史对话 ${b["history-context"]}`);
+                      return `已自动精简 ${session?.filteredNoiseCount} 步无关步骤${parts.length ? `（${parts.join(" · ")}）` : ""}，正常探索与排除错误答案的步骤均已保留。点击查看明细`;
+                    })()}
+                  >
+                    已精简 {session?.filteredNoiseCount} 步无关项
+                  </button>
+                )}
+
+                {session?.dshLogPath && onSyncSession && (
+                  <button
+                    type="button"
+                    className={`guide-chip-btn ${session.status === "watching" ? "active" : ""}`}
+                    onClick={() => onSyncSession(session.status === "watching" ? "pause" : "watch")}
+                    aria-pressed={session.status === "watching"}
+                    title={
+                      session.status === "watching"
+                        ? "正在自动同步外部干活模型的新对话，点击暂停同步"
+                        : "点击同步外部日志新进展并恢复实时监听"
+                    }
+                  >
+                    <RefreshCw size={11} className={session.status === "watching" ? "spin-slow" : undefined} />
+                    <span>{session.status === "watching" ? "自动同步中" : "同步新进展"}</span>
+                  </button>
+                )}
+
+                {isStreaming && (
+                  <button
+                    type="button"
+                    className={`guide-chip-btn ${session?.liveFollow ? "active" : ""}`}
+                    onClick={() => onToggleLiveFollow(!(session?.liveFollow ?? true))}
+                    aria-pressed={session?.liveFollow ?? false}
+                    title="开启后将自动跳到最新一步"
+                  >
+                    <Radio size={11} />
+                    <span>Live</span>
+                  </button>
+                )}
+              </div>
             </div>
           </>
         )}

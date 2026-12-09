@@ -221,13 +221,15 @@ export function TrailLayer({
                     ? " is-lit"
                     : " is-dim"
                   : "";
-              const stateClass = `${edge.active ? " is-current" : ""}${edge.activeRelated ? " is-active-dep" : ""}${edge.upcoming ? " is-upcoming" : ""}${edge.reached ? " is-reached" : ""}${edge.isPivot ? " is-pivot" : ""}${edge.isParallel ? " is-parallel" : ""}`;
+              const stateClass = `${edge.active ? " is-current" : ""}${edge.activeRelated ? " is-active-dep" : ""}${edge.upcoming ? " is-upcoming" : ""}${edge.reached ? " is-reached" : ""}${edge.isPivot ? " is-pivot" : ""}${edge.isParallel ? " is-parallel" : ""}${edge.isNewTurn ? " is-new-turn" : ""}`;
               const desc = describeExplorationEdge(edge, graph);
-              const markerKind = edge.isPivot
+              const markerKind = edge.isNewTurn
                 ? "blast"
-                : edge.isParallel
-                  ? "parallel"
-                  : edge.kind;
+                : edge.isPivot
+                  ? "blast"
+                  : edge.isParallel
+                    ? "parallel"
+                    : edge.kind;
               return (
                 <g key={edge.id} className="exploration-edge-group">
                   <path
@@ -308,7 +310,7 @@ export function TrailLayer({
             const py = activeTrailGeom.midY;
             return (
               <g
-                className={`edge-transition-pill${activeTrailWithLabel.isParallel ? " is-parallel" : ""}`}
+                className={`edge-transition-pill${activeTrailWithLabel.isParallel ? " is-parallel" : ""}${activeTrailWithLabel.isNewTurn ? " is-new-turn" : ""}`}
                 transform={`translate(${px} ${py})`}
                 aria-hidden="true"
               >

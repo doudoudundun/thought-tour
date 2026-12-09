@@ -70,6 +70,8 @@ export interface ConfigUpdatePayload {
     model?: string;
     reasoningEffort?: ReasoningEffort;
     stepReasoningEffort?: ReasoningEffort | "";
+    stepModel?: string;
+    autoEffortByStep?: boolean;
   };
 }
 
@@ -344,6 +346,27 @@ export function useWorkbench() {
                     steps: prev.steps.map((step, index) =>
                       index === parsed.stepIndex
                         ? { ...step, narrator: { ...step.narrator, status: parsed.status } }
+                        : step
+                    )
+                  }
+                : prev
+            );
+            break;
+          case "step.narration_partial":
+            setSession((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    steps: prev.steps.map((step, index) =>
+                      index === parsed.stepIndex
+                        ? {
+                            ...step,
+                            narrator: {
+                              ...step.narrator,
+                              ...parsed.patch,
+                              status: "pending"
+                            }
+                          }
                         : step
                     )
                   }
@@ -1119,6 +1142,23 @@ export function useWorkbench() {
     }
   }, []);
 
+  const syncSession = useCallback(async (action: "sync" | "watch" | "pause" = "watch") => {
+    setError(null);
+    try {
+      const res = await apiFetch<{
+        session: TourSession;
+        syncedCount?: number;
+        watching?: boolean;
+      }>("/api/session/sync", {
+        method: "POST",
+        body: JSON.stringify({ action })
+      });
+      setSession((prev) => mergeSessionFromHttp(prev, res.session));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "同步会话失败");
+    }
+  }, []);
+
   const handoffConversation = useCallback(async (payload: {
     title: string;
     summary?: string;
@@ -1128,6 +1168,7 @@ export function useWorkbench() {
     maxSteps?: number;
     actorOverride?: ActorExecutionOverride;
     persistAsDefault?: boolean;
+    continueCurrentSession?: boolean;
   }) => {
     setHandingOffConversation(true);
     setRunningTask(true);
@@ -1347,6 +1388,7 @@ export function useWorkbench() {
     forkSession,
     fetchTrajectoryDiff,
     importDsh,
+    syncSession,
     updateConfig,
     refreshConfig,
     fetchProviderModels,

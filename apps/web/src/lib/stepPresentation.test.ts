@@ -4,7 +4,9 @@ import {
   analyzeStepContractBridge,
   buildFallbackNextStepUsage,
   computeImportantFileMap,
+  describeStepAction,
   extractCodeBridgeBookmarks,
+  extractExcludedStepFiles,
   extractMentionedFiles,
   extractStepEvidence,
   extractStepPitfalls,
@@ -1458,5 +1460,176 @@ describe("stepPresentation", () => {
       graph
     );
     expect(bridge?.neededOutsideRange ?? []).toEqual([]);
+  });
+
+  it("marks cross-turn prior/next anchors and avoids false cross-turn code bridge bookmarks", () => {
+    const s1 = makeStep(0, {
+      turnIndex: 1,
+      turnPrompt: "第一轮查看编排器",
+      phase: "read",
+      actionKind: "read",
+      primaryFile: "traceperf/orchestrator.py",
+      focusRange: { startLine: 119, endLine: 140 },
+      toolOutputPreview: "120: from traceperf.constants import EXIT_OK\n"
+    });
+    const s2 = makeStep(1, {
+      turnIndex: 2,
+      turnPrompt: "第二轮检查常量定义",
+      phase: "read",
+      actionKind: "read",
+      primaryFile: "traceperf/constants.py",
+      focusRange: { startLine: 1, endLine: 30 }
+    });
+    const sess: TourSession = {
+      id: "multi-turn-1",
+      title: "multi-turn",
+      task: "第一轮查看编排器",
+      sourceKind: "agent-live",
+      repoRoot: "/repo",
+      status: "watching",
+      activeStepIndex: 1,
+      liveFollow: false,
+      createdAt: "2026-12-09T00:00:00Z",
+      updatedAt: "2026-12-09T00:01:00Z",
+      steps: [s1, s2],
+      turns: [
+        { turnIndex: 1, prompt: "第一轮查看编排器", startStep: 0, endStep: 0 },
+        { turnIndex: 2, prompt: "第二轮检查常量定义", startStep: 1, endStep: 1 }
+      ]
+    };
+
+    const prior = getPriorStepAnchor(sess, 1);
+    expect(prior?.isCrossTurn).toBe(true);
+    expect(prior?.priorTurnIndex).toBe(1);
+    expect(prior?.currentTurnIndex).toBe(2);
+    expect(prior?.currentTurnPrompt).toBe("第二轮检查常量定义");
+
+    const next = getNextStepLink(sess, 0);
+    expect(next?.isNewTurnStart).toBe(true);
+    expect(next?.nextTurnIndex).toBe(2);
+    expect(next?.isParallelWithCurrent).toBe(false);
+
+    expect(extractCodeBridgeBookmarks(sess, s1, "traceperf/orchestrator.py")).toEqual([]);
+  });
+
+  it("enriches step action presentations and keeps excluded/noise files out of key focus badges", () => {
+    const packStep = makeStep(3, {
+      phase: "search",
+      actionKind: "grep",
+      toolName: "pack_context",
+      toolArgs: {
+        query: "traceperf CLI entry point orchestration",
+        focusFiles: ["traceperf/orchestrator.py", "traceperf/perfetto.py"]
+      },
+      primaryFile: "traceperf/perfetto.py",
+      searchHits: [
+        { file: "traceperf/perfetto.py", line: 231 },
+        { file: "runs/x6878-foot-window-warmup-20261126/capture_entry.py", line: 17 },
+        { file: "traceperf/orchestrator.py", line: 182 },
+        { file: "traceperf/report.py", line: 425 },
+        { file: "traceperf.py", line: 277 },
+        { file: "traceperf/uiserver.py", line: 304 }
+      ],
+      narrator: {
+        source: "llm",
+        status: "ready",
+        title: "图谱召回锁定 orchestrator 等五主干文件",
+        why: "核实主干文件分布。",
+        whatFound:
+          "锁定 5 个主干文件：traceperf.py、orchestrator.py、perfetto.py、report.py 与 uiserver.py；排除属历史产物的 runs/x6878-foot-window-warmup-20261126/capture_entry.py",
+        discardedHypothesis:
+          "排除了 runs/x6878-foot-window-warmup-20261126/capture_entry.py：历史单次跑测产物。"
+      }
+    });
+
+    const action = describeStepAction(packStep);
+    expect(action.verb).toBe("语义召回");
+    expect(action.accent).toBe("search");
+    expect(action.queryText).toBe("traceperf CLI entry point orchestration");
+    expect(action.focusFiles).toEqual(["traceperf/orchestrator.py", "traceperf/perfetto.py"]);
+
+    const summaryAction = describeStepAction(
+      makeStep(21, { actionKind: "summary", toolName: "", toolSummary: "" })
+    );
+    expect(summaryAction.verb).toBe("阶段总结");
+    expect(summaryAction.targetLabel).toBe("汇总探索脉络与架构结论");
+
+    const bashAction = describeStepAction(
+      makeStep(5, {
+        actionKind: "bash",
+        toolName: "bash",
+        toolArgs: { command: "pnpm test" }
+      })
+    );
+    expect(bashAction.verb).toBe("执行命令");
+    expect(bashAction.accent).toBe("bash");
+    expect(bashAction.commandText).toBe("pnpm test");
+
+    const ev = extractStepEvidence(packStep);
+    // Core files are ranked ahead of excluded runs/ artifact so uiserver.py takes slot #5
+    expect(ev.chips.map((c) => c.file)).toEqual([
+      "traceperf/perfetto.py",
+      "traceperf/orchestrator.py",
+      "traceperf/report.py",
+      "traceperf.py",
+      "traceperf/uiserver.py"
+    ]);
+    expect(ev.overflowCount).toBe(1);
+
+    const impMap = computeImportantFileMap(null, packStep, null, [
+      "runs/x6878-foot-window-warmup-20261126/capture_entry.py",
+      "traceperf/orchestrator.py"
+    ]);
+    expect(impMap.has("runs/x6878-foot-window-warmup-20261126/capture_entry.py")).toBe(false);
+    expect(impMap.get("traceperf/orchestrator.py")?.tier).toBe("key");
+
+    // In find_symbol with multiple test hits, core file still ranks first and tests are marked excluded
+    const symStep = makeStep(6, {
+      phase: "search",
+      actionKind: "grep",
+      toolName: "find_symbol",
+      toolArgs: { name: "Orchestrator" },
+      searchHits: [
+        { file: "tests/test_orchestrator.py", line: 37 },
+        { file: "tests/test_orchestrator.py", line: 113 },
+        { file: "tests/test_orchestrator.py", line: 153 },
+        { file: "traceperf/orchestrator.py", line: 119 },
+        { file: "traceperf/orchestrator.py", line: 1086 }
+      ],
+      narrator: {
+        source: "llm",
+        status: "ready",
+        title: "定位 Orchestrator",
+        why: "查找编排器定义",
+        whatFound: "找到 traceperf/orchestrator.py 中的类定义，排除 tests/test_orchestrator.py。",
+        discardedHypothesis: "排除了 tests/test_orchestrator.py。"
+      }
+    });
+    const symEv = extractStepEvidence(symStep);
+    expect(symEv.chips[0]).toMatchObject({
+      file: "traceperf/orchestrator.py",
+      meta: "×2",
+      tone: "teal"
+    });
+    expect(symEv.chips[0].excluded).toBeUndefined();
+    expect(symEv.chips[1]).toMatchObject({
+      file: "tests/test_orchestrator.py",
+      meta: "×3",
+      tone: "neutral",
+      excluded: true
+    });
+
+    // Directly reading a test file keeps it as an intentional focus (not excluded)
+    const readTestStep = makeStep(8, {
+      phase: "read",
+      actionKind: "read",
+      toolName: "read_file",
+      primaryFile: "tests/test_orchestrator.py"
+    });
+    expect(
+      extractExcludedStepFiles(readTestStep, ["tests/test_orchestrator.py"]).has(
+        "tests/test_orchestrator.py"
+      )
+    ).toBe(false);
   });
 });
