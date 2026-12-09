@@ -1320,6 +1320,188 @@ export interface HighlightInterval {
   end: number;
 }
 
+export interface SelectionOccurrenceQuery {
+  term: string;
+  wholeWord: boolean;
+  sourceLine: number;
+  sourceStart: number;
+  sourceEnd: number;
+}
+
+export interface FileFindMatch {
+  /** 1-based line number */
+  line: number;
+  /** 0-based start column */
+  start: number;
+  /** 0-based end column */
+  end: number;
+}
+
+export interface FileFindOptions {
+  matchCase?: boolean;
+  wholeWord?: boolean;
+  maxMatches?: number;
+}
+
+export interface FileFindResult {
+  matches: FileFindMatch[];
+  truncated: boolean;
+}
+
+const DEFAULT_MAX_FIND_MATCHES = 2000;
+
+/**
+ * Find literal occurrences across all lines of a code file for in-viewer Ctrl+F search.
+ * Works across virtualized files without dynamic RegExp compilation.
+ */
+export function findAllMatchesInLines(
+  lines: readonly string[],
+  query: string,
+  options: FileFindOptions = {}
+): FileFindResult {
+  if (!query || !lines.length) {
+    return { matches: [], truncated: false };
+  }
+  const matchCase = Boolean(options.matchCase);
+  const wholeWord = Boolean(options.wholeWord);
+  const maxMatches = options.maxMatches ?? DEFAULT_MAX_FIND_MATCHES;
+  const needle = matchCase ? query : query.toLowerCase();
+  const needleLen = needle.length;
+  const matches: FileFindMatch[] = [];
+  let truncated = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
+    if (!rawLine || rawLine.length < needleLen) continue;
+    const haystack = matchCase ? rawLine : rawLine.toLowerCase();
+    let cursor = 0;
+    while (cursor <= haystack.length - needleLen) {
+      const idx = haystack.indexOf(needle, cursor);
+      if (idx < 0) break;
+      const end = idx + needleLen;
+      let valid = true;
+      if (wholeWord) {
+        const left = idx > 0 ? rawLine[idx - 1] : undefined;
+        const right = end < rawLine.length ? rawLine[end] : undefined;
+        if (isIdentChar(left) || isIdentChar(right)) {
+          valid = false;
+        }
+      }
+      if (valid) {
+        if (matches.length >= maxMatches) {
+          truncated = true;
+          return { matches, truncated };
+        }
+        matches.push({ line: i + 1, start: idx, end });
+        cursor = end;
+      } else {
+        cursor = idx + 1;
+      }
+    }
+  }
+
+  return { matches, truncated };
+}
+
+const IDENT_ONLY_RE = /^[A-Za-z0-9_$]+$/;
+const WORD_LIKE_RE = /^[\u4e00-\u9fffA-Za-z0-9_$]+$/;
+
+/**
+ * Derive a VS Code-style selection occurrence query from a single-line code selection.
+ * Returns null for empty, multi-line, whitespace-only, overly long, or trivial punctuation selections.
+ */
+export function buildSelectionOccurrenceQuery(
+  rawSelectedText: string,
+  lineText: string,
+  sourceLine: number,
+  rawStartCol: number,
+  rawEndCol: number
+): SelectionOccurrenceQuery | null {
+  if (!rawSelectedText || /[\r\n]/.test(rawSelectedText)) return null;
+  const leadLen = (/^[ \t]+/.exec(rawSelectedText)?.[0].length) ?? 0;
+  const trailLen = (/[ \t]+$/.exec(rawSelectedText)?.[0].length) ?? 0;
+  const term = rawSelectedText.slice(leadLen, rawSelectedText.length - trailLen);
+  if (!term || term.length > 120) return null;
+
+  const sourceStart = Math.max(0, rawStartCol + leadLen);
+  const sourceEnd = Math.max(sourceStart, rawEndCol - trailLen);
+  const isIdentTerm = IDENT_ONLY_RE.test(term);
+  const isWordLike = isIdentTerm || WORD_LIKE_RE.test(term);
+
+  const leftChar = sourceStart > 0 ? lineText[sourceStart - 1] : undefined;
+  const rightChar = sourceEnd < lineText.length ? lineText[sourceEnd] : undefined;
+  const isWholeWordBoundary = !isIdentChar(leftChar) && !isIdentChar(rightChar);
+
+  if (term.length === 1) {
+    if (!isWordLike || !isWholeWordBoundary) return null;
+    return { term, wholeWord: isIdentTerm, sourceLine, sourceStart, sourceEnd };
+  }
+
+  return {
+    term,
+    wholeWord: isIdentTerm && isWholeWordBoundary,
+    sourceLine,
+    sourceStart,
+    sourceEnd
+  };
+}
+
+/**
+ * Find case-sensitive selection occurrence spans on a line, excluding the active selection span
+ * itself and any higher-priority intervals (pinned/hovered keyword or search match blocks).
+ */
+export function findSelectionOccurrenceIntervals(
+  lineText: string,
+  lineNumber: number,
+  query: SelectionOccurrenceQuery | null,
+  blockedIntervals: readonly HighlightInterval[] = []
+): HighlightInterval[] {
+  if (!query || !lineText || !query.term) return [];
+  const term = query.term;
+  const out: HighlightInterval[] = [];
+  let cursor = 0;
+
+  while (cursor <= lineText.length - term.length) {
+    const idx = lineText.indexOf(term, cursor);
+    if (idx < 0) break;
+    const end = idx + term.length;
+
+    let valid = true;
+    if (query.wholeWord) {
+      const left = idx > 0 ? lineText[idx - 1] : undefined;
+      const right = end < lineText.length ? lineText[end] : undefined;
+      if (isIdentChar(left) || isIdentChar(right)) {
+        valid = false;
+      }
+    }
+
+    if (
+      valid &&
+      lineNumber === query.sourceLine &&
+      idx < query.sourceEnd &&
+      end > query.sourceStart
+    ) {
+      valid = false;
+    }
+
+    if (
+      valid &&
+      blockedIntervals.some((blocked) => blocked.start < end && blocked.end > idx)
+    ) {
+      valid = false;
+    }
+
+    if (valid) {
+      out.push({ start: idx, end });
+      cursor = end;
+    } else {
+      cursor = idx + 1;
+    }
+  }
+
+  return out;
+}
+
 const REGEX_META_NO_PIPE = /[\\^$.*+?()[\]{}]/;
 
 function findBoundedOccurrence(
@@ -1958,14 +2140,14 @@ export interface CodeHoverTarget {
   line: number;
   endLine?: number;
   term: string;
-  kind: "symbol" | "field" | "file" | "term";
+  kind: "symbol" | "field" | "file" | "term" | "line";
 }
 
 export interface RichTextSegment {
   text: string;
   file?: string;
   hoverTarget?: CodeHoverTarget;
-  kind?: "symbol" | "field" | "file" | "term";
+  kind?: "symbol" | "field" | "file" | "term" | "line";
   /** Concise non-scrolling hover explanation (symbol role, definition location, or usage excerpt). */
   gloss?: string;
 }
@@ -2195,9 +2377,118 @@ export function tokenizeRichHighlights(
     targetFile && options.graph
       ? options.graph.nodes.find((node) => node.id === targetFile)
       : undefined;
-  const symbolByName = new Map(
-    (targetNode?.symbols ?? []).map((sym) => [sym.name, sym] as const)
-  );
+  type LocalSymbolEntry = NonNullable<typeof targetNode>["symbols"][number];
+  const symbolsByName = new Map<string, LocalSymbolEntry[]>();
+  for (const sym of targetNode?.symbols ?? []) {
+    const bucket = symbolsByName.get(sym.name);
+    if (bucket) bucket.push(sym);
+    else symbolsByName.set(sym.name, [sym]);
+  }
+  for (const bucket of symbolsByName.values()) {
+    if (bucket.length > 1) {
+      bucket.sort((a, b) => a.startLine - b.startLine || a.endLine - b.endLine);
+    }
+  }
+
+  const parseNearbyLineHint = (
+    tokenStart: number,
+    tokenEnd: number
+  ): { startLine: number; endLine: number } | undefined => {
+    const after = text.slice(tokenEnd, Math.min(text.length, tokenEnd + 22));
+    const afterMatch = /^[\s()（）]*:?L(\d+)(?:\s*[-–~—]\s*(\d+))?/.exec(after);
+    if (afterMatch) {
+      const startLine = Number(afterMatch[1]);
+      const endLine = afterMatch[2] ? Number(afterMatch[2]) : startLine;
+      if (Number.isFinite(startLine) && startLine >= 1) {
+        return { startLine, endLine: Math.max(startLine, endLine) };
+      }
+    }
+    const before = text.slice(Math.max(0, tokenStart - 26), tokenStart);
+    const beforeMatch = /L(\d+)(?:\s*[-–~—]\s*(\d+))?[\s（(\-–:：]*$/.exec(before);
+    if (beforeMatch) {
+      const startLine = Number(beforeMatch[1]);
+      const endLine = beforeMatch[2] ? Number(beforeMatch[2]) : startLine;
+      if (Number.isFinite(startLine) && startLine >= 1) {
+        return { startLine, endLine: Math.max(startLine, endLine) };
+      }
+    }
+    return undefined;
+  };
+
+  const rangeDistance = (
+    sym: { startLine: number; endLine: number },
+    range: { startLine: number; endLine: number }
+  ): number => {
+    if (sym.endLine >= range.startLine && sym.startLine <= range.endLine) return 0;
+    return sym.endLine < range.startLine
+      ? range.startLine - sym.endLine
+      : sym.startLine - range.endLine;
+  };
+
+  let enclosingContainerCtx: LocalSymbolEntry | undefined =
+    targetNode && options.focusRange
+      ? targetNode.symbols.find(
+          (sym) =>
+            (sym.kind === "class" || sym.kind === "interface") &&
+            sym.endLine >= options.focusRange!.startLine &&
+            sym.startLine <= options.focusRange!.endLine
+        )
+      : undefined;
+  let enclosingExplicit = false;
+
+  const resolveLocalSymbol = (
+    name: string,
+    tokenStart: number,
+    tokenEnd: number
+  ): LocalSymbolEntry | undefined => {
+    const candidates = symbolsByName.get(name);
+    if (!candidates?.length) return undefined;
+    if (candidates.length === 1) return candidates[0];
+
+    const lineHint = parseNearbyLineHint(tokenStart, tokenEnd);
+    const focus = options.focusRange;
+    const container = enclosingContainerCtx;
+
+    let best = candidates[0];
+    let bestScore = -Infinity;
+    for (const sym of candidates) {
+      let score = 0;
+      if (lineHint) {
+        const dist = rangeDistance(sym, lineHint);
+        if (dist === 0) {
+          score += 1000 - Math.abs(sym.startLine - lineHint.startLine) * 0.01;
+        } else {
+          score -= Math.min(500, dist);
+        }
+      }
+      if (
+        container &&
+        container !== sym &&
+        sym.startLine >= container.startLine &&
+        sym.endLine <= container.endLine
+      ) {
+        score += enclosingExplicit ? 600 : 250;
+      }
+      if (focus) {
+        const dist = rangeDistance(sym, focus);
+        if (dist === 0) {
+          score += 200;
+          if (sym.startLine >= focus.startLine && sym.startLine <= focus.endLine) {
+            score += 40;
+          }
+        } else {
+          score -= Math.min(180, dist * 0.15);
+        }
+      }
+      // Small deterministic tie-breaker favoring earlier declaration
+      score -= sym.startLine * 1e-6;
+      if (score > bestScore) {
+        bestScore = score;
+        best = sym;
+      }
+    }
+    return best;
+  };
 
   // Cross-file symbol definition map for concise hover glosses on domain types/classes (e.g. EventBus, AdbRunner).
   const upstreamFiles = new Set<string>();
@@ -2315,6 +2606,7 @@ export function tokenizeRichHighlights(
   const segments: RichTextSegment[] = [];
   let plainStart = 0;
   let pos = 0;
+  let lastFileMention: { file: string; endPos: number } | undefined;
   let activeSymbolCtx =
     targetNode && options.focusRange
       ? targetNode.symbols.find(
@@ -2331,7 +2623,7 @@ export function tokenizeRichHighlights(
   };
 
   while (pos < text.length) {
-    // 1. File paths / distinctive unique basenames
+    // 1. File paths / distinctive unique basenames (with optional :line or :Lstart–end suffix)
     let matchedFile: { token: string; file: string } | null = null;
     for (const candidate of fileTokens) {
       if (pos + candidate.token.length > text.length) continue;
@@ -2350,20 +2642,96 @@ export function tokenizeRichHighlights(
       }
     }
     if (matchedFile) {
+      const afterFilePos = pos + matchedFile.token.length;
+      const colonLineMatch = /^:L?(\d{1,6})(?:\s*[-–~—]\s*L?(\d{1,6}))?(?![A-Za-z0-9_$])/.exec(
+        text.slice(afterFilePos)
+      );
       pushPlainUpTo(pos);
-      segments.push({
-        text: matchedFile.token,
-        file: matchedFile.file,
-        kind: "file"
-      });
-      pos += matchedFile.token.length;
+      if (colonLineMatch) {
+        const startLine = Number(colonLineMatch[1]);
+        const endLine = colonLineMatch[2]
+          ? Math.max(startLine, Number(colonLineMatch[2]))
+          : startLine;
+        const fullText = matchedFile.token + colonLineMatch[0];
+        const rangeStr = endLine > startLine ? `L${startLine}–${endLine}` : `L${startLine}`;
+        segments.push({
+          text: fullText,
+          file: matchedFile.file,
+          kind: "file",
+          gloss: `点击跳转到 ${matchedFile.file}:${rangeStr}`,
+          hoverTarget:
+            startLine >= 1 && startLine <= 200_000
+              ? {
+                  file: matchedFile.file,
+                  line: startLine,
+                  endLine,
+                  term: "",
+                  kind: "line"
+                }
+              : undefined
+        });
+        pos = afterFilePos + colonLineMatch[0].length;
+      } else {
+        segments.push({
+          text: matchedFile.token,
+          file: matchedFile.file,
+          kind: "file"
+        });
+        pos = afterFilePos;
+      }
+      lastFileMention = { file: matchedFile.file, endPos: pos };
       plainStart = pos;
       continue;
     }
 
-    // 2/3/4. Identifiers & dotted Symbol.member
+    // 1.5 Standalone line / line-range references (`L151–179`, `L298`, `第 151–179 行`)
     const ch = text[pos];
     const prev = pos > 0 ? text[pos - 1] : undefined;
+    if ((ch === "L" && !isIdentChar(prev)) || ch === "第") {
+      const slice = text.slice(pos);
+      const lineMatch =
+        ch === "L"
+          ? /^L(\d{1,6})(?:\s*[-–~—]\s*L?(\d{1,6}))?(?![A-Za-z0-9_$])/.exec(slice)
+          : /^第\s*(\d{1,6})(?:\s*[-–~—至到]\s*(\d{1,6}))?\s*行/.exec(slice);
+      if (lineMatch) {
+        const startLine = Number(lineMatch[1]);
+        const endLine = lineMatch[2]
+          ? Math.max(startLine, Number(lineMatch[2]))
+          : startLine;
+        const between =
+          lastFileMention && pos >= lastFileMention.endPos && pos - lastFileMention.endPos <= 6
+            ? text.slice(lastFileMention.endPos, pos)
+            : undefined;
+        const resolvedFile =
+          between !== undefined && /^[\s(（:：,，]*$/.test(between)
+            ? lastFileMention!.file
+            : targetFile;
+        if (resolvedFile && startLine >= 1 && startLine <= 200_000) {
+          const rangeStr = endLine > startLine ? `L${startLine}–${endLine}` : `L${startLine}`;
+          const excerpt = resolvedFile === targetFile ? lineSnippetAt(startLine) : undefined;
+          pushPlainUpTo(pos);
+          segments.push({
+            text: lineMatch[0],
+            kind: "line",
+            gloss: excerpt
+              ? `点击跳转到 ${basename(resolvedFile)}:${rangeStr} · ${excerpt}`
+              : `点击跳转到 ${resolvedFile}:${rangeStr}`,
+            hoverTarget: {
+              file: resolvedFile,
+              line: startLine,
+              endLine,
+              term: "",
+              kind: "line"
+            }
+          });
+          pos += lineMatch[0].length;
+          plainStart = pos;
+          continue;
+        }
+      }
+    }
+
+    // 2/3/4. Identifiers & dotted Symbol.member
     if (isRichIdentStart(ch) && !isIdentChar(prev)) {
       let end = pos + 1;
       while (end < text.length && isIdentChar(text[end])) end++;
@@ -2373,30 +2741,46 @@ export function tokenizeRichHighlights(
       if (
         text[end] === "." &&
         isRichIdentStart(text[end + 1]) &&
-        symbolByName.has(word)
+        symbolsByName.has(word)
       ) {
         let memberEnd = end + 2;
         while (memberEnd < text.length && isIdentChar(text[memberEnd])) memberEnd++;
         const member = text.slice(end + 1, memberEnd);
-        const sym = symbolByName.get(word)!;
+        const sym = resolveLocalSymbol(word, pos, end)!;
         activeSymbolCtx = sym;
-        const memberLine = targetFile
-          ? (findLineInRange(fileLines, member, sym.startLine, sym.endLine, true) ??
-              sym.startLine)
-          : undefined;
+        if (sym.kind === "class" || sym.kind === "interface") {
+          enclosingContainerCtx = sym;
+          enclosingExplicit = true;
+        }
+        const memberSymbol = symbolsByName
+          .get(member)
+          ?.find(
+            (candidate) =>
+              candidate.startLine >= sym.startLine && candidate.endLine <= sym.endLine
+          );
+        const memberLine = memberSymbol
+          ? memberSymbol.startLine
+          : targetFile
+            ? (findLineInRange(fileLines, member, sym.startLine, sym.endLine, true) ??
+                sym.startLine)
+            : undefined;
         pushPlainUpTo(pos);
         segments.push({
           text: `${word}.${member}`,
           kind: "field",
-          gloss: memberLine !== undefined ? buildFieldGloss(member, memberLine) : undefined,
+          gloss: memberSymbol
+            ? buildLocalSymbolGloss(memberSymbol)
+            : memberLine !== undefined
+              ? buildFieldGloss(member, memberLine)
+              : undefined,
           hoverTarget:
             targetFile && memberLine !== undefined
               ? {
                   file: targetFile,
                   line: memberLine,
-                  endLine: memberLine,
+                  endLine: memberSymbol?.endLine ?? memberLine,
                   term: member,
-                  kind: "field"
+                  kind: memberSymbol ? "symbol" : "field"
                 }
               : undefined
         });
@@ -2406,9 +2790,13 @@ export function tokenizeRichHighlights(
       }
 
       // 3. Known symbol from graph
-      if (word.length >= 2 && symbolByName.has(word)) {
-        const sym = symbolByName.get(word)!;
+      if (word.length >= 2 && symbolsByName.has(word)) {
+        const sym = resolveLocalSymbol(word, pos, end)!;
         activeSymbolCtx = sym;
+        if (sym.kind === "class" || sym.kind === "interface") {
+          enclosingContainerCtx = sym;
+          enclosingExplicit = true;
+        }
         pushPlainUpTo(pos);
         segments.push({
           text: word,

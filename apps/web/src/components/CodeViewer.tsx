@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Braces,
   ChevronDown,
@@ -9,7 +9,8 @@ import {
   Lightbulb,
   Paperclip,
   Search,
-  Sparkles
+  Sparkles,
+  X
 } from "lucide-react";
 import type {
   CodeGraph,
@@ -21,10 +22,16 @@ import type {
 } from "@thought-tour/shared";
 import type { ExplorationNodeKind } from "../lib/explorationGraph.js";
 import {
+  buildSelectionOccurrenceQuery,
   extractCodeBridgeBookmarks,
+  findAllMatchesInLines,
+  findHighlightIntervals,
+  findSelectionOccurrenceIntervals,
   getStepFileSearchContext,
   highlightSyntaxTokens,
-  type CodeHoverTarget
+  type CodeHoverTarget,
+  type HighlightInterval,
+  type SelectionOccurrenceQuery
 } from "../lib/stepPresentation.js";
 import { tokenizeDocumentCached } from "../lib/syntaxHighlight.js";
 
@@ -88,6 +95,91 @@ function findLineNumber(node: Node | null): number | null {
   return null;
 }
 
+function getTextOffsetInElement(
+  container: HTMLElement,
+  targetNode: Node,
+  targetOffset: number
+): number | null {
+  if (!container.contains(targetNode)) return null;
+  const range = document.createRange();
+  try {
+    range.setStart(container, 0);
+    range.setEnd(targetNode, targetOffset);
+    return range.toString().length;
+  } catch {
+    return null;
+  }
+}
+
+interface SelectionBoxRect {
+  left: number;
+  width: number;
+}
+
+interface FindBoxRect extends SelectionBoxRect {
+  active: boolean;
+}
+
+function measureTextIntervals(
+  srcEl: HTMLElement,
+  lineEl: HTMLElement,
+  intervals: readonly HighlightInterval[]
+): SelectionBoxRect[] {
+  if (!intervals.length) return [];
+  const walker = document.createTreeWalker(srcEl, NodeFilter.SHOW_TEXT);
+  const textNodes: Array<{ node: Text; start: number; end: number }> = [];
+  let offset = 0;
+  let current = walker.nextNode();
+  while (current) {
+    const node = current as Text;
+    const len = node.data.length;
+    if (len > 0) {
+      textNodes.push({ node, start: offset, end: offset + len });
+      offset += len;
+    }
+    current = walker.nextNode();
+  }
+  if (!textNodes.length) return [];
+
+  const lineRect = lineEl.getBoundingClientRect();
+  const originLeft = lineRect.left + lineEl.clientLeft;
+  const boxes: SelectionBoxRect[] = [];
+  const range = document.createRange();
+
+  let nodeIdx = 0;
+  for (const span of intervals) {
+    while (nodeIdx < textNodes.length && textNodes[nodeIdx].end <= span.start) {
+      nodeIdx++;
+    }
+    if (nodeIdx >= textNodes.length) break;
+    const startEntry = textNodes[nodeIdx];
+    if (startEntry.start > span.start) continue;
+    let endIdx = nodeIdx;
+    while (endIdx < textNodes.length && textNodes[endIdx].end < span.end) {
+      endIdx++;
+    }
+    if (endIdx >= textNodes.length) break;
+    const endEntry = textNodes[endIdx];
+    const startOff = Math.max(0, span.start - startEntry.start);
+    const endOff = Math.min(endEntry.node.data.length, span.end - endEntry.start);
+    if (endOff < 0) continue;
+    try {
+      range.setStart(startEntry.node, startOff);
+      range.setEnd(endEntry.node, endOff);
+      for (const rect of range.getClientRects()) {
+        if (rect.width <= 0) continue;
+        boxes.push({
+          left: Math.max(0, rect.left - originLeft - 1.5),
+          width: rect.width + 3
+        });
+      }
+    } catch {
+      // Ignore detached or out-of-range edge cases
+    }
+  }
+  return boxes;
+}
+
 const ROLE_LABELS: Record<FileDiscoveryState, string> = {
   active: "当前焦点",
   visited: "已访问",
@@ -137,7 +229,22 @@ export function CodeViewer({
     top: number;
     left: number;
   } | null>(null);
+  const [selectionOccurrence, setSelectionOccurrence] = useState<SelectionOccurrenceQuery | null>(
+    null
+  );
+  const [selectionBoxesByLine, setSelectionBoxesByLine] = useState<
+    Map<number, SelectionBoxRect[]>
+  >(() => new Map());
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findMatchCase, setFindMatchCase] = useState(false);
+  const [findWholeWord, setFindWholeWord] = useState(false);
+  const [findMatchIndex, setFindMatchIndex] = useState(0);
+  const [findBoxesByLine, setFindBoxesByLine] = useState<Map<number, FindBoxRect[]>>(
+    () => new Map()
+  );
   const viewerRef = useRef<HTMLElement>(null);
+  const findInputRef = useRef<HTMLInputElement>(null);
   const picker = useRef<HTMLDivElement>(null);
   const symbolPicker = useRef<HTMLDivElement>(null);
   const symbolTrigger = useRef<HTMLButtonElement>(null);
@@ -259,10 +366,128 @@ export function CodeViewer({
     };
   }, [pickerOpen]);
 
+  const rawFileLines = useMemo(
+    () => (fileContent?.content ? fileContent.content.split(/\r?\n/) : []),
+    [fileContent]
+  );
+
   const tokenizedLines = useMemo(() => {
     if (!fileContent?.content) return [];
     return tokenizeDocumentCached(fileContent.content, fileContent.language);
   }, [fileContent]);
+
+  const findResult = useMemo(
+    () =>
+      findOpen && findQuery
+        ? findAllMatchesInLines(rawFileLines, findQuery, {
+            matchCase: findMatchCase,
+            wholeWord: findWholeWord
+          })
+        : { matches: [], truncated: false },
+    [findMatchCase, findOpen, findQuery, findWholeWord, rawFileLines]
+  );
+  const findMatches = findResult.matches;
+  const findMatchLines = useMemo(
+    () => new Set(findMatches.map((match) => match.line)),
+    [findMatches]
+  );
+  const activeFindIndex =
+    findMatches.length > 0 ? Math.min(findMatchIndex, findMatches.length - 1) : -1;
+  const activeFindMatch = activeFindIndex >= 0 ? findMatches[activeFindIndex] : null;
+
+  const stepFindMatch = useCallback(
+    (delta: number) => {
+      if (!findMatches.length) return;
+      setFindMatchIndex((prev) => {
+        const base = prev >= 0 && prev < findMatches.length ? prev : 0;
+        return (base + delta + findMatches.length) % findMatches.length;
+      });
+    },
+    [findMatches.length]
+  );
+
+  const openFind = useCallback(() => {
+    if (!fileContent?.content) return;
+    let seed: string | null = null;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.rangeCount > 0 && reader.current) {
+      const range = sel.getRangeAt(0);
+      if (
+        reader.current.contains(range.startContainer) &&
+        reader.current.contains(range.endContainer)
+      ) {
+        const raw = sel.toString();
+        if (raw && !/[\r\n]/.test(raw) && raw.trim().length > 0 && raw.length <= 120) {
+          seed = raw.trim();
+        }
+      }
+    }
+    setFindOpen(true);
+    if (seed !== null) {
+      setFindQuery(seed);
+    }
+    requestAnimationFrame(() => {
+      findInputRef.current?.focus();
+      findInputRef.current?.select();
+    });
+  }, [fileContent?.content]);
+
+  const closeFind = useCallback(() => {
+    setFindOpen(false);
+    reader.current?.focus({ preventScroll: true });
+  }, []);
+
+  useEffect(() => {
+    if (!findOpen || !findMatches.length) {
+      setFindMatchIndex(0);
+      return;
+    }
+    const pane = reader.current;
+    const topVisibleLine = pane
+      ? Math.max(1, Math.floor(Math.max(0, pane.scrollTop - CODE_TOP_PAD) / LINE_HEIGHT) + 1)
+      : anchorLine ?? 1;
+    const nearestIdx = findMatches.findIndex((match) => match.line >= topVisibleLine);
+    setFindMatchIndex(nearestIdx >= 0 ? nearestIdx : 0);
+  }, [displayedFile, fileContent, findMatchCase, findMatches, findOpen, findQuery, findWholeWord]);
+
+  useEffect(() => {
+    function onGlobalKeyDown(event: KeyboardEvent) {
+      if (event.isComposing) return;
+      if (
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === "f"
+      ) {
+        if (!fileContent?.content) return;
+        const activeEl = document.activeElement;
+        const externalDialog =
+          activeEl instanceof HTMLElement ? activeEl.closest('[role="dialog"]') : null;
+        if (externalDialog && !viewerRef.current?.contains(externalDialog)) return;
+        event.preventDefault();
+        openFind();
+        return;
+      }
+      if (findOpen && event.key === "F3") {
+        event.preventDefault();
+        stepFindMatch(event.shiftKey ? -1 : 1);
+        return;
+      }
+      if (
+        findOpen &&
+        event.key === "Escape" &&
+        !pickerOpen &&
+        !symbolOpen &&
+        document.activeElement instanceof Node &&
+        viewerRef.current?.contains(document.activeElement)
+      ) {
+        event.preventDefault();
+        closeFind();
+      }
+    }
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+  }, [closeFind, fileContent?.content, findOpen, openFind, pickerOpen, stepFindMatch, symbolOpen]);
 
   const fileSymbols = useMemo(() => {
     if (!graph || !displayedFile) return [];
@@ -279,6 +504,31 @@ export function CodeViewer({
   }, [fileSymbols, symbolQuery]);
 
   const isVirtualized = tokenizedLines.length > VIRTUAL_THRESHOLD;
+
+  useEffect(() => {
+    if (!findOpen || !activeFindMatch || !reader.current) return;
+    const pane = reader.current;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (isVirtualized) {
+      const targetTop = Math.max(
+        0,
+        CODE_TOP_PAD + (activeFindMatch.line - 1) * LINE_HEIGHT - pane.clientHeight * 0.36
+      );
+      pane.scrollTo({ top: targetTop, behavior: reduced ? "instant" : "smooth" });
+      setScrollState((prev) => ({ ...prev, scrollTop: targetTop }));
+      return;
+    }
+    const lineEl = pane.querySelector<HTMLElement>(`[data-line="${activeFindMatch.line}"]`);
+    if (!lineEl) return;
+    const top =
+      lineEl.getBoundingClientRect().top -
+      pane.getBoundingClientRect().top +
+      pane.scrollTop;
+    pane.scrollTo({
+      top: Math.max(0, top - pane.clientHeight * 0.36),
+      behavior: reduced ? "instant" : "smooth"
+    });
+  }, [activeFindMatch?.end, activeFindMatch?.line, activeFindMatch?.start, findOpen, isVirtualized]);
   const visibleStart = isVirtualized
     ? Math.max(0, Math.floor(Math.max(0, scrollState.scrollTop - CODE_TOP_PAD) / LINE_HEIGHT) - VIRTUAL_OVERSCAN)
     : 0;
@@ -319,6 +569,7 @@ export function CodeViewer({
   useEffect(() => {
     setSymbolOpen(false);
     setSelectionPrompt(null);
+    setSelectionOccurrence(null);
   }, [displayedFile, activeStep?.id]);
 
   useEffect(() => {
@@ -393,6 +644,7 @@ export function CodeViewer({
       behavior: reduced ? "instant" : "smooth"
     });
   }, [
+    activeTermTarget?.endLine,
     activeTermTarget?.file,
     activeTermTarget?.line,
     activeTermTarget?.term,
@@ -401,15 +653,28 @@ export function CodeViewer({
   ]);
 
   useEffect(() => {
-    if (!selectionPrompt) return;
+    if (!selectionPrompt && !selectionOccurrence) return;
     function onDocSelectionChange() {
       const sel = window.getSelection();
-      if (!sel || sel.isCollapsed || !sel.toString().trim()) {
+      if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !sel.toString().trim()) {
         setSelectionPrompt(null);
+        setSelectionOccurrence(null);
+        return;
+      }
+      const range = sel.getRangeAt(0);
+      if (
+        !reader.current?.contains(range.startContainer) ||
+        !reader.current?.contains(range.endContainer)
+      ) {
+        setSelectionPrompt(null);
+        setSelectionOccurrence(null);
       }
     }
     function onKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") setSelectionPrompt(null);
+      if (event.key === "Escape") {
+        setSelectionPrompt(null);
+        setSelectionOccurrence(null);
+      }
     }
     document.addEventListener("selectionchange", onDocSelectionChange);
     window.addEventListener("keydown", onKeyDown);
@@ -417,18 +682,21 @@ export function CodeViewer({
       document.removeEventListener("selectionchange", onDocSelectionChange);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [selectionPrompt]);
+  }, [selectionOccurrence, selectionPrompt]);
 
   const inspectSelection = useCallback(() => {
-    if (!onAskSelection || !displayedFile || !reader.current || !viewerRef.current) return;
+    if (!displayedFile || !reader.current || !viewerRef.current) return;
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
       setSelectionPrompt(null);
+      setSelectionOccurrence(null);
       return;
     }
-    const selectedText = sel.toString().trim();
+    const rawSelectedText = sel.toString();
+    const selectedText = rawSelectedText.trim();
     if (!selectedText) {
       setSelectionPrompt(null);
+      setSelectionOccurrence(null);
       return;
     }
     const range = sel.getRangeAt(0);
@@ -437,11 +705,45 @@ export function CodeViewer({
       !reader.current.contains(range.endContainer)
     ) {
       setSelectionPrompt(null);
+      setSelectionOccurrence(null);
       return;
     }
     const lineA = findLineNumber(range.startContainer);
     const lineB = findLineNumber(range.endContainer);
     if (!lineA || !lineB) {
+      setSelectionPrompt(null);
+      setSelectionOccurrence(null);
+      return;
+    }
+
+    if (lineA === lineB) {
+      const lineEl = reader.current.querySelector<HTMLElement>(`[data-line="${lineA}"]`);
+      const srcEl = lineEl?.querySelector<HTMLElement>(".code-src") ?? null;
+      if (srcEl) {
+        const offA = getTextOffsetInElement(srcEl, range.startContainer, range.startOffset);
+        const offB = getTextOffsetInElement(srcEl, range.endContainer, range.endOffset);
+        if (offA !== null && offB !== null) {
+          const lineText = srcEl.textContent ?? "";
+          setSelectionOccurrence(
+            buildSelectionOccurrenceQuery(
+              rawSelectedText,
+              lineText,
+              lineA,
+              Math.min(offA, offB),
+              Math.max(offA, offB)
+            )
+          );
+        } else {
+          setSelectionOccurrence(null);
+        }
+      } else {
+        setSelectionOccurrence(null);
+      }
+    } else {
+      setSelectionOccurrence(null);
+    }
+
+    if (!onAskSelection && !onSendToNarrator) {
       setSelectionPrompt(null);
       return;
     }
@@ -457,7 +759,189 @@ export function CodeViewer({
         ? aboveTop
         : Math.min(hostRect.height - 44, rect.bottom - hostRect.top + 8);
     setSelectionPrompt({ startLine, endLine, selectedText, top, left });
-  }, [displayedFile, onAskSelection]);
+  }, [displayedFile, onAskSelection, onSendToNarrator]);
+
+  const findIntervalsByLine = useMemo(() => {
+    const map = new Map<number, Array<HighlightInterval & { active: boolean }>>();
+    if (!findOpen || !findMatches.length || !renderedLines.length) return map;
+    const minLine = visibleStart + 1;
+    const maxLine = visibleEnd;
+    const hoverStart = activeTermTarget?.line;
+    const hoverEnd = activeTermTarget?.endLine ?? activeTermTarget?.line;
+
+    for (const match of findMatches) {
+      if (match.line < minLine || match.line > maxLine) continue;
+      const lineIdx = match.line - visibleStart - 1;
+      const tokens = renderedLines[lineIdx];
+      if (!tokens?.length) continue;
+
+      let blockedByHover = false;
+      if (
+        hoverStart !== undefined &&
+        hoverEnd !== undefined &&
+        match.line >= hoverStart &&
+        match.line <= hoverEnd &&
+        activeTermTarget?.term
+      ) {
+        let lineText = "";
+        for (const tok of tokens) lineText += tok.text;
+        const hoverSpans = findHighlightIntervals(lineText, activeTermTarget.term, false, true);
+        blockedByHover = hoverSpans.some(
+          (span) => span.start < match.end && span.end > match.start
+        );
+      }
+      if (blockedByHover) continue;
+
+      const isActive =
+        activeFindMatch !== null &&
+        match.line === activeFindMatch.line &&
+        match.start === activeFindMatch.start &&
+        match.end === activeFindMatch.end;
+      const list = map.get(match.line);
+      const entry = { start: match.start, end: match.end, active: isActive };
+      if (list) list.push(entry);
+      else map.set(match.line, [entry]);
+    }
+    return map;
+  }, [activeFindMatch, activeTermTarget, findMatches, findOpen, renderedLines, visibleEnd, visibleStart]);
+
+  const selectionIntervalsByLine = useMemo(() => {
+    const map = new Map<number, HighlightInterval[]>();
+    if (!selectionOccurrence || !renderedLines.length) return map;
+    const hoverStart = activeTermTarget?.line;
+    const hoverEnd = activeTermTarget?.endLine ?? activeTermTarget?.line;
+
+    for (let idx = 0; idx < renderedLines.length; idx++) {
+      const tokens = renderedLines[idx];
+      if (!tokens.length) continue;
+      const ln = visibleStart + idx + 1;
+      let lineText = "";
+      for (const tok of tokens) lineText += tok.text;
+
+      // Never overlay selection occurrence highlights onto higher-priority keyword/search/find marks.
+      const blocked: HighlightInterval[] = [];
+      const inHoverRange =
+        hoverStart !== undefined &&
+        hoverEnd !== undefined &&
+        ln >= hoverStart &&
+        ln <= hoverEnd;
+      if (inHoverRange && activeTermTarget?.term) {
+        blocked.push(...findHighlightIntervals(lineText, activeTermTarget.term, false, true));
+      }
+      if (!blocked.length && searchQuery) {
+        const isHit = hitLines.has(ln);
+        if (isHit || allowSecondaryInlineMatch) {
+          blocked.push(
+            ...findHighlightIntervals(
+              lineText,
+              searchQuery,
+              isHit ? searchContext.allowWhitespaceFallback : false
+            )
+          );
+        }
+      }
+      const findSpans = findIntervalsByLine.get(ln);
+      if (findSpans?.length) {
+        blocked.push(...findSpans);
+      }
+
+      const intervals = findSelectionOccurrenceIntervals(
+        lineText,
+        ln,
+        selectionOccurrence,
+        blocked
+      );
+      if (intervals.length > 0) {
+        map.set(ln, intervals);
+      }
+    }
+    return map;
+  }, [
+    activeTermTarget,
+    allowSecondaryInlineMatch,
+    findIntervalsByLine,
+    hitLines,
+    renderedLines,
+    searchContext.allowWhitespaceFallback,
+    searchQuery,
+    selectionOccurrence,
+    visibleStart
+  ]);
+
+  useLayoutEffect(() => {
+    const pane = reader.current;
+    if (!pane || !findOpen || findIntervalsByLine.size === 0) {
+      setFindBoxesByLine((prev) => (prev.size === 0 ? prev : new Map()));
+      return;
+    }
+    const next = new Map<number, FindBoxRect[]>();
+    let activeBoxLeft: number | undefined;
+    let activeBoxWidth = 0;
+    for (const [ln, entries] of findIntervalsByLine) {
+      const lineEl = pane.querySelector<HTMLElement>(`[data-line="${ln}"]`);
+      const srcEl = lineEl?.querySelector<HTMLElement>(".code-src") ?? null;
+      if (!lineEl || !srcEl) continue;
+      const boxes: FindBoxRect[] = [];
+      for (const entry of entries) {
+        const measured = measureTextIntervals(srcEl, lineEl, [entry]);
+        for (const rect of measured) {
+          boxes.push({ ...rect, active: entry.active });
+          if (entry.active && activeBoxLeft === undefined) {
+            activeBoxLeft = rect.left;
+            activeBoxWidth = rect.width;
+          }
+        }
+      }
+      if (boxes.length > 0) next.set(ln, boxes);
+    }
+    setFindBoxesByLine(next);
+
+    if (activeBoxLeft !== undefined) {
+      const viewLeft = pane.scrollLeft;
+      const viewRight = viewLeft + pane.clientWidth;
+      if (activeBoxLeft < viewLeft + 48 || activeBoxLeft + activeBoxWidth > viewRight - 48) {
+        pane.scrollLeft = Math.max(0, activeBoxLeft - pane.clientWidth * 0.35);
+      }
+    }
+  }, [
+    activeFindMatch,
+    activeStep?.id,
+    activeTermTarget,
+    bridgeBookmarkByLine,
+    displayedFile,
+    fileContent,
+    findIntervalsByLine,
+    findOpen,
+    visibleEnd,
+    visibleStart
+  ]);
+
+  useLayoutEffect(() => {
+    const pane = reader.current;
+    if (!pane || !selectionOccurrence || selectionIntervalsByLine.size === 0) {
+      setSelectionBoxesByLine((prev) => (prev.size === 0 ? prev : new Map()));
+      return;
+    }
+    const next = new Map<number, SelectionBoxRect[]>();
+    for (const [ln, intervals] of selectionIntervalsByLine) {
+      const lineEl = pane.querySelector<HTMLElement>(`[data-line="${ln}"]`);
+      const srcEl = lineEl?.querySelector<HTMLElement>(".code-src") ?? null;
+      if (!lineEl || !srcEl) continue;
+      const boxes = measureTextIntervals(srcEl, lineEl, intervals);
+      if (boxes.length > 0) next.set(ln, boxes);
+    }
+    setSelectionBoxesByLine(next);
+  }, [
+    activeStep?.id,
+    activeTermTarget,
+    bridgeBookmarkByLine,
+    displayedFile,
+    fileContent,
+    selectionIntervalsByLine,
+    selectionOccurrence,
+    visibleEnd,
+    visibleStart
+  ]);
 
   useEffect(() => {
     setFocusSweepParity((v) => !v);
@@ -619,6 +1103,18 @@ export function CodeViewer({
               </button>
             </div>
           )}
+          {fileContent?.content && (
+            <button
+              type="button"
+              className={`code-tool-toggle code-find-trigger${findOpen ? " active" : ""}`}
+              onClick={() => (findOpen ? closeFind() : openFind())}
+              aria-pressed={findOpen}
+              title="在当前文件内查找 (Ctrl+F)"
+              aria-label="在当前文件内查找"
+            >
+              <Search size={12} />
+            </button>
+          )}
           {fileSymbols.length > 0 && displayedFile && (
             <div className="symbol-picker" ref={symbolPicker}>
               <button
@@ -711,6 +1207,104 @@ export function CodeViewer({
         </div>
       </div>
 
+      {findOpen && fileContent?.content && (
+        <div className="code-find-bar" role="search" aria-label="文件内查找">
+          <div className="code-find-input-wrap">
+            <Search size={13} className="code-find-icon" aria-hidden="true" />
+            <input
+              ref={findInputRef}
+              type="text"
+              className="code-find-input input-mono"
+              placeholder="在当前文件中查找… (Enter 下一个)"
+              aria-label="查找关键词"
+              value={findQuery}
+              onChange={(event) => setFindQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") {
+                  event.preventDefault();
+                  stepFindMatch(event.shiftKey ? -1 : 1);
+                } else if (event.key === "Escape") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  closeFind();
+                }
+              }}
+            />
+            <div className="code-find-flags" role="group" aria-label="查找选项">
+              <button
+                type="button"
+                className={`code-find-flag${findMatchCase ? " active" : ""}`}
+                aria-pressed={findMatchCase}
+                onClick={() => {
+                  setFindMatchCase((v) => !v);
+                  findInputRef.current?.focus();
+                }}
+                title="区分大小写"
+              >
+                Aa
+              </button>
+              <button
+                type="button"
+                className={`code-find-flag${findWholeWord ? " active" : ""}`}
+                aria-pressed={findWholeWord}
+                onClick={() => {
+                  setFindWholeWord((v) => !v);
+                  findInputRef.current?.focus();
+                }}
+                title="全词匹配"
+              >
+                Ab
+              </button>
+            </div>
+          </div>
+
+          <span
+            className={`code-find-count input-mono${
+              findQuery && findMatches.length === 0 ? " is-empty" : ""
+            }`}
+            aria-live="polite"
+          >
+            {!findQuery
+              ? ""
+              : findMatches.length === 0
+                ? "无结果"
+                : `${activeFindIndex + 1} / ${findMatches.length}${findResult.truncated ? "+" : ""}`}
+          </span>
+
+          <div className="code-find-nav" role="group" aria-label="切换查找结果">
+            <button
+              type="button"
+              className="code-find-btn"
+              disabled={findMatches.length === 0}
+              onClick={() => stepFindMatch(-1)}
+              title="上一个匹配 (Shift+Enter)"
+              aria-label="上一个匹配"
+            >
+              <ChevronUp size={14} />
+            </button>
+            <button
+              type="button"
+              className="code-find-btn"
+              disabled={findMatches.length === 0}
+              onClick={() => stepFindMatch(1)}
+              title="下一个匹配 (Enter)"
+              aria-label="下一个匹配"
+            >
+              <ChevronDown size={14} />
+            </button>
+            <button
+              type="button"
+              className="code-find-btn"
+              onClick={closeFind}
+              title="关闭查找 (Esc)"
+              aria-label="关闭查找"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+      )}
+
       {sortedHitLines.length > 0 && displayedFile && (
         <div className="code-hit-bar" role="region" aria-label="文件内搜索命中导航">
           <div className="code-hit-info">
@@ -797,6 +1391,7 @@ export function CodeViewer({
             setScrollState({ scrollTop: target.scrollTop, height: target.clientHeight || 600 });
           }}
           onMouseUp={inspectSelection}
+          onDoubleClick={inspectSelection}
           onKeyUp={inspectSelection}
         >
           {isVirtualized && visibleStart > 0 && (
@@ -826,11 +1421,14 @@ export function CodeViewer({
               hoverEnd !== undefined &&
               ln >= hoverStart - 2 &&
               ln <= hoverEnd + 2;
+            const isFindMatchLine = findOpen && findMatchLines.has(ln);
+            const isActiveFindLine = findOpen && activeFindMatch?.line === ln;
             const dim =
               focusMode &&
               anchorLine !== undefined &&
               !inFocus &&
               !isHit &&
+              !isFindMatchLine &&
               !bridgeBookmark &&
               !inHoverContext &&
               Math.abs(ln - anchorLine) > 4;
@@ -867,11 +1465,29 @@ export function CodeViewer({
                   isHit ? " hit-line" : ""
                 }${isActiveHit ? " hit-active" : ""}${inHoverRange ? " hover-range" : ""}${
                   isHoverTargetLine ? " hover-target" : ""
-                }${bridgeBookmark ? " bridge-line" : ""}${dim ? " dim" : ""}`}
+                }${isActiveFindLine ? " find-active-line" : ""}${
+                  bridgeBookmark ? " bridge-line" : ""
+                }${dim ? " dim" : ""}`}
               >
                 <span className="code-ln" aria-hidden="true">
                   {ln}
                 </span>
+                {selectionBoxesByLine.get(ln)?.map((box, boxIdx) => (
+                  <span
+                    key={`sel-occ-${boxIdx}`}
+                    className="code-sel-occ"
+                    aria-hidden="true"
+                    style={{ left: box.left, width: box.width }}
+                  />
+                ))}
+                {findBoxesByLine.get(ln)?.map((box, boxIdx) => (
+                  <span
+                    key={`find-occ-${boxIdx}`}
+                    className={`code-find-occ${box.active ? " is-active" : ""}`}
+                    aria-hidden="true"
+                    style={{ left: box.left, width: box.width }}
+                  />
+                ))}
                 {bridgeBookmark && (
                   <button
                     type="button"
@@ -963,6 +1579,7 @@ export function CodeViewer({
                   selectedText: selectionPrompt.selectedText
                 });
                 setSelectionPrompt(null);
+                setSelectionOccurrence(null);
                 window.getSelection()?.removeAllRanges();
               }}
             >
@@ -987,6 +1604,7 @@ export function CodeViewer({
                   text: selectionPrompt.selectedText
                 });
                 setSelectionPrompt(null);
+                setSelectionOccurrence(null);
                 window.getSelection()?.removeAllRanges();
               }}
               title="仅将该选区加入拆解对话输入框附件，稍后再补充问题"

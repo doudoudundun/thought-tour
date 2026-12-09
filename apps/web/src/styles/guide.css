@@ -852,6 +852,23 @@
   color: var(--text-strong);
 }
 
+.guide-inline-token.is-line {
+  font-variant-numeric: tabular-nums;
+  border-bottom: 1px dotted color-mix(in srgb, var(--accent) 44%, transparent);
+  color: color-mix(in srgb, var(--accent) 56%, var(--text-strong));
+}
+
+.guide-inline-token.is-line:hover,
+.guide-inline-token.is-line:focus-visible,
+.guide-inline-token.is-line.is-hovered {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-bottom-style: solid;
+  border-bottom-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent-border);
+  outline: none;
+}
+
 .guide-inline-token.is-symbol:hover,
 .guide-inline-token.is-symbol:focus-visible,
 .guide-inline-token.is-symbol.is-hovered {

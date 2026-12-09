@@ -3,6 +3,7 @@ import type { CodeGraph, TourSession, TourStep } from "@thought-tour/shared";
 import {
   analyzeStepContractBridge,
   buildFallbackNextStepUsage,
+  buildSelectionOccurrenceQuery,
   computeImportantFileMap,
   describeStepAction,
   extractCodeBridgeBookmarks,
@@ -10,7 +11,9 @@ import {
   extractMentionedFiles,
   extractStepEvidence,
   extractStepPitfalls,
+  findAllMatchesInLines,
   findHighlightIntervals,
+  findSelectionOccurrenceIntervals,
   formatScannablePoints,
   formatStepAction,
   getHighlightedStepFiles,
@@ -1631,5 +1634,250 @@ describe("stepPresentation", () => {
         "tests/test_orchestrator.py"
       )
     ).toBe(false);
+  });
+
+  it("builds VS Code-style selection occurrence queries and excludes higher-priority keyword marks", () => {
+    const line99 = '    if sub == "validate":';
+    const q = buildSelectionOccurrenceQuery("sub ", line99, 99, 7, 11);
+    expect(q).toEqual({
+      term: "sub",
+      wholeWord: true,
+      sourceLine: 99,
+      sourceStart: 7,
+      sourceEnd: 10
+    });
+
+    // Multi-line, whitespace, and single-punctuation selections are ignored
+    expect(buildSelectionOccurrenceQuery("sub\nfoo", line99, 99, 0, 7)).toBeNull();
+    expect(buildSelectionOccurrenceQuery("   ", line99, 99, 0, 3)).toBeNull();
+    expect(buildSelectionOccurrenceQuery(":", line99, 99, 24, 25)).toBeNull();
+
+    // Whole-word match highlights standalone `sub` but not `submit` or `sub_cmd`, and skips active selection
+    expect(findSelectionOccurrenceIntervals(line99, 99, q)).toEqual([]);
+    expect(
+      findSelectionOccurrenceIntervals('    if sub == "smoke" or submit or sub_cmd:', 110, q)
+    ).toEqual([{ start: 7, end: 10 }]);
+
+    // Same-line second occurrence is highlighted while active selection span is excluded
+    const line100 = '    cfg = load_config(resolve_path(req, req["configPath"]))';
+    const reqQuery = buildSelectionOccurrenceQuery("req", line100, 100, 35, 38);
+    expect(findSelectionOccurrenceIntervals(line100, 100, reqQuery)).toEqual([
+      { start: 40, end: 43 }
+    ]);
+
+    // Case-sensitive: `sub` does not match `SUB`
+    expect(findSelectionOccurrenceIntervals("SUB = sub", 112, q)).toEqual([
+      { start: 6, end: 9 }
+    ]);
+
+    // Substring selection inside an identifier switches to substring matching
+    const subInside = buildSelectionOccurrenceQuery("path", line100, 100, 30, 34);
+    expect(subInside?.wholeWord).toBe(false);
+    expect(findSelectionOccurrenceIntervals("out_path = resolve_path(p)", 117, subInside)).toEqual([
+      { start: 4, end: 8 },
+      { start: 19, end: 23 }
+    ]);
+
+    // Higher-priority blocked intervals (pinned/hovered keyword or search marks) are never overlaid
+    const line93 = "def cmd_skill(args):";
+    const cmdQuery = buildSelectionOccurrenceQuery("cmd_skill", "cmd_skill()", 120, 0, 9);
+    expect(
+      findSelectionOccurrenceIntervals(line93, 93, cmdQuery, [{ start: 4, end: 13 }])
+    ).toEqual([]);
+  });
+
+  it("finds full-file Ctrl+F matches with case-sensitivity, whole-word, and max-match cap", () => {
+    const lines = [
+      "sub = args.skill_command",
+      'if sub == "validate":',
+      "    SUB = submit(sub)",
+      "    return sub"
+    ];
+
+    // Default case-insensitive substring search
+    const insensitive = findAllMatchesInLines(lines, "sub");
+    expect(insensitive.truncated).toBe(false);
+    expect(insensitive.matches).toEqual([
+      { line: 1, start: 0, end: 3 },
+      { line: 2, start: 3, end: 6 },
+      { line: 3, start: 4, end: 7 },
+      { line: 3, start: 10, end: 13 },
+      { line: 3, start: 17, end: 20 },
+      { line: 4, start: 11, end: 14 }
+    ]);
+
+    // Case-sensitive + whole-word search excludes SUB and submit
+    const exactWord = findAllMatchesInLines(lines, "sub", {
+      matchCase: true,
+      wholeWord: true
+    });
+    expect(exactWord.matches).toEqual([
+      { line: 1, start: 0, end: 3 },
+      { line: 2, start: 3, end: 6 },
+      { line: 3, start: 17, end: 20 },
+      { line: 4, start: 11, end: 14 }
+    ]);
+
+    // Respects maxMatches cap cleanly
+    const capped = findAllMatchesInLines(lines, "sub", { maxMatches: 2 });
+    expect(capped.truncated).toBe(true);
+    expect(capped.matches).toHaveLength(2);
+
+    // Empty query returns empty result
+    expect(findAllMatchesInLines(lines, "")).toEqual({ matches: [], truncated: false });
+  });
+
+  it("disambiguates duplicate method names across classes using line hints, enclosing class, and focusRange", () => {
+    const graph: CodeGraph = {
+      repoRoot: "/repo",
+      repoName: "traceperf",
+      scannedAt: "2026-12-09T00:00:00Z",
+      totalFiles: 1,
+      truncated: false,
+      entryPoints: [],
+      modules: [],
+      edges: [],
+      nodes: [
+        {
+          id: "traceperf/orchestrator.py",
+          label: "orchestrator.py",
+          moduleId: "traceperf",
+          language: "python",
+          lineCount: 1226,
+          inDegree: 1,
+          outDegree: 1,
+          pageRank: 1,
+          isEntryPoint: false,
+          x: 0,
+          y: 0,
+          symbols: [
+            { name: "Orchestrator", kind: "class", startLine: 119, endLine: 1004, exported: true },
+            { name: "__init__", kind: "method", startLine: 122, endLine: 148, exported: false },
+            { name: "run", kind: "method", startLine: 182, endLine: 326, exported: false },
+            { name: "BatchOrchestrator", kind: "class", startLine: 1086, endLine: 1204, exported: true },
+            { name: "__init__", kind: "method", startLine: 1089, endLine: 1105, exported: false },
+            { name: "run", kind: "method", startLine: 1152, endLine: 1204, exported: false }
+          ]
+        }
+      ]
+    };
+
+    const opts = {
+      candidateFiles: ["traceperf/orchestrator.py"],
+      targetFile: "traceperf/orchestrator.py",
+      graph,
+      focusRange: { startLine: 119, endLine: 298 }
+    };
+
+    // Case 1: Code explanation line hint before token `L119–148（__init__ 初始化）` -> L122, not L1089
+    const explainSegs = tokenizeRichHighlights("L119–148（__init__ 初始化）：建好输出目录", opts);
+    const explainInit = explainSegs.find((s) => s.text === "__init__");
+    expect(explainInit?.hoverTarget).toMatchObject({
+      file: "traceperf/orchestrator.py",
+      line: 122,
+      endLine: 148,
+      term: "__init__"
+    });
+
+    // Case 2: Multiple methods in one sentence under Orchestrator + focusRange -> L122 and L182
+    const findingSegs = tokenizeRichHighlights(
+      "确认 Orchestrator（L119–1004）通过 __init__（L122–148）装配参数，并由 run()（L182 起）启动执行。",
+      opts
+    );
+    expect(findingSegs.find((s) => s.text === "__init__")?.hoverTarget?.line).toBe(122);
+    expect(findingSegs.find((s) => s.text === "run")?.hoverTarget?.line).toBe(182);
+
+    // Case 3: Plain mention without line numbers inside focusRange -> L122
+    const plainSegs = tokenizeRichHighlights("在 __init__ 中加载阈值配置", opts);
+    expect(plainSegs.find((s) => s.text === "__init__")?.hoverTarget?.line).toBe(122);
+
+    // Case 4: Explicit mention of BatchOrchestrator or explicit L1089 resolves to BatchOrchestrator.__init__
+    const batchSegs = tokenizeRichHighlights("BatchOrchestrator 的 __init__ 负责初始化矩阵", opts);
+    expect(batchSegs.find((s) => s.text === "__init__")?.hoverTarget?.line).toBe(1089);
+
+    // Case 5: Dotted Class.method resolves to exact method inside that class
+    const dottedSegs = tokenizeRichHighlights("调用 BatchOrchestrator.run 驱动批量任务", opts);
+    expect(dottedSegs.find((s) => s.text === "BatchOrchestrator.run")?.hoverTarget).toMatchObject({
+      file: "traceperf/orchestrator.py",
+      line: 1152,
+      endLine: 1204,
+      term: "run"
+    });
+  });
+
+  it("turns standalone line numbers, line ranges, and file:line mentions into clickable jump targets", () => {
+    const opts = {
+      candidateFiles: [
+        "traceperf/orchestrator.py",
+        "traceperf/constants.py",
+        "traceperf/perfetto.py"
+      ],
+      targetFile: "traceperf/orchestrator.py",
+      focusRange: { startLine: 119, endLine: 298 }
+    };
+
+    // Standalone range & single lines in current file + Chinese `第 N 行`
+    const currentSegs = tokenizeRichHighlights(
+      "L151–179（命令记录与启停控制）；本步只读到 L298，可对照第 182–193 行（忽略 L1Cache）。",
+      opts
+    );
+    expect(currentSegs.find((s) => s.text === "L151–179")).toMatchObject({
+      kind: "line",
+      hoverTarget: {
+        file: "traceperf/orchestrator.py",
+        line: 151,
+        endLine: 179,
+        term: "",
+        kind: "line"
+      }
+    });
+    expect(currentSegs.find((s) => s.text === "L298")).toMatchObject({
+      kind: "line",
+      hoverTarget: {
+        file: "traceperf/orchestrator.py",
+        line: 298,
+        endLine: 298,
+        term: "",
+        kind: "line"
+      }
+    });
+    expect(currentSegs.find((s) => s.text === "第 182–193 行")).toMatchObject({
+      kind: "line",
+      hoverTarget: {
+        file: "traceperf/orchestrator.py",
+        line: 182,
+        endLine: 193,
+        term: "",
+        kind: "line"
+      }
+    });
+    expect(currentSegs.find((s) => s.text === "L1")).toBeUndefined();
+
+    // Adjacent other-file line range `traceperf/constants.py（L1–50）` jumps to constants.py, NOT orchestrator.py
+    const crossFileSegs = tokenizeRichHighlights(
+      "直接读取 traceperf/constants.py（L1–50），并与 traceperf/perfetto.py:231 互证。",
+      opts
+    );
+    expect(crossFileSegs.find((s) => s.text === "L1–50")).toMatchObject({
+      kind: "line",
+      hoverTarget: {
+        file: "traceperf/constants.py",
+        line: 1,
+        endLine: 50,
+        term: "",
+        kind: "line"
+      }
+    });
+    expect(crossFileSegs.find((s) => s.text === "traceperf/perfetto.py:231")).toMatchObject({
+      file: "traceperf/perfetto.py",
+      kind: "file",
+      hoverTarget: {
+        file: "traceperf/perfetto.py",
+        line: 231,
+        endLine: 231,
+        term: "",
+        kind: "line"
+      }
+    });
   });
 });

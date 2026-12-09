@@ -1334,6 +1334,138 @@
 .code-callout span { max-height: 5em; overflow: auto; overflow-wrap: anywhere; }
 .code-return button { background: transparent; }
 
+.code-find-trigger {
+  padding: 4px 7px;
+}
+
+.code-find-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border-strong);
+  background: var(--bg-panel-elevated);
+}
+
+.code-find-input-wrap {
+  flex: 1 1 180px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-inset);
+  transition: border-color 0.14s, box-shadow 0.14s;
+}
+
+.code-find-input-wrap:focus-within {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 1px var(--accent-border);
+}
+
+.code-find-icon {
+  flex: none;
+  color: var(--text-dim);
+}
+
+.code-find-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 22px;
+  border: 0;
+  background: transparent;
+  color: var(--text-strong);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.code-find-input::placeholder {
+  color: var(--text-dim);
+}
+
+.code-find-flags {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+
+.code-find-flag {
+  min-width: 22px;
+  height: 20px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+
+.code-find-flag:hover {
+  background: var(--bg-hover);
+  color: var(--text-strong);
+}
+
+.code-find-flag.active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.code-find-count {
+  flex: none;
+  min-width: 48px;
+  text-align: right;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.code-find-count.is-empty {
+  color: var(--rose);
+}
+
+.code-find-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+
+.code-find-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+
+.code-find-btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--text-strong);
+}
+
+.code-find-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
 .code-hit-bar {
   display: flex;
   align-items: center;
@@ -1550,7 +1682,43 @@
   text-align: right;
   user-select: none;
 }
-.code-src { padding: 0 16px 0 8px; white-space: pre; }
+.code-src {
+  position: relative;
+  z-index: 1;
+  padding: 0 16px 0 8px;
+  white-space: pre;
+}
+
+.code-sel-occ {
+  position: absolute;
+  z-index: 0;
+  top: 2px;
+  height: 19px;
+  border-radius: 3px;
+  background: var(--code-sel-occ-bg);
+  box-shadow: inset 0 0 0 1px var(--code-sel-occ-border);
+  pointer-events: none;
+}
+
+.code-find-occ {
+  position: absolute;
+  z-index: 0;
+  top: 2px;
+  height: 19px;
+  border-radius: 3px;
+  background: var(--code-match-bg);
+  box-shadow: inset 0 0 0 1px var(--amber-border);
+  pointer-events: none;
+}
+
+.code-find-occ.is-active {
+  background: var(--code-match-active-bg);
+  box-shadow: 0 0 0 1px var(--code-match-border);
+}
+
+.code-line.find-active-line:not(.hover-target):not(.hit-active) {
+  background: color-mix(in srgb, var(--code-hit-bg) 85%, transparent);
+}
 
 .code-step-links {
   display: flex;
@@ -1708,7 +1876,7 @@
 
 .code-bridge-pill {
   position: absolute;
-  z-index: 1;
+  z-index: 2;
   top: 2px;
   left: 53px;
   height: 18px;

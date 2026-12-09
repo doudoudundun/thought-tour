@@ -451,6 +451,8 @@ export function GuideDock({
           target &&
           activeHoverTarget.file === target.file &&
           activeHoverTarget.line === target.line &&
+          (activeHoverTarget.endLine ?? activeHoverTarget.line) ===
+            (target.endLine ?? target.line) &&
           activeHoverTarget.term === target.term
       ),
     [activeHoverTarget]
@@ -467,8 +469,15 @@ export function GuideDock({
               key={`${keyPrefix}:${segIdx}:${seg.file}`}
               type="button"
               className={`guide-inline-file${isExcludedFile ? " is-excluded" : ""}`}
-              onClick={() => onInspectFile(seg.file!)}
-              title={`${isExcludedFile ? "已排除/外围文件 · " : ""}在代码区打开 ${seg.file}`}
+              onClick={() => {
+                clearHover();
+                if (seg.hoverTarget && onPinTarget) onPinTarget(seg.hoverTarget);
+                else onInspectFile(seg.file!, seg.hoverTarget?.line);
+              }}
+              title={
+                seg.gloss ||
+                `${isExcludedFile ? "已排除/外围文件 · " : ""}在代码区打开 ${seg.file}`
+              }
             >
               {seg.text}
             </button>
