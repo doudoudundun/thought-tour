@@ -19,6 +19,25 @@
   font-size: 12px;
 }
 
+.info-toast {
+  position: fixed;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: var(--z-toast);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(560px, calc(100vw - 32px));
+  padding: 7px 12px;
+  border-radius: 10px;
+  background: var(--bg-surface-solid);
+  border: 1px solid var(--accent-border, rgba(56, 189, 248, 0.4));
+  box-shadow: var(--shadow-float);
+  color: var(--text-strong);
+  font-size: 12px;
+}
+
 /* Shared Inputs & Buttons */
 .input {
   width: 100%;

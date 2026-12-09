@@ -145,6 +145,232 @@
   color: var(--text-muted);
 }
 
+/* Multi-project window switcher */
+.windows-pill-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.windows-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.windows-pill.has-multi {
+  background: var(--bg-inset);
+  border-color: var(--border);
+  color: var(--text-strong);
+}
+
+.windows-pill:hover,
+.windows-pill.active {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-strong);
+}
+
+.windows-count {
+  font-variant-numeric: tabular-nums;
+}
+
+.windows-active-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--emerald);
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.22);
+}
+
+.windows-add-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+}
+
+.windows-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  width: 340px;
+  max-width: calc(100vw - 32px);
+  padding: 10px;
+  border-radius: 12px;
+  background: var(--bg-surface-solid);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: var(--z-topbar);
+  animation: fadeSlideDown 0.14s ease-out;
+}
+
+.windows-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.windows-popover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.window-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 5px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: var(--bg-inset);
+  transition: border-color 0.14s, background 0.14s;
+}
+
+.window-row:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.window-row.is-current {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.window-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 3px 4px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.window-row-dot {
+  width: 7px;
+  height: 7px;
+  margin-top: 5px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--text-dim);
+}
+
+.window-row-dot.is-current {
+  background: var(--accent);
+}
+
+.window-row-dot.is-live {
+  background: var(--emerald);
+  box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.22);
+}
+
+.window-row-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.window-row-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-strong);
+  min-width: 0;
+}
+
+.window-row-title > span:first-child {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.window-row-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+
+.window-row-badge.is-live {
+  color: var(--emerald);
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.window-row-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.window-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.window-row-action {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+}
+
+.window-row-action.is-danger:hover {
+  color: var(--rose);
+}
+
+.windows-popover-foot {
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--text-dim);
+  line-height: 1.45;
+}
+
+.status-indicator.is-window-open {
+  color: var(--accent);
+}
+
+.status-dot.is-accent {
+  background: var(--accent);
+}
+
 .task-pill {
   display: flex;
   align-items: center;

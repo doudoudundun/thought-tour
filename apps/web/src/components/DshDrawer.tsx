@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import {
+  ArrowUpRight,
   Download,
+  ExternalLink,
   FileUp,
   FolderGit2,
   History,
@@ -15,7 +17,8 @@ import type {
   AgentSourceId,
   DshSessionSummary,
   SavedSessionSummary,
-  TourSession
+  TourSession,
+  WorkspaceWindowSummary
 } from "@thought-tour/shared";
 import { downloadTourMarkdown } from "../lib/exportTour.js";
 import {
@@ -27,6 +30,9 @@ import {
 
 interface DshDrawerProps {
   open: boolean;
+  windowId?: string;
+  windows?: WorkspaceWindowSummary[];
+  isVsCodeEmbed?: boolean;
   currentSession: TourSession | null;
   currentRepoRoot?: string;
   sessions: DshSessionSummary[];
@@ -35,9 +41,11 @@ interface DshDrawerProps {
   loadingSaved: boolean;
   onClose: () => void;
   onRefresh: () => Promise<void>;
-  onImport: (logPath: string, liveWatch: boolean) => Promise<void>;
+  onImport: (logPath: string, liveWatch: boolean, options?: { openInNewWindow?: boolean }) => Promise<unknown>;
   onRefreshSaved: () => Promise<void>;
-  onLoadSaved: (sessionId: string) => Promise<void>;
+  onLoadSaved: (sessionId: string) => Promise<unknown>;
+  onOpenSavedInNewWindow?: (sessionId: string) => Promise<unknown>;
+  onFocusWindow?: (windowId: string, notice?: string) => void;
   onDeleteSaved: (sessionId: string) => Promise<void>;
   onOpenHandoffDrawer?: () => void;
 }
@@ -68,6 +76,9 @@ const AGENT_OPTIONS: Array<{ id: AgentSourceId; label: string }> = [
 
 export function DshDrawer({
   open,
+  windowId = "default",
+  windows = [],
+  isVsCodeEmbed = false,
   currentSession,
   currentRepoRoot,
   sessions,
@@ -79,6 +90,8 @@ export function DshDrawer({
   onImport,
   onRefreshSaved,
   onLoadSaved,
+  onOpenSavedInNewWindow,
+  onFocusWindow,
   onDeleteSaved,
   onOpenHandoffDrawer
 }: DshDrawerProps) {
@@ -164,10 +177,10 @@ export function DshDrawer({
     );
   });
 
-  const handleImport = async (logPath: string, liveWatch: boolean) => {
+  const handleImport = async (logPath: string, liveWatch: boolean, openInNewWindow = false) => {
     setImportingPath(logPath);
     try {
-      await onImport(logPath, liveWatch);
+      await onImport(logPath, liveWatch, openInNewWindow ? { openInNewWindow: true } : undefined);
       onClose();
     } finally {
       setImportingPath(null);
@@ -182,6 +195,42 @@ export function DshDrawer({
     } finally {
       setLoadingSavedId(null);
     }
+  };
+
+  const handleOpenSavedInNewWindow = async (sessionId: string) => {
+    if (!onOpenSavedInNewWindow) return;
+    setLoadingSavedId(sessionId);
+    try {
+      await onOpenSavedInNewWindow(sessionId);
+      onClose();
+    } finally {
+      setLoadingSavedId(null);
+    }
+  };
+
+  const findWindowForSaved = (item: SavedSessionSummary): WorkspaceWindowSummary | undefined => {
+    const byLive = windows.find((w) => w.sessionId === item.id);
+    if (byLive) return byLive;
+    if (item.openInWindowId) {
+      const matched = windows.find((w) => w.id === item.openInWindowId);
+      if (matched && (!matched.sessionId || matched.sessionId === item.id)) {
+        return matched;
+      }
+    }
+    return undefined;
+  };
+
+  const findWindowForLogPath = (logPath: string): WorkspaceWindowSummary | undefined => {
+    const target = normalizePath(logPath);
+    const liveMatch = windows.find((w) => w.dshLogPath && normalizePath(w.dshLogPath) === target);
+    if (liveMatch) return liveMatch;
+    const savedMatch = savedSessions.find(
+      (s) => s.dshLogPath && normalizePath(s.dshLogPath) === target && s.openInWindowId
+    );
+    if (savedMatch?.openInWindowId) {
+      return windows.find((w) => w.id === savedMatch.openInWindowId);
+    }
+    return undefined;
   };
 
   const handleConfirmDelete = async (sessionId: string) => {
@@ -417,7 +466,9 @@ export function DshDrawer({
               <div className="session-list">
                 {filteredSaved.map((item) => {
                   const busy = loadingSavedId === item.id || deletingId === item.id;
+                  const openInWindow = findWindowForSaved(item);
                   const isCurrent = currentSession?.id === item.id;
+                  const openInOtherWindow = openInWindow && openInWindow.id !== windowId ? openInWindow : undefined;
                   const confirming = confirmDeleteId === item.id;
                   const pathParts = item.repoRoot ? splitCompactPath(item.repoRoot) : null;
                   const agentLabel =
@@ -449,6 +500,15 @@ export function DshDrawer({
                           <span className="status-indicator is-ok">
                             <span className="status-dot is-ok" aria-hidden="true" />
                             当前
+                          </span>
+                        )}
+                        {!isCurrent && openInOtherWindow && (
+                          <span
+                            className="status-indicator is-window-open"
+                            title={`此历史会话已在窗口「${openInOtherWindow.repoName || openInOtherWindow.id}」中打开`}
+                          >
+                            <span className="status-dot is-accent" aria-hidden="true" />
+                            已在窗口 · {openInOtherWindow.repoName || openInOtherWindow.id}
                           </span>
                         )}
                       </div>
@@ -508,30 +568,72 @@ export function DshDrawer({
                               <button
                                 type="button"
                                 className="btn btn-sm btn-ghost"
-                                disabled={busy}
+                                disabled={busy || Boolean(openInOtherWindow)}
                                 onClick={() => setConfirmDeleteId(item.id)}
-                                title="删除此保存记录"
+                                title={
+                                  openInOtherWindow
+                                    ? "该会话已在其他窗口打开，请先在对应窗口关闭后再删除"
+                                    : "删除此保存记录"
+                                }
                                 aria-label={`删除 ${item.title || item.id}`}
                               >
                                 <Trash2 size={13} />
                               </button>
-                              <button
-                                type="button"
-                                className={`btn btn-sm ${
-                                  isCurrent ? "btn-ghost session-current-btn" : "btn-primary"
-                                }`}
-                                disabled={busy || isCurrent}
-                                onClick={() => void handleLoadSaved(item.id)}
-                              >
-                                <PlayCircle size={13} />
-                                <span>
-                                  {isCurrent
-                                    ? "当前已打开"
-                                    : loadingSavedId === item.id
-                                      ? "加载中…"
-                                      : "打开回放"}
-                                </span>
-                              </button>
+                              {openInOtherWindow ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-primary"
+                                  disabled={busy}
+                                  onClick={() => {
+                                    const label = openInOtherWindow.repoName || openInOtherWindow.sessionTitle || openInOtherWindow.id;
+                                    if (onFocusWindow) {
+                                      onFocusWindow(
+                                        openInOtherWindow.id,
+                                        `该历史会话已在窗口「${label}」中打开，已自动切换过去`
+                                      );
+                                      onClose();
+                                    } else {
+                                      void handleLoadSaved(item.id);
+                                    }
+                                  }}
+                                >
+                                  <ArrowUpRight size={13} />
+                                  <span>前往已有窗口</span>
+                                </button>
+                              ) : (
+                                <>
+                                  {!isCurrent && !isVsCodeEmbed && onOpenSavedInNewWindow && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm btn-ghost"
+                                      disabled={busy}
+                                      onClick={() => void handleOpenSavedInNewWindow(item.id)}
+                                      title="在独立的新项目窗口中打开此历史导览"
+                                      aria-label={`在新窗口打开 ${item.title || item.id}`}
+                                    >
+                                      <ExternalLink size={13} />
+                                      <span>新窗口</span>
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className={`btn btn-sm ${
+                                      isCurrent ? "btn-ghost session-current-btn" : "btn-primary"
+                                    }`}
+                                    disabled={busy || isCurrent}
+                                    onClick={() => void handleLoadSaved(item.id)}
+                                  >
+                                    <PlayCircle size={13} />
+                                    <span>
+                                      {isCurrent
+                                        ? "当前已打开"
+                                        : loadingSavedId === item.id
+                                          ? "加载中…"
+                                          : "打开回放"}
+                                    </span>
+                                  </button>
+                                </>
+                              )}
                             </>
                           )}
                         </div>
@@ -555,6 +657,8 @@ export function DshDrawer({
               {filteredAgents.map((item) => {
                 const busy = importingPath === item.logPath;
                 const agent = item.agent ?? "dsh";
+                const openLogWindow = findWindowForLogPath(item.logPath);
+                const openLogInOtherWindow = openLogWindow && openLogWindow.id !== windowId ? openLogWindow : undefined;
                 const sameRepo = Boolean(
                   normalizedRepo && item.cwd && normalizePath(item.cwd) === normalizedRepo
                 );
@@ -576,12 +680,20 @@ export function DshDrawer({
                   >
                     <div className="session-row-head">
                       <div className="session-row-title">{item.title || item.sessionId}</div>
-                      {sameRepo && (
+                      {openLogInOtherWindow ? (
+                        <span
+                          className="status-indicator is-window-open"
+                          title={`该会话已在窗口「${openLogInOtherWindow.repoName || openLogInOtherWindow.id}」中打开`}
+                        >
+                          <span className="status-dot is-accent" aria-hidden="true" />
+                          已在窗口 · {openLogInOtherWindow.repoName || openLogInOtherWindow.id}
+                        </span>
+                      ) : sameRepo ? (
                         <span className="status-indicator is-ok">
                           <span className="status-dot is-ok" aria-hidden="true" />
                           当前仓库
                         </span>
-                      )}
+                      ) : null}
                     </div>
 
                     <div
@@ -612,26 +724,63 @@ export function DshDrawer({
                       </div>
 
                       <div className="session-row-actions">
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          disabled={busy}
-                          title="只读导入当前快照，不监听后续新对话"
-                          onClick={() => void handleImport(item.logPath, false)}
-                        >
-                          <PlayCircle size={13} />
-                          <span>仅回放</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-primary"
-                          disabled={busy}
-                          title="默认模式：导入或原地恢复已有会话，持续同步日志新轮次并自动过滤历史读取"
-                          onClick={() => void handleImport(item.logPath, true)}
-                        >
-                          <Radio size={13} />
-                          <span>{busy ? "同步中…" : "导入并同步"}</span>
-                        </button>
+                        {openLogInOtherWindow ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            disabled={busy}
+                            onClick={() => {
+                              const label = openLogInOtherWindow.repoName || openLogInOtherWindow.sessionTitle || openLogInOtherWindow.id;
+                              if (onFocusWindow) {
+                                onFocusWindow(
+                                  openLogInOtherWindow.id,
+                                  `该会话已在窗口「${label}」中打开，已自动切换过去`
+                                );
+                                onClose();
+                              } else {
+                                void handleImport(item.logPath, true);
+                              }
+                            }}
+                          >
+                            <ArrowUpRight size={13} />
+                            <span>前往已有窗口</span>
+                          </button>
+                        ) : (
+                          <>
+                            {!isVsCodeEmbed && (
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                disabled={busy}
+                                title="在独立的新项目窗口中导入并同步此会话"
+                                onClick={() => void handleImport(item.logPath, true, true)}
+                              >
+                                <ExternalLink size={13} />
+                                <span>新窗口</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={busy}
+                              title="只读导入当前快照，不监听后续新对话"
+                              onClick={() => void handleImport(item.logPath, false)}
+                            >
+                              <PlayCircle size={13} />
+                              <span>仅回放</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-primary"
+                              disabled={busy}
+                              title="默认模式：导入或原地恢复已有会话，持续同步日志新轮次并自动过滤历史读取"
+                              onClick={() => void handleImport(item.logPath, true)}
+                            >
+                              <Radio size={13} />
+                              <span>{busy ? "同步中…" : "导入并同步"}</span>
+                            </button>
+                          </>
+                        )}
                       </div>
                     </div>
                   </div>

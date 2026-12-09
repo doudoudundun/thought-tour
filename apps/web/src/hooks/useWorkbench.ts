@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { extractStepEditDiff } from "@thought-tour/shared";
+import { DEFAULT_WINDOW_ID, extractStepEditDiff } from "@thought-tour/shared";
 import type {
   AcpAgentPreset,
   AcpPermissionMode,
@@ -10,6 +10,7 @@ import type {
   ClientsStatus,
   CodeGraph,
   ConversationTaskPlan,
+  CreateWindowResponse,
   DissectionSkillSummary,
   DshProviderPreset,
   DshSessionSummary,
@@ -30,10 +31,21 @@ import type {
   WorkspaceBrowseResponse,
   WorkspaceFileEntry,
   WorkspaceFilesResponse,
-  WorkspacePickResponse
+  WorkspacePickResponse,
+  WorkspaceWindowSummary
 } from "@thought-tour/shared";
-import { apiFetch } from "../lib/apiFetch.js";
+import { ApiError, apiFetch } from "../lib/apiFetch.js";
 import { parseGlobFiles, pickPreferredStepFile } from "../lib/stepPresentation.js";
+import {
+  focusOrSwitchToWindow,
+  getActiveWindowId,
+  getInitialWindowId,
+  normalizeClientWindowId,
+  openBrowserWindow,
+  setActiveWindowId,
+  subscribeWindowChannel,
+  WINDOW_ID_HEADER
+} from "../lib/windowContext.js";
 
 export type ActorRunMode = "auto" | "acp-agent" | "open-cot-api" | "local-guided";
 
@@ -195,7 +207,15 @@ function synthesizeWorkspaceFiles(graph: CodeGraph | null): WorkspaceFileEntry[]
     });
 }
 
-export function useWorkbench() {
+export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
+  const isVsCodeEmbed = Boolean(options.isVsCodeEmbed);
+  const [windowId, setWindowId] = useState<string>(() => {
+    const initial = getInitialWindowId();
+    setActiveWindowId(initial, { syncUrl: false, isVsCodeEmbed });
+    return initial;
+  });
+  const [windows, setWindows] = useState<WorkspaceWindowSummary[]>([]);
+  const [windowNotice, setWindowNotice] = useState<string | null>(null);
   const [graph, setGraph] = useState<CodeGraph | null>(null);
   const [session, setSession] = useState<TourSession | null>(null);
   const [config, setConfig] = useState<DualModelConfigSummary | null>(null);
@@ -231,14 +251,97 @@ export function useWorkbench() {
   const wsRef = useRef<WebSocket | null>(null);
   const receivedWsState = useRef(false);
   const inspectionScopeRef = useRef("");
+  const windowIdRef = useRef(windowId);
+  const windowEpochRef = useRef(0);
+  windowIdRef.current = windowId;
+
+  useEffect(() => {
+    setActiveWindowId(windowId, { syncUrl: true, isVsCodeEmbed });
+  }, [windowId, isVsCodeEmbed]);
+
+  useEffect(() => {
+    return subscribeWindowChannel((_targetId, message) => {
+      setWindowNotice(message || "已定位到当前项目窗口");
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!windowNotice) return;
+    const timer = window.setTimeout(() => setWindowNotice(null), 4500);
+    return () => window.clearTimeout(timer);
+  }, [windowNotice]);
+
+  const switchWindow = useCallback(
+    (targetWindowId: string, notice?: string) => {
+      const normalized = normalizeClientWindowId(targetWindowId);
+      if (normalized === windowIdRef.current) {
+        if (notice) setWindowNotice(notice);
+        return;
+      }
+      setActiveWindowId(normalized, { syncUrl: true, isVsCodeEmbed });
+      windowIdRef.current = normalized;
+      windowEpochRef.current += 1;
+      receivedWsState.current = false;
+      setGraph(null);
+      setSession(null);
+      setInspection(null);
+      setFileResult(null);
+      setWorkspaceFiles([]);
+      setTrajectoryDiff(null);
+      setScanning(false);
+      setRunningTask(false);
+      setSendingActor(false);
+      setSendingNarrator(false);
+      setPendingNarratorQuestion(null);
+      setAnalyzingDossier(false);
+      setForking(false);
+      setLoadingDiff(false);
+      setError(null);
+      setWindowId(normalized);
+      if (notice) setWindowNotice(notice);
+    },
+    [isVsCodeEmbed]
+  );
+
+  const focusOrSwitchWindow = useCallback(
+    (targetWindowId: string, notice?: string) => {
+      const outcome = focusOrSwitchToWindow(
+        targetWindowId,
+        (nextId) => switchWindow(nextId, notice),
+        notice
+      );
+      if (outcome === "focused-popup" && notice) {
+        setWindowNotice(notice);
+      } else if (outcome === "already-here" && notice) {
+        setWindowNotice(notice);
+      }
+      return outcome;
+    },
+    [switchWindow]
+  );
+
+  const openWindowPopup = useCallback(
+    (targetWindowId: string) => {
+      const opened = openBrowserWindow(targetWindowId);
+      if (!opened) {
+        switchWindow(targetWindowId, "浏览器拦截了弹窗，已直接在当前标签切换过去");
+      }
+    },
+    [switchWindow]
+  );
 
   const refreshState = useCallback(async () => {
+    const reqEpoch = windowEpochRef.current;
     try {
       const state = await apiFetch<WorkbenchStateResponse>("/api/state");
+      if (windowEpochRef.current !== reqEpoch) return;
       if (!receivedWsState.current) {
         setGraph(state.graph);
         setSession(state.session);
         setClients(state.clients);
+      }
+      if (state.windows) {
+        setWindows(state.windows);
       }
       setConfig(state.config);
       setDshProviders(state.dshProviders ?? []);
@@ -247,33 +350,42 @@ export function useWorkbench() {
         setSkills(state.skills);
       }
     } catch (err) {
+      if (windowEpochRef.current !== reqEpoch) return;
+      if (err instanceof ApiError && err.code === "WINDOW_CLOSED") {
+        switchWindow(DEFAULT_WINDOW_ID, "原项目窗口已关闭，已切换回主窗口");
+        return;
+      }
       setError(err instanceof Error ? err.message : "加载工作台状态失败");
     }
-  }, []);
+  }, [switchWindow]);
 
   useEffect(() => {
     void refreshState();
-  }, [refreshState]);
+  }, [refreshState, windowId]);
 
-  // WebSocket live connection + auto-reconnect
+  // WebSocket live connection + auto-reconnect (scoped to active windowId)
   useEffect(() => {
     let closed = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
     let attempt = 0;
+    const currentWinId = windowId;
 
     function connect() {
       if (closed) return;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      const query = currentWinId === DEFAULT_WINDOW_ID ? "" : `?win=${encodeURIComponent(currentWinId)}`;
+      const ws = new WebSocket(`${proto}//${window.location.host}/ws${query}`);
       wsRef.current = ws;
 
       ws.onopen = () => {
+        if (closed || wsRef.current !== ws || windowIdRef.current !== currentWinId) return;
         attempt = 0;
         setWsConnected(true);
         ws.send(JSON.stringify({ type: "client.hello", role: "web" }));
       };
 
       ws.onmessage = (evt) => {
+        if (closed || wsRef.current !== ws || windowIdRef.current !== currentWinId) return;
         let parsed: ServerWsEvent;
         try {
           parsed = JSON.parse(String(evt.data)) as ServerWsEvent;
@@ -484,12 +596,37 @@ export function useWorkbench() {
               line: parsed.startLine
             });
             break;
+          case "windows.updated":
+            setWindows(parsed.windows);
+            break;
+          case "config.updated":
+            setConfig(parsed.config);
+            setDshProviders(parsed.dshProviders ?? []);
+            setAcpAgents(parsed.acpAgents ?? []);
+            break;
+          case "window.closed":
+            closed = true;
+            if (retryTimer) clearTimeout(retryTimer);
+            switchWindow(
+              parsed.fallbackWindowId || DEFAULT_WINDOW_ID,
+              "当前项目窗口已关闭，已切换回主窗口"
+            );
+            break;
         }
       };
 
-      ws.onclose = () => {
-        setWsConnected(false);
+      ws.onclose = (event) => {
+        if (wsRef.current !== ws) return;
         wsRef.current = null;
+        if (closed || windowIdRef.current !== currentWinId) return;
+        setWsConnected(false);
+        if (event.code === 4100) {
+          closed = true;
+          if (currentWinId !== DEFAULT_WINDOW_ID) {
+            switchWindow(DEFAULT_WINDOW_ID, "当前项目窗口已关闭，已切换回主窗口");
+          }
+          return;
+        }
         if (!closed) {
           const delay = Math.min(5000, 600 * Math.pow(1.6, attempt++));
           retryTimer = setTimeout(connect, delay);
@@ -502,9 +639,11 @@ export function useWorkbench() {
     return () => {
       closed = true;
       if (retryTimer) clearTimeout(retryTimer);
-      wsRef.current?.close();
+      const active = wsRef.current;
+      wsRef.current = null;
+      active?.close();
     };
-  }, []);
+  }, [windowId, switchWindow]);
 
   const activeStep: TourStep | null = useMemo(() => {
     if (!session || session.activeStepIndex < 0 || (graph && session.repoRoot !== graph.repoRoot)) return null;
@@ -668,6 +807,7 @@ export function useWorkbench() {
   }, [nextStep, prevStep]);
 
   const scanRepo = useCallback(async (repoRoot: string) => {
+    const reqEpoch = windowEpochRef.current;
     setScanning(true);
     setError(null);
     try {
@@ -675,12 +815,14 @@ export function useWorkbench() {
         method: "POST",
         body: JSON.stringify({ repoRoot })
       });
+      if (windowEpochRef.current !== reqEpoch) return;
       setGraph(res.graph);
       setSession((current) => current?.repoRoot === res.graph.repoRoot ? current : null);
     } catch (err) {
+      if (windowEpochRef.current !== reqEpoch) return;
       setError(err instanceof Error ? err.message : "扫描仓库失败");
     } finally {
-      setScanning(false);
+      if (windowEpochRef.current === reqEpoch) setScanning(false);
     }
   }, []);
 
@@ -690,7 +832,10 @@ export function useWorkbench() {
     try {
       const resp = await fetch("/api/workspace/pick", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          [WINDOW_ID_HEADER]: getActiveWindowId()
+        },
         body: JSON.stringify(initialDir ? { initialDir } : {})
       });
       const data = (await resp.json().catch(() => ({}))) as Partial<WorkspacePickResponse> & {
@@ -733,6 +878,7 @@ export function useWorkbench() {
 
   const runTask = useCallback(
     async (task: string, mode: ActorRunMode, maxSteps?: number) => {
+      const reqEpoch = windowEpochRef.current;
       setRunningTask(true);
       setError(null);
       try {
@@ -740,11 +886,13 @@ export function useWorkbench() {
           method: "POST",
           body: JSON.stringify({ task, mode, ...(maxSteps !== undefined ? { maxSteps } : {}) })
         });
+        if (windowEpochRef.current !== reqEpoch) return;
         setSession((current) => current?.id === res.session.id ? current : res.session);
       } catch (err) {
+        if (windowEpochRef.current !== reqEpoch) return;
         setError(err instanceof Error ? err.message : "执行任务失败");
       } finally {
-        setRunningTask(false);
+        if (windowEpochRef.current === reqEpoch) setRunningTask(false);
       }
     },
     []
@@ -956,21 +1104,97 @@ export function useWorkbench() {
     }
   }, []);
 
-  const loadSavedSession = useCallback(async (sessionId: string) => {
-    setError(null);
-    try {
-      const res = await apiFetch<{ session: TourSession; graph: CodeGraph | null }>(
-        `/api/sessions/${encodeURIComponent(sessionId)}/load`,
-        { method: "POST" }
-      );
-      setGraph(res.graph);
-      setSession(res.session);
-      setInspection(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "加载历史导览失败");
-      throw err;
-    }
-  }, []);
+  const createWindow = useCallback(
+    async (
+      opts: {
+        repoRoot?: string;
+        sessionId?: string;
+        openMode?: "popup" | "inplace";
+      } = {}
+    ): Promise<CreateWindowResponse | null> => {
+      setError(null);
+      try {
+        const res = await apiFetch<CreateWindowResponse>("/api/windows", {
+          method: "POST",
+          body: JSON.stringify({
+            ...(opts.repoRoot ? { repoRoot: opts.repoRoot } : {}),
+            ...(opts.sessionId ? { sessionId: opts.sessionId } : {})
+          })
+        });
+        setWindows(res.windows);
+        const label = res.window.repoName || res.window.sessionTitle || res.window.id;
+        if (res.reusedExisting) {
+          focusOrSwitchWindow(
+            res.window.id,
+            `该历史会话已在窗口「${label}」中打开，已自动定位过去`
+          );
+          return res;
+        }
+        if (opts.openMode === "inplace") {
+          switchWindow(res.window.id);
+        } else {
+          const opened = openBrowserWindow(res.window.id);
+          if (!opened) {
+            switchWindow(res.window.id, "浏览器拦截了弹窗，已直接在当前标签打开新窗口");
+          }
+        }
+        return res;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "新建项目窗口失败");
+        return null;
+      }
+    },
+    [focusOrSwitchWindow, switchWindow]
+  );
+
+  const closeWindow = useCallback(
+    async (targetWindowId: string) => {
+      setError(null);
+      try {
+        const res = await apiFetch<{ ok: boolean; windows: WorkspaceWindowSummary[] }>(
+          `/api/windows/${encodeURIComponent(targetWindowId)}`,
+          { method: "DELETE" }
+        );
+        setWindows(res.windows);
+        if (targetWindowId === windowIdRef.current) {
+          switchWindow(DEFAULT_WINDOW_ID, "已关闭该窗口并回到主窗口");
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "关闭项目窗口失败");
+      }
+    },
+    [switchWindow]
+  );
+
+  const loadSavedSession = useCallback(
+    async (sessionId: string): Promise<{ redirectedWindowId?: string } | void> => {
+      const reqEpoch = windowEpochRef.current;
+      setError(null);
+      try {
+        const res = await apiFetch<{ session: TourSession; graph: CodeGraph | null }>(
+          `/api/sessions/${encodeURIComponent(sessionId)}/load`,
+          { method: "POST" }
+        );
+        if (windowEpochRef.current !== reqEpoch) return;
+        setGraph(res.graph);
+        setSession(res.session);
+        setInspection(null);
+      } catch (err) {
+        if (windowEpochRef.current !== reqEpoch) return;
+        if (err instanceof ApiError && err.code === "SESSION_ALREADY_OPEN" && err.windowId) {
+          const label = err.window?.repoName || err.window?.sessionTitle || err.windowId;
+          focusOrSwitchWindow(
+            err.windowId,
+            `该历史会话已在窗口「${label}」中打开，已自动切换到对应窗口`
+          );
+          return { redirectedWindowId: err.windowId };
+        }
+        setError(err instanceof Error ? err.message : "加载历史导览失败");
+        throw err;
+      }
+    },
+    [focusOrSwitchWindow]
+  );
 
   const deleteSavedSession = useCallback(async (sessionId: string) => {
     setError(null);
@@ -986,19 +1210,22 @@ export function useWorkbench() {
 
   const fetchTrajectoryDiff = useCallback(
     async (sessionId: string, compareTo?: string, silent = false) => {
+      const reqEpoch = windowEpochRef.current;
       setLoadingDiff(true);
       try {
         const query = compareTo ? `?compareTo=${encodeURIComponent(compareTo)}` : "";
         const res = await apiFetch<{ diff: TrajectoryDiffReport }>(
           `/api/sessions/${encodeURIComponent(sessionId)}/diff${query}`
         );
+        if (windowEpochRef.current !== reqEpoch) return;
         setTrajectoryDiff(res.diff);
       } catch (err) {
+        if (windowEpochRef.current !== reqEpoch) return;
         if (!silent) {
           setError(err instanceof Error ? err.message : "加载轨迹对比失败");
         }
       } finally {
-        setLoadingDiff(false);
+        if (windowEpochRef.current === reqEpoch) setLoadingDiff(false);
       }
     },
     []
@@ -1013,6 +1240,7 @@ export function useWorkbench() {
       actorModel?: string;
       reasoningEffort?: ReasoningEffort;
     }) => {
+      const reqEpoch = windowEpochRef.current;
       setForking(true);
       setRunningTask(true);
       setError(null);
@@ -1032,15 +1260,17 @@ export function useWorkbench() {
             ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {})
           })
         });
+        if (windowEpochRef.current !== reqEpoch) return;
         setSession(res.session);
         setInspection(null);
         void fetchSavedSessions().catch(() => undefined);
       } catch (err) {
+        if (windowEpochRef.current !== reqEpoch) return;
         setError(err instanceof Error ? err.message : "创建分叉探索失败");
         setRunningTask(false);
         throw err;
       } finally {
-        setForking(false);
+        if (windowEpochRef.current === reqEpoch) setForking(false);
       }
     },
     [fetchSavedSessions]
@@ -1062,19 +1292,56 @@ export function useWorkbench() {
   }, [fetchTrajectoryDiff, forkParentId, sessionIdForDiff, sessionStatus, sessionStepCount]);
 
   const importDsh = useCallback(
-    async (logPath: string, liveWatch: boolean, repoRootOverride?: string) => {
+    async (
+      logPath: string,
+      liveWatch: boolean,
+      repoRootOverride?: string,
+      opts: { openInNewWindow?: boolean } = {}
+    ): Promise<{ redirectedWindowId?: string; windowId?: string } | void> => {
+      const reqEpoch = windowEpochRef.current;
       setError(null);
-      const res = await apiFetch<{ session: TourSession; graph: CodeGraph | null }>(
-        "/api/agent/import",
-        {
+      try {
+        const res = await apiFetch<{
+          session: TourSession;
+          graph: CodeGraph | null;
+          windowId?: string;
+          windows?: WorkspaceWindowSummary[];
+        }>("/api/agent/import", {
           method: "POST",
-          body: JSON.stringify({ logPath, liveWatch, repoRootOverride })
+          body: JSON.stringify({
+            logPath,
+            liveWatch,
+            repoRootOverride,
+            ...(opts.openInNewWindow ? { openInNewWindow: true } : {})
+          })
+        });
+        if (res.windows) {
+          setWindows(res.windows);
         }
-      );
-      setGraph(res.graph);
-      setSession((current) => current?.id === res.session.id ? current : res.session);
+        if (opts.openInNewWindow && res.windowId && res.windowId !== windowIdRef.current) {
+          const opened = openBrowserWindow(res.windowId);
+          if (!opened) {
+            switchWindow(res.windowId, "浏览器拦截了弹窗，已直接在当前标签打开导入会话");
+          }
+          return { windowId: res.windowId };
+        }
+        if (windowEpochRef.current !== reqEpoch) return;
+        setGraph(res.graph);
+        setSession((current) => (current?.id === res.session.id ? current : res.session));
+      } catch (err) {
+        if (windowEpochRef.current !== reqEpoch) return;
+        if (err instanceof ApiError && err.code === "SESSION_ALREADY_OPEN" && err.windowId) {
+          const label = err.window?.repoName || err.window?.sessionTitle || err.windowId;
+          focusOrSwitchWindow(
+            err.windowId,
+            `该会话已在窗口「${label}」中打开，已自动切换到对应窗口`
+          );
+          return { redirectedWindowId: err.windowId };
+        }
+        throw err;
+      }
     },
-    []
+    [focusOrSwitchWindow, switchWindow]
   );
 
   const updateConfig = useCallback(async (payload: ConfigUpdatePayload) => {
@@ -1334,6 +1601,15 @@ export function useWorkbench() {
   const resetInspectedFile = () => setInspection(null);
 
   return {
+    windowId,
+    windows,
+    windowNotice,
+    setWindowNotice,
+    switchWindow,
+    focusOrSwitchWindow,
+    openWindowPopup,
+    createWindow,
+    closeWindow,
     graph,
     workspaceFiles,
     session,

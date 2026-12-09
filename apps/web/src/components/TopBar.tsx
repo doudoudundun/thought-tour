@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
+  AppWindow,
   ChevronDown,
   Compass,
+  ExternalLink,
   FileDiff,
   FileUp,
   FolderGit2,
@@ -12,6 +14,7 @@ import {
   MessageSquare,
   Moon,
   Play,
+  Plus,
   RotateCcw,
   Send,
   SlidersHorizontal,
@@ -20,7 +23,14 @@ import {
   Undo2,
   X
 } from "lucide-react";
-import type { ChatChannel, ClientsStatus, CodeGraph, SessionChangeSummary, TourSession } from "@thought-tour/shared";
+import type {
+  ChatChannel,
+  ClientsStatus,
+  CodeGraph,
+  SessionChangeSummary,
+  TourSession,
+  WorkspaceWindowSummary
+} from "@thought-tour/shared";
 import type { ChangesOverviewTab } from "./ChangesOverviewModal.js";
 import { DiffCounts } from "./UnifiedDiff.js";
 import type { PickRepoResult } from "../hooks/useWorkbench.js";
@@ -32,6 +42,13 @@ import {
 } from "../lib/workbenchLayout.js";
 
 interface TopBarProps {
+  windowId?: string;
+  windows?: WorkspaceWindowSummary[];
+  onSwitchWindow?: (windowId: string) => void;
+  onFocusWindow?: (windowId: string) => void;
+  onPopoutWindow?: (windowId: string) => void;
+  onCreateWindow?: (options?: { repoRoot?: string; openMode?: "popup" | "inplace" }) => Promise<unknown>;
+  onCloseWindow?: (windowId: string) => Promise<void>;
   graph: CodeGraph | null;
   workspaceFileCount?: number;
   session: TourSession | null;
@@ -90,6 +107,13 @@ function IconTooltip({
 }
 
 export function TopBar({
+  windowId = "default",
+  windows = [],
+  onSwitchWindow,
+  onFocusWindow,
+  onPopoutWindow,
+  onCreateWindow,
+  onCloseWindow,
   graph,
   workspaceFileCount,
   session,
@@ -130,6 +154,8 @@ export function TopBar({
   onOpenConfigDrawer
 }: TopBarProps) {
   const [repoOpen, setRepoOpen] = useState(false);
+  const [windowsOpen, setWindowsOpen] = useState(false);
+  const [creatingWindow, setCreatingWindow] = useState(false);
   const [layoutOpen, setLayoutOpen] = useState(false);
   const [customPresetName, setCustomPresetName] = useState("");
   const [repoInput, setRepoInput] = useState(graph?.repoRoot ?? "");
@@ -137,14 +163,14 @@ export function TopBar({
   const [promptTarget, setPromptTarget] = useState<ChatChannel>("actor");
   const repoWrapRef = useRef<HTMLDivElement | null>(null);
   const repoTrigger = useRef<HTMLButtonElement>(null);
+  const windowsWrapRef = useRef<HTMLDivElement | null>(null);
+  const windowsTrigger = useRef<HTMLButtonElement>(null);
   const layoutWrapRef = useRef<HTMLDivElement | null>(null);
   const layoutTrigger = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    if (graph?.repoRoot) {
-      setRepoInput(graph.repoRoot);
-    }
-  }, [graph?.repoRoot]);
+    setRepoInput(graph?.repoRoot ?? "");
+  }, [graph?.repoRoot, windowId]);
 
   useEffect(() => {
     if (!repoOpen || pickingRepo) return;
@@ -167,6 +193,28 @@ export function TopBar({
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [repoOpen, pickingRepo]);
+
+  useEffect(() => {
+    if (!windowsOpen) return;
+    function onPointerDown(e: MouseEvent) {
+      if (!windowsWrapRef.current?.contains(e.target as Node)) {
+        setWindowsOpen(false);
+      }
+    }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setWindowsOpen(false);
+        windowsTrigger.current?.focus();
+      }
+    }
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [windowsOpen]);
 
   useEffect(() => {
     if (!layoutOpen) return;
@@ -213,6 +261,37 @@ export function TopBar({
     void onScanRepo(trimmed);
     setRepoOpen(false);
   };
+
+  const handleOpenRepoInNewWindow = async () => {
+    if (!onCreateWindow || creatingWindow) return;
+    const trimmed = repoInput.trim();
+    setCreatingWindow(true);
+    try {
+      await onCreateWindow({
+        ...(trimmed ? { repoRoot: trimmed } : {}),
+        openMode: "popup"
+      });
+      setRepoOpen(false);
+      setWindowsOpen(false);
+    } finally {
+      setCreatingWindow(false);
+    }
+  };
+
+  const handleCreateBlankWindow = async () => {
+    if (!onCreateWindow || creatingWindow) return;
+    setCreatingWindow(true);
+    try {
+      await onCreateWindow({ openMode: "popup" });
+      setWindowsOpen(false);
+    } finally {
+      setCreatingWindow(false);
+    }
+  };
+
+  const otherActiveWindow = windows.some(
+    (item) => item.id !== windowId && (item.sessionStatus === "running" || item.sessionStatus === "watching")
+  );
 
   const isActiveSessionRunning =
     runningTask || session?.status === "running";
@@ -306,6 +385,18 @@ export function TopBar({
                   <FolderGit2 size={13} />
                   {scanning ? "扫描…" : "扫描"}
                 </button>
+                {!isVsCodeEmbed && onCreateWindow && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    disabled={creatingWindow || pickingRepo || !repoInput.trim()}
+                    onClick={() => void handleOpenRepoInNewWindow()}
+                    title="在独立的新项目窗口中打开此路径"
+                  >
+                    <ExternalLink size={13} />
+                    <span>新窗口</span>
+                  </button>
+                )}
               </form>
               {graph && (
                 <>
@@ -321,6 +412,156 @@ export function TopBar({
             </div>
           )}
         </div>
+
+        {!isVsCodeEmbed && onCreateWindow && (
+          <div className="windows-pill-wrap" ref={windowsWrapRef}>
+            <button
+              type="button"
+              ref={windowsTrigger}
+              className={`header-pill windows-pill has-tooltip${windowsOpen ? " active is-tooltip-suppressed" : ""}${windows.length > 1 ? " has-multi" : ""}`}
+              aria-expanded={windowsOpen}
+              aria-haspopup="dialog"
+              aria-label={`项目窗口管理，当前共 ${Math.max(1, windows.length)} 个窗口`}
+              onClick={() => {
+                setRepoOpen(false);
+                setWindowsOpen((v) => !v);
+              }}
+            >
+              <AppWindow size={13} />
+              {windows.length > 1 && <span className="windows-count">{windows.length}</span>}
+              {otherActiveWindow && <span className="windows-active-dot" aria-hidden="true" />}
+              <IconTooltip
+                title="多项目窗口"
+                desc={
+                  windows.length > 1
+                    ? `当前共 ${windows.length} 个独立项目窗口，点击切换或弹出新窗口`
+                    : "可拆出多个独立窗口并行查看不同代码库"
+                }
+                align="center"
+              />
+            </button>
+            <button
+              type="button"
+              className="btn-icon windows-add-btn has-tooltip"
+              disabled={creatingWindow}
+              aria-label="新建独立项目窗口"
+              onClick={() => void handleCreateBlankWindow()}
+            >
+              <Plus size={14} />
+              <IconTooltip
+                title="新建项目窗口"
+                desc="在独立浏览器窗口中打开新工作台，互不干扰"
+                align="center"
+              />
+            </button>
+
+            {windowsOpen && (
+              <div className="windows-popover" role="dialog" aria-label="已打开的项目窗口">
+                <div className="windows-popover-head">
+                  <span>项目窗口 ({Math.max(1, windows.length)})</span>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={creatingWindow}
+                    onClick={() => void handleCreateBlankWindow()}
+                  >
+                    <Plus size={12} />
+                    <span>{creatingWindow ? "创建中…" : "新建独立窗口"}</span>
+                  </button>
+                </div>
+                <div className="windows-popover-list">
+                  {(windows.length
+                    ? windows
+                    : [
+                        {
+                          id: windowId,
+                          repoRoot: graph?.repoRoot ?? null,
+                          repoName: graph?.repoName ?? null,
+                          sessionId: session?.id ?? null,
+                          sessionTitle: session?.title ?? null,
+                          sessionStatus: session?.status ?? null,
+                          stepCount: session?.steps.length ?? 0,
+                          clients,
+                          updatedAt: new Date().toISOString(),
+                          isDefault: windowId === "default"
+                        }
+                      ]
+                  ).map((item) => {
+                    const isCurrent = item.id === windowId;
+                    const isLive = item.sessionStatus === "running" || item.sessionStatus === "watching";
+                    const title = item.repoName || (item.isDefault ? "主窗口 · 未选仓库" : `新窗口 (${item.id})`);
+                    const subtitle = item.sessionTitle
+                      ? `${item.sessionTitle} · ${item.stepCount} 步`
+                      : item.repoRoot
+                        ? "已扫描仓库 · 空闲"
+                        : "空白项目窗口";
+                    return (
+                      <div
+                        key={item.id}
+                        className={`window-row${isCurrent ? " is-current" : ""}`}
+                      >
+                        <button
+                          type="button"
+                          className="window-row-main"
+                          onClick={() => {
+                            setWindowsOpen(false);
+                            if (isCurrent) return;
+                            if (onFocusWindow) onFocusWindow(item.id);
+                            else onSwitchWindow?.(item.id);
+                          }}
+                          title={item.repoRoot || title}
+                        >
+                          <span
+                            className={`window-row-dot${isLive ? " is-live" : isCurrent ? " is-current" : ""}`}
+                            aria-hidden="true"
+                          />
+                          <span className="window-row-copy">
+                            <span className="window-row-title">
+                              <span>{title}</span>
+                              {isCurrent && <span className="window-row-badge">当前</span>}
+                              {isLive && <span className="window-row-badge is-live">{item.sessionStatus === "running" ? "执行中" : "跟读中"}</span>}
+                            </span>
+                            <span className="window-row-sub">{subtitle}</span>
+                          </span>
+                        </button>
+                        <div className="window-row-actions">
+                          {onPopoutWindow && !isCurrent && (
+                            <button
+                              type="button"
+                              className="btn-icon window-row-action"
+                              title="在独立浏览器窗口中打开"
+                              aria-label={`在独立窗口打开 ${title}`}
+                              onClick={() => {
+                                setWindowsOpen(false);
+                                onPopoutWindow(item.id);
+                              }}
+                            >
+                              <ExternalLink size={12} />
+                            </button>
+                          )}
+                          {onCloseWindow && !item.isDefault && (
+                            <button
+                              type="button"
+                              className="btn-icon window-row-action is-danger"
+                              title="关闭此项目窗口（已保存会话保留在磁盘）"
+                              aria-label={`关闭窗口 ${title}`}
+                              onClick={() => void onCloseWindow(item.id)}
+                            >
+                              <X size={12} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="windows-popover-foot">
+                  每个窗口独立维护仓库与导览状态；同一历史会话不会在两个窗口重复打开。
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       <form className="header-pill task-pill" onSubmit={handleTaskSubmit}>

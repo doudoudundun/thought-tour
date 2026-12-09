@@ -128,6 +128,9 @@ export function OverlayHost({
       <Suspense fallback={null}>
         <LazyDshDrawer
           open
+          windowId={wb.windowId}
+          windows={wb.windows}
+          isVsCodeEmbed={isVsCodeEmbed}
           currentSession={wb.session}
           currentRepoRoot={wb.graph?.repoRoot}
           sessions={wb.dshSessions}
@@ -136,9 +139,11 @@ export function OverlayHost({
           loadingSaved={wb.loadingSavedSessions}
           onClose={onClose}
           onRefresh={wb.fetchDshSessions}
-          onImport={(logPath, liveWatch) => wb.importDsh(logPath, liveWatch)}
+          onImport={(logPath, liveWatch, opts) => wb.importDsh(logPath, liveWatch, undefined, opts)}
           onRefreshSaved={wb.fetchSavedSessions}
           onLoadSaved={wb.loadSavedSession}
+          onOpenSavedInNewWindow={(sessionId) => wb.createWindow({ sessionId, openMode: "popup" })}
+          onFocusWindow={wb.focusOrSwitchWindow}
           onDeleteSaved={wb.deleteSavedSession}
           onOpenHandoffDrawer={onOpenHandoffDrawer}
         />

@@ -55,7 +55,7 @@ export function App() {
     return { isVsCodeEmbed, initialTheme };
   }, []);
 
-  const wb = useWorkbench();
+  const wb = useWorkbench({ isVsCodeEmbed: embedParams.isVsCodeEmbed });
   const sessionSteps = wb.session?.steps;
   const changesSummary = useMemo(() => sessionSteps ? aggregateSessionChanges(sessionSteps) : null, [sessionSteps]);
   const [theme, setTheme] = useState<"dark" | "light">(embedParams.initialTheme);
@@ -114,13 +114,35 @@ export function App() {
     setPinnedTarget(null);
   }, [wb.activeStep?.id]);
 
-  // Preserve layout & sizes across session switches; reset only ephemeral popovers.
+  // Preserve layout & sizes across session/window switches; reset only ephemeral popovers.
   useEffect(() => {
     setGuidePopover("none");
     setPinBlast(false);
     setForkDraft(null);
     setChangesOverviewTab(null);
-  }, [wb.session?.id]);
+  }, [wb.session?.id, wb.windowId]);
+
+  useEffect(() => {
+    setFolderBrowser(null);
+    setActorAttachments([]);
+    setNarratorAttachments([]);
+    setHoverTarget(null);
+    setPinnedTarget(null);
+  }, [wb.windowId]);
+
+  useEffect(() => {
+    if (embedParams.isVsCodeEmbed) return;
+    const repoName = wb.graph?.repoName;
+    const sessionTitle = wb.session?.title?.trim();
+    if (repoName && sessionTitle) {
+      const clipped = sessionTitle.length > 30 ? `${sessionTitle.slice(0, 29)}…` : sessionTitle;
+      document.title = `${repoName} · ${clipped} · ThoughtTour`;
+    } else if (repoName) {
+      document.title = `${repoName} · ThoughtTour`;
+    } else {
+      document.title = "ThoughtTour";
+    }
+  }, [embedParams.isVsCodeEmbed, wb.graph?.repoName, wb.session?.title]);
 
   const intentVisible = intentDocked || overlays.activeDrawer === "intent";
   const fetchSavedRef = useRef(wb.fetchSavedSessions);
@@ -755,6 +777,13 @@ export function App() {
   return (
     <div className={`app-stage${embedParams.isVsCodeEmbed ? " is-vscode-embed" : ""}`}>
       <TopBar
+        windowId={wb.windowId}
+        windows={wb.windows}
+        onSwitchWindow={wb.switchWindow}
+        onFocusWindow={wb.focusOrSwitchWindow}
+        onPopoutWindow={wb.openWindowPopup}
+        onCreateWindow={wb.createWindow}
+        onCloseWindow={wb.closeWindow}
         graph={wb.graph}
         workspaceFileCount={wb.workspaceFiles.length}
         session={wb.session}
@@ -803,6 +832,20 @@ export function App() {
             className="btn-icon"
             onClick={() => wb.setError(null)}
             aria-label="关闭错误提示"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
+      {!wb.error && wb.windowNotice && (
+        <div className="info-toast" role="status" aria-live="polite">
+          <span>{wb.windowNotice}</span>
+          <button
+            type="button"
+            className="btn-icon"
+            onClick={() => wb.setWindowNotice(null)}
+            aria-label="关闭窗口提示"
           >
             <X size={13} />
           </button>
