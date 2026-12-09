@@ -11,7 +11,7 @@ import type {
  * Increment whenever prompt / walkthrough / hygiene rules change materially
  * so stale cached LLM notes and dossiers are automatically refreshed on load.
  */
-export const NARRATOR_RULE_VERSION = 2;
+export const NARRATOR_RULE_VERSION = 3;
 
 export const DOSSIER_RULE_VERSION = 2;
 
@@ -346,7 +346,10 @@ function countCodeLines(preview: string | undefined): number {
  */
 export function auditNarratorNote(
   note: NarratorNote,
-  step: Pick<TourStep, "index" | "actionKind" | "toolName" | "primaryFile" | "focusRange" | "toolOutputPreview">,
+  step: Pick<TourStep, "index" | "actionKind" | "toolName" | "primaryFile" | "focusRange" | "toolOutputPreview"> & {
+    editDiff?: TourStep["editDiff"];
+    toolArgs?: TourStep["toolArgs"];
+  },
   nextStep?: Pick<TourStep, "index" | "actionKind" | "toolName" | "primaryFile">,
   language: "zh" | "en" = "zh"
 ): QualityAuditIssue[] {
@@ -364,18 +367,22 @@ export function auditNarratorNote(
     .filter(Boolean)
     .join("\n");
 
-  if (note.source === "llm" && (note.ruleVersion ?? 0) < NARRATOR_RULE_VERSION) {
+  const minRuleVersion =
+    step.actionKind === "edit" || step.actionKind === "write" || step.actionKind === "bash"
+      ? NARRATOR_RULE_VERSION
+      : 2;
+  if (note.source === "llm" && (note.ruleVersion ?? 0) < minRuleVersion) {
     issues.push({
       code: "outdated_rule_version",
       severity: "high",
       field: "ruleVersion",
       stepIndex: step.index,
-      message: `步骤 #${stepNo} 的 AI 精讲来自旧规则版本（v${note.ruleVersion ?? 1} < v${NARRATOR_RULE_VERSION}）`,
+      message: `步骤 #${stepNo} 的 AI 精讲来自旧规则版本（v${note.ruleVersion ?? 1} < v${minRuleVersion}）`,
       suggestion: "按最新规则重新生成步骤精讲"
     });
   }
 
-  // 1. Read steps with real code preview must include plain-language codeExplanation.
+  // 1. Read and edit/write steps with real code/diff payload must include plain-language codeExplanation.
   if (step.actionKind === "read") {
     const codeLines = countCodeLines(step.toolOutputPreview);
     const hasPreview = codeLines >= 3 || Boolean(step.focusRange && step.focusRange.endLine - step.focusRange.startLine >= 3);
@@ -387,6 +394,28 @@ export function auditNarratorNote(
         stepIndex: step.index,
         message: `读代码步骤 #${stepNo} 缺少「代码释义」(codeExplanation)`,
         suggestion: "按行号分段补充 2~4 条通俗中文的代码释义，讲清每段代码具体在做什么"
+      });
+    }
+  } else if (step.actionKind === "edit" || step.actionKind === "write") {
+    const hasDiffPayload =
+      Boolean(step.editDiff?.files?.length) ||
+      Boolean(step.toolOutputPreview && step.toolOutputPreview.trim().length >= 8) ||
+      Boolean(
+        step.toolArgs &&
+          Object.keys(step.toolArgs).some((k) =>
+            /^(?:old_string|new_string|oldText|newText|old_text|new_text|patch|diff|content|Content|Target|Replacement|edits|Edits|ReplacementChunks)$/i.test(
+              k
+            )
+          )
+      );
+    if (hasDiffPayload && (!note.codeExplanation || note.codeExplanation.length === 0)) {
+      issues.push({
+        code: "missing_code_explanation",
+        severity: "high",
+        field: "codeExplanation",
+        stepIndex: step.index,
+        message: `改代码步骤 #${stepNo} 缺少「改动释义」(codeExplanation)`,
+        suggestion: "按改动位置分段补充 1~4 条通俗中文的改动释义，讲清改前旧逻辑、本次增删了什么以及为何这样改"
       });
     }
   }

@@ -4,7 +4,10 @@ import {
   NARRATOR_RULE_VERSION,
   auditNarratorNote,
   extractPartialNarratorFields,
+  extractStepEditDiff,
+  formatEditDiffForPrompt,
   formatQualityRepairFeedback,
+  resolveStepCommandVerification,
   sanitizeNarratorNoteDeterministic,
   type GroundingReport,
   type NarratorNote,
@@ -105,7 +108,35 @@ export function parseNarratorJson(
   return parseNarratorObject(obj, fallback, model);
 }
 
+const BLOATED_EDIT_ARG_RE =
+  /^(?:old_string|new_string|oldText|newText|old_text|new_text|content|CodeContent|text|patch|diff|patchText|input|Target|TargetContent|Replacement|ReplacementContent|search|before|after|replace|edits|ReplacementChunks)$/i;
+
+function resolveNarrationEvidence(input: NarratorInput, previewLimit: number) {
+  const editDiff = input.editDiff ?? extractStepEditDiff(input);
+  const commandVerification = input.commandVerification ?? resolveStepCommandVerification(input);
+  const toolArgs = editDiff && input.toolArgs
+    ? Object.fromEntries(Object.entries(input.toolArgs).filter(([key]) => !BLOATED_EDIT_ARG_RE.test(key)))
+    : input.toolArgs;
+  return {
+    editDiff,
+    commandVerification,
+    toolArgs,
+    ...(editDiff
+      ? {
+          editDiffSummary: formatEditDiffForPrompt(editDiff, previewLimit),
+          diffStats: {
+            files: editDiff.files.length,
+            totalAdditions: editDiff.totalAdditions,
+            totalDeletions: editDiff.totalDeletions
+          }
+        }
+      : {})
+  };
+}
+
 function buildStepVerifyContext(input: NarratorInput, fallback: NarratorNote): VerifyNoteContext {
+  const editDiff = input.editDiff ?? extractStepEditDiff(input);
+  const commandVerification = input.commandVerification ?? resolveStepCommandVerification(input);
   return {
     graph: input.graph,
     knownFiles: new Set(
@@ -140,6 +171,8 @@ function buildStepVerifyContext(input: NarratorInput, fallback: NarratorNote): V
       searchHits: input.searchHits,
       discoveredFiles: input.discoveredFiles,
       blastRadiusFiles: [],
+      ...(editDiff ? { editDiff } : {}),
+      ...(commandVerification ? { commandVerification } : {}),
       narrator: fallback
     },
     definedSymbols: input.definedSymbols,
@@ -161,6 +194,7 @@ function buildStepPayloadObject(input: NarratorInput, previewLimit = 3600) {
   const cleanedReasoning =
     cleanReasoningText(input.rawReasoning, 1600) ??
     stripInternalToolNotices(input.rawReasoning).slice(0, 1200);
+  const evidence = resolveNarrationEvidence(input, previewLimit);
   return {
     stepNumber: input.stepIndex + 1,
     stepIndex: input.stepIndex + 1,
@@ -170,7 +204,10 @@ function buildStepPayloadObject(input: NarratorInput, previewLimit = 3600) {
     phase: input.phase,
     actionKind: input.actionKind,
     toolName: input.toolName,
-    toolArgs: input.toolArgs,
+    toolArgs: evidence.toolArgs,
+    ...(evidence.editDiffSummary ? { editDiffSummary: evidence.editDiffSummary } : {}),
+    ...(evidence.diffStats ? { diffStats: evidence.diffStats } : {}),
+    ...(evidence.commandVerification ? { commandVerification: evidence.commandVerification } : {}),
     toolSummary: input.toolSummary,
     primaryFile: input.primaryFile,
     ...(input.primaryFileLineCount ? { primaryFileLineCount: input.primaryFileLineCount } : {}),
@@ -220,16 +257,11 @@ export async function generateLlmNarratorNote(
     return fallback;
   }
 
-  const blast =
-    input.graph && input.primaryFile
-      ? computeBlastRadius(input.graph, input.primaryFile, 2)
-      : null;
-
   const langLabel = config.language === "en" ? "English" : "简体中文";
   const nextStepNo = input.nextStepContext ? input.nextStepContext.stepIndex + 1 : undefined;
   const systemPrompt = [
     "你是 ThoughtTour 的「插件解说模型（Narrator Plugin）」，目标是用**大白话、少黑话**把「前期怎么收敛到这里 + 模型读到的代码到底在干什么 + 凭什么线索指引到下一步」讲透，让没看过这个仓库的开发者不用追问就能看懂左侧代码。",
-    "在 v3 工作台中，左侧代码视图展示当前文件与行号，右侧探索图展示已发现文件；下方导览卡片同屏展示「做了 → 为何 → 得到 → 代码释义（读代码步） → 排除（如有） → 承接（指引下步） → 易踩坑（如有）」。",
+    "在 v3 工作台中，左侧代码视图展示当前文件与行号，右侧探索图展示已发现文件；下方导览卡片同屏展示「做了 → 为何 → 得到 → 代码/改动释义（读代码与改代码步） → 排除（如有） → 承接（指引下步） → 易踩坑（如有）」。",
     "写作硬约束：",
     "1. 严禁把 rawReasoning 中的元提示吐槽（如 The task is vague、working memory checkpoint、system-style instruction、只读探索边界/不改代码假设）、工具内部诊断（如 [Loop Guard: ...]）或文件头注释（如 #!/usr/bin/env python3、coding: utf-8）搬进解说；必须结合真实代码片段、工具参数、bridgeClues 与前后步排噪线索提炼对理解项目真正有用的因果。",
     "2. 重点前置，禁止流水账：阅读类（read_file / read_symbol / inspect_dependencies）第 1 条要点必须先给出一句话「核心结论」（文件定位 + 决定后续流向的核心入口/委派/实现，带行号），再展开关键流程；搜索/扫描类（search_code / find_symbol / find_references / pack_context / list_files / get_repo_overview）第 1 条要点先给出「锁定了哪个主干目标」，再列出「保留 vs 排除」明细（明确区分主干源码与 tests/runs/单场景脚本）。",
@@ -237,6 +269,8 @@ export async function generateLlmNarratorNote(
     "4. 首次出现的项目专有类/组件/业务术语与指标缩写必须当场翻成大白话：凡是前序步骤（priorSteps）尚未解释过的自定义类、函数、字段、状态码或业务缩写（如 EventBus、AdbRunner、DeviceAdapter、variant/变体、protocol、scenarioValidation、_rollup_attribution、_prepare_baseline_reuse、shared_element、pp、absMs、pct、INCOMPLETE、cv 等），严禁只甩英文名/缩写或一句「末段涵盖 XXX」敷衍过去！必须结合 relatedSymbolDefs 与当前代码，在首次提及时用括号或简短白话说明它在业务/代码里具体干什么用（例如 `EventBus（事件广播总线，用于向日志/界面推送进度）`、`variant（待对比的两个版本，如 View 版与 Compose 版或改动前后构建）`、`pp（百分点）`、`absMs（绝对毫秒差）`、`pct（百分比变化）`、`INCOMPLETE（样本不全，无法对比）`）。",
     "5. 严禁电报式缩写、内部排序参数和生造黑话：禁止写「算主 Δ」「主▲」「串联落盘」「按需挂载」「末段涵盖」「截窗滤空」「降级体」「启算阶段」「早退返」「据 C」「透传」「抓手」「闭环」等让人云里雾里的压缩黑话；也严禁直接抛出 `ppr=0.7576`、`ppr=1.35` 这类内部检索算法分值（改用「图谱相关度得分靠前」等白话表达）！遇到 `Δ`/delta 必须写成「两个版本之间的性能差值」；遇到文件写入直接写「保存/写入某文件」；遇到 summary 总结步严禁在 whatFound 中直接粘贴原始 Markdown 表格或 `##` 英文标题，必须用干净通俗的中文总结主干脉络。",
     "6. 严守对话轮次界限 & 忽略历史对话加载操作：若 `isNewTurnStart=true`，说明本步开启了新一轮对话（`turnIndex`、`turnPrompt`），`why` 必须紧扣本轮新提问展开，不要误写成上一轮步骤的直接延续；若 `nextStepContext.isNewTurnStart=true`，说明本轮探索在此收束、下一步将进入下一轮新对话，`nextStepUsage` 须明确标出轮次切换而不要硬造跨轮代码接线；严禁把干活模型读取历史对话记录/会话日志/对话 JSON 的上下文加载动作当成目标项目源码来分析。",
+    "7. edit / write（改代码/新建文件）步骤必须直接依据 editDiffSummary 与 diffStats 解释真实增删：why 讲清改前的问题或缺少的能力，说明为何要动这一刀；whatFound 先用一句话亮明核心改动结论和增删规模（如「在 config.py 新增空值校验与异常提示，共 +8 / -2 行」）；codeExplanation 必填 1~4 条，按改动 hunk 的新旧行号逐处释义，每条讲清「改前旧逻辑/删除了什么 → 新增或替换了什么 → 为什么这样改与边界影响」。格式如 `L122–135（修复批量配置缺字段崩溃）：删掉直接下标取值的脆弱写法，新增 matrix 字段缺失校验并抛出 ConfigError，避免配置不完整时静默报错`。禁止只写「修改了函数 X」，也不要重复粘贴整段 Diff。",
+    "8. bash（测试/构建/校验命令）步骤必须依据 commandVerification 区分「复现失败、编译或类型报错、回归验证通过」：whatFound 点明通过/失败数量，并用 failureLocations 中的 file:line 给出关键报错定位；通过时说明本次修改经过哪项检查，失败时指出应回到哪个文件行号排查，让开发者看清先复现失败、再查看代码改动、后确认验证通过的完整过程。",
     input.skillInstructions?.slice(0, 8_000),
     `请用${langLabel}输出严格的 JSON 对象（不要输出额外 Markdown 或解释），字段如下：`,
     "- title: 12~28字，调用完成视角，用通俗中文点名具体文件/符号与最核心结论（禁止「扫描目录定位入口结构」这类空泛模板）",
@@ -254,60 +288,10 @@ export async function generateLlmNarratorNote(
     "- socraticHint: 该思考题的提示答案"
   ].filter(Boolean).join("\n");
 
-  const cleanedToolOutput = input.toolOutputPreview
-    ? stripInternalToolNotices(input.toolOutputPreview)
-    : undefined;
-  const cleanedReasoning =
-    cleanReasoningText(input.rawReasoning, 1600) ??
-    stripInternalToolNotices(input.rawReasoning).slice(0, 1200);
-
   const userPayload = {
     task: input.task,
     dossier: input.dossier,
-    stepNumber: input.stepIndex + 1,
-    stepIndex: input.stepIndex + 1,
-    ...(input.turnIndex ? { turnIndex: input.turnIndex } : {}),
-    ...(input.turnPrompt ? { turnPrompt: input.turnPrompt } : {}),
-    ...(input.isNewTurnStart ? { isNewTurnStart: true } : {}),
-    phase: input.phase,
-    actionKind: input.actionKind,
-    toolName: input.toolName,
-    toolArgs: input.toolArgs,
-    toolSummary: input.toolSummary,
-    primaryFile: input.primaryFile,
-    ...(input.primaryFileLineCount ? { primaryFileLineCount: input.primaryFileLineCount } : {}),
-    focusRange: input.focusRange,
-    targetFiles: input.targetFiles.slice(0, 6),
-    discoveredFiles: input.discoveredFiles?.slice(0, 7),
-    transitionLabel: input.transitionLabel,
-    ...(input.priorStep
-      ? {
-          priorStep: {
-            ...input.priorStep,
-            stepNumber: input.priorStep.stepIndex + 1
-          }
-        }
-      : {}),
-    priorSteps: (input.priorStepSummaries ?? []).slice(-4),
-    rawReasoning: cleanedReasoning,
-    assistantText: input.assistantText?.slice(0, 800),
-    toolOutputPreview: cleanedToolOutput?.slice(0, 3600),
-    definedSymbols: input.definedSymbols?.slice(0, 25),
-    ...(input.relatedSymbolDefs?.length ? { relatedSymbolDefs: input.relatedSymbolDefs.slice(0, 12) } : {}),
-    nextStepContext: input.nextStepContext
-      ? {
-          ...input.nextStepContext,
-          stepNumber: input.nextStepContext.stepIndex + 1
-        }
-      : undefined,
-    ...(input.repoMemories?.length ? { repoMemories: input.repoMemories.slice(0, 6) } : {}),
-    graphContext: blast
-      ? {
-          upstreamDeps: blast.upstream.slice(0, 8),
-          directCallers: blast.directDownstream.slice(0, 8),
-          downstreamBlastCount: blast.downstream.length
-        }
-      : null
+    ...buildStepPayloadObject(input)
   };
 
   const verifyCtx = buildStepVerifyContext(input, fallback);
@@ -546,6 +530,8 @@ export async function generateLlmNarratorNoteBatch(
     "3. 下一步若是目录/模块全景扫描（actionKind=glob），按目录或模块视角描述承接，禁止误写成单文件跳转；严格使用 nextStepContext.stepNumber（1-based 步号）。",
     "4. 每条 read/edit/write 步骤必须给出 1~4 条通俗中文的 codeExplanation（按行号分段解释代码在干什么）；纯 glob/grep/summary 步的 codeExplanation 返回空数组 []；summary 步严禁把原始 Markdown 表格或 ## 标题塞进 whatFound。",
     "5. discardedHypothesis 仅记录真实的代码/目录/测试排噪，无真实排除请返回空字符串 \"\"；pitfalls 宁缺毋滥，无真实代码风险返回 []。",
+    "6. edit / write（改代码/新建文件）步骤必须依据 editDiffSummary 与 diffStats：why 说明改前问题或缺少的能力；whatFound 一句话给出核心改动结论与 +增 / -删 行数；codeExplanation 必填 1~4 条，按 hunk 行号逐处讲清「旧逻辑或删除内容 → 新增/替换内容 → 修改原因与边界影响」，禁止只说「修改了函数 X」或重复倾倒 Diff。",
+    "7. bash（测试/构建/校验命令）步骤必须依据 commandVerification 区分复现失败、编译/类型报错与回归验证通过；whatFound 点明通过/失败数量，并引用 failureLocations 的关键 file:line，让开发者看清失败复现、代码修改和结果验证之间的关系。",
     inputs[0].skillInstructions?.slice(0, 4_000),
     `请用${langLabel}严格返回一个 JSON 对象：{"notes": [ ... ]}，数组必须包含且仅包含以下 stepNumber：${stepNumbers.join(", ")}。`,
     "每个元素必须包含：stepNumber（整数，对应输入里的 stepNumber）、title、transitionLabel、why、whatFound、codeExplanation（字符串数组）、nextStepUsage、discardedHypothesis、pitfalls（字符串数组）、focusHint、architectureNote、socraticQuestion、socraticHint。"

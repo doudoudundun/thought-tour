@@ -148,6 +148,32 @@ rl.on("line", async (line) => {
     send({
       jsonrpc: "2.0",
       method: "session/update",
+      params: { sessionId: sid, update: {
+        sessionUpdate: "tool_call", toolCallId: "tc-edit", kind: "edit", title: "Apply plan", status: "in_progress",
+        content: [{ type: "diff", path: "src/app.ts", oldText: "private-acp-token", newText: "export function greet() { return 'hi'; }" }]
+      } }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: sid, update: {
+        sessionUpdate: "tool_call_update", toolCallId: "tc-edit", status: "completed",
+        content: [{ type: "diff", path: "src/app.ts", oldText: "private-acp-token", newText: "export function greet() { return 'hi'; }" }],
+        rawOutput: { content: [{ type: "diff", path: "src/new.ts", oldText: null, newText: "export const value = 1;" }] }
+      } }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: sid, update: {
+        sessionUpdate: "tool_call", toolCallId: "tc-exec", kind: "execute", title: "Run plan tests", status: "failed",
+        rawInput: { command: "pnpm vitest run" },
+        rawOutput: { exitCode: 1, output: "FAIL src/greet.test.ts\\n ❯ src/greet.test.ts:4:5" }
+      } }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
       params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Analyzed src/app.ts cleanly." } } }
     });
     send({
@@ -295,6 +321,7 @@ describe("ACP Agent registry & runner", () => {
       permissionMode: "read-only",
       task: "Analyze src/app.ts",
       repoRoot,
+      redact: (text) => text.replaceAll("private-acp-token", "[redacted]"),
       onStep: (step) => {
         steps.push(step);
       },
@@ -315,6 +342,23 @@ describe("ACP Agent registry & runner", () => {
     expect(readStep?.toolOutputPreview).toContain('"rejectedOutside":true');
     expect(readStep?.toolOutputPreview).toContain('"readPerm":"allow_1"');
     expect(readStep?.toolOutputPreview).toContain('"editPerm":"deny_2"');
+    const editStep = steps.find((s) => s.actionKind === "edit");
+    expect(editStep).toMatchObject({
+      targetFiles: ["src/app.ts", "src/new.ts"],
+      focusRange: { startLine: 2, endLine: 2 },
+      editDiff: { totalAdditions: 2, totalDeletions: 1, files: [
+        { filePath: "src/app.ts", additions: 1, deletions: 1 },
+        { filePath: "src/new.ts", changeKind: "create" }
+      ] }
+    });
+    expect(editStep?.editDiff?.files[0]?.hunks[0]?.lines).toContainEqual({ kind: "del", oldLine: 2, text: "[redacted]" });
+    expect(JSON.stringify(editStep)).not.toContain("private-acp-token");
+    const commandStep = steps.find((s) => s.actionKind === "bash");
+    expect(commandStep).toMatchObject({
+      commandVerification: { command: "pnpm vitest run", kind: "test", status: "failed", exitCode: 1,
+        failureLocations: [{ file: "src/greet.test.ts", line: 4, column: 5 }] },
+      discoveredFiles: [{ file: "src/greet.test.ts", line: 4, role: "candidate" }]
+    });
 
     expect(telemetry[0]).toMatchObject({
       role: "actor",

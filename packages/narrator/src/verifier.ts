@@ -126,6 +126,26 @@ function buildIndex(ctx: VerifyNoteContext): VerificationIndex {
         collectIdentifiers(h.preview, knownSymbols);
       }
     }
+    for (const file of step.editDiff?.files ?? []) {
+      const diffPaths = [file.filePath, file.oldFilePath].filter((path): path is string => Boolean(path));
+      for (const path of diffPaths) addKnownPath(path, knownPaths, pathsByBasename);
+      for (const hunk of file.hunks) {
+        const hunkEnd = Math.max(hunk.oldStart + hunk.oldLines, hunk.newStart + hunk.newLines);
+        for (const path of diffPaths) {
+          lineCounts.set(path, Math.max(lineCounts.get(path) ?? 0, hunkEnd));
+        }
+        for (const line of hunk.lines) {
+          evidenceTexts.push(line.text);
+          collectIdentifiers(line.text, knownSymbols);
+        }
+      }
+    }
+    for (const location of step.commandVerification?.failureLocations ?? []) {
+      addKnownPath(location.file, knownPaths, pathsByBasename);
+      if (location.line) {
+        lineCounts.set(location.file, Math.max(lineCounts.get(location.file) ?? 0, location.line));
+      }
+    }
     if (step.focusRange?.symbolName) knownSymbols.add(step.focusRange.symbolName);
     if (step.toolOutputPreview) {
       evidenceTexts.push(step.toolOutputPreview);

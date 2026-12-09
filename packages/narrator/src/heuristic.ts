@@ -4,15 +4,20 @@ import {
   META_REASONING_RE,
   NARRATOR_RULE_VERSION,
   RAW_MARKDOWN_DUMP_RE,
+  extractStepEditDiff,
   hasChineseText,
   isInvalidDiscardedHypothesis,
   isNoisePath,
+  resolveStepCommandVerification,
   type CodeGraph,
   type DiscoveredFileSignal,
   type FocusRange,
   type NarratorNote,
   type SearchHit,
   type StepActionKind,
+  type StepCommandVerification,
+  type StepDiffHunk,
+  type StepEditDiff,
   type StepPhase,
   type SymbolKind
 } from "@thought-tour/shared";
@@ -104,6 +109,8 @@ export interface NarratorInput {
   focusRange?: FocusRange;
   searchHits?: SearchHit[];
   discoveredFiles?: DiscoveredFileSignal[];
+  editDiff?: StepEditDiff;
+  commandVerification?: StepCommandVerification;
   transitionLabel?: string;
   graph?: CodeGraph | null;
   priorStep?: NarratorPriorStepContext;
@@ -888,6 +895,114 @@ function summarizeFinalSummaryStep(
   return parts.join("；");
 }
 
+function declaredSymbols(lines: readonly { text: string }[]): string[] {
+  const symbols: string[] = [];
+  for (const line of lines) {
+    const text = line.text.trim();
+    const declaration = /(?:^|\s)(?:async\s+)?(function|def|class|interface|type)\s+([A-Za-z_$][\w$]*)/.exec(text);
+    if (declaration) {
+      const kind = declaration[1] === "class" ? "类" : declaration[1] === "interface" || declaration[1] === "type" ? "类型" : "函数";
+      symbols.push(`${declaration[2]} ${kind}`);
+      continue;
+    }
+    const variable = /(?:^|\s)(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/.exec(text) ??
+      /^([A-Za-z_$][\w$]*)\s*=[^=]/.exec(text);
+    if (variable) symbols.push(`${variable[1]} 变量`);
+  }
+  return [...new Set(symbols)].slice(0, 2);
+}
+
+function summarizeDiffLines(hunk: StepDiffHunk, kind: "add" | "del"): string {
+  const lines = hunk.lines.filter((line) => line.kind === kind);
+  const texts = lines.map((line) => line.text.trim()).filter(Boolean);
+  const features = declaredSymbols(lines);
+  const joined = texts.join("\n");
+  if (/^(?:import\s|from\s.+\simport\s|export\s.+\sfrom\s|#include\s)/m.test(joined)) features.push("模块导入");
+  if (/(?:if\s*\(|if\s+|assert\s|required|missing|not\s+in|hasOwn|undefined|null|None)/.test(joined)) {
+    features.push(/required|missing|not\s+in|hasOwn|undefined|null|None/.test(joined) ? "空值或缺失字段校验" : "条件分支");
+  }
+  const errorNames = [...joined.matchAll(/(?:throw\s+new|raise)\s+([A-Za-z_$][\w$]*)/g)].map((match) => match[1]);
+  if (/\b(?:throw|raise)\b/.test(joined)) {
+    features.push(errorNames.length ? `${[...new Set(errorNames)].slice(0, 2).join("、")} 异常提示` : "异常提示");
+  }
+  if (/\breturn\b/.test(joined)) features.push("返回结果");
+  if (features.length === 0 && texts.length > 0) {
+    const assignment = texts
+      .map((text) => /([A-Za-z_$][\w$]*)\s*[.:]?=/.exec(text)?.[1])
+      .filter((name): name is string => Boolean(name));
+    features.push(...new Set(assignment));
+    if (features.length === 0) features.push(`${texts.length} 行局部实现`);
+  }
+  return [...new Set(features)].filter(Boolean).slice(0, 3).join("、");
+}
+
+function hunkRange(hunk: StepDiffHunk): string {
+  const useNew = hunk.newLines > 0;
+  const start = useNew ? hunk.newStart : hunk.oldStart;
+  const count = useNew ? hunk.newLines : hunk.oldLines;
+  if (start <= 0 || count <= 0) return "当前改动";
+  const end = Math.max(start, start + count - 1);
+  return start === end ? `L${start}` : `L${start}–${end}`;
+}
+
+function hunkSymbol(hunk: StepDiffHunk): string | undefined {
+  const fromHeader = hunk.header &&
+    /(?:function|def|class|interface|type)?\s*([A-Za-z_$][\w$]*)/.exec(hunk.header)?.[1];
+  return fromHeader ?? declaredSymbols(hunk.lines.filter((line) => line.kind !== "context"))[0]?.replace(/ (?:函数|类|类型|变量)$/, "");
+}
+
+function explainEditDiff(diff: StepEditDiff): string[] {
+  const explanations: string[] = [];
+  for (const file of diff.files) {
+    for (const hunk of file.hunks) {
+      const removed = summarizeDiffLines(hunk, "del");
+      const added = summarizeDiffLines(hunk, "add");
+      const change = removed && added
+        ? `删除旧的${removed}，替换为${added}`
+        : added
+          ? `新增${added}`
+          : removed
+            ? `移除旧的${removed}`
+            : "调整这一代码块的局部实现";
+      const addedText = hunk.lines.filter((line) => line.kind === "add").map((line) => line.text).join("\n");
+      const reason = /required|missing|not\s+in|hasOwn|undefined|null|None|\b(?:throw|raise)\b/.test(addedText)
+        ? "让缺失或无效输入尽早暴露，避免错误继续向后传播"
+        : /\breturn\b/.test(addedText)
+          ? "统一该分支的输出约定，便于调用方按新结果继续处理"
+          : /^(?:import\s|from\s.+\simport\s)/m.test(addedText)
+            ? "显式补齐所需依赖，避免运行时找不到对应实现"
+            : file.changeKind === "create"
+              ? "让新文件具备独立清晰的实现，便于后续维护和验证"
+              : removed && !added
+                ? "去掉不再适用的旧路径，减少重复或冲突处理"
+                : "让该代码块按新的处理约定运行，并保留上下文中的既有衔接";
+      const fileLabel = diff.files.length > 1 ? `${basename(file.filePath)} · ` : "";
+      const symbol = hunkSymbol(hunk);
+      explanations.push(`${hunkRange(hunk)}（${fileLabel}${symbol ?? "局部改动"}）：${change}；${reason}。`);
+      if (explanations.length >= 4) return explanations;
+    }
+  }
+  return explanations;
+}
+
+function editPurpose(diff: StepEditDiff): string {
+  const added = diff.files.flatMap((file) => file.hunks.flatMap((hunk) =>
+    hunk.lines.filter((line) => line.kind === "add").map((line) => line.text)
+  )).join("\n");
+  if (/required|missing|not\s+in|hasOwn|undefined|null|None|\b(?:throw|raise)\b/.test(added)) {
+    return "补上输入校验与明确异常，避免无效数据继续执行";
+  }
+  if (/\breturn\b/.test(added)) return "调整分支处理与返回结果，让调用方获得一致输出";
+  if (/^(?:import\s|from\s.+\simport\s)/m.test(added)) return "补齐实现依赖并接通后续处理";
+  if (diff.files.every((file) => file.changeKind === "create")) return "形成独立的新实现，便于后续维护与验证";
+  if (diff.files.every((file) => file.changeKind === "delete")) return "移除不再适用的旧实现，减少重复处理";
+  return "替换需要调整的旧逻辑，并保持相邻代码的衔接";
+}
+
+function formatFailureLocation(location: NonNullable<StepCommandVerification["failureLocations"]>[number]): string {
+  return `${location.file}${location.line ? `:${location.line}` : ""}${location.message ? `（${clip(location.message, 80)}）` : ""}`;
+}
+
 export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNote {
   const {
     stepIndex,
@@ -1053,19 +1168,37 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
 
     case "edit":
     case "write": {
-      transitionLabel = "修改代码";
-      title = primaryFile
-        ? `步骤 ${stepNo}：推演并修改 ${primaryFile}`
-        : `步骤 ${stepNo}：执行或推演代码改动`;
-      why =
-        intentFromCot ??
-        (isContinuation
-          ? `承接前面确认的局部接口与调用关系，推进 ${primaryFile ?? "目标文件"} 的改动方案。`
-          : `在确认调用链和契约边界后，在 ${primaryFile ?? "目标文件"} 落地改动，优先保证依赖方不出现契约断裂。`);
-      whatFound = clip(cleanPreview, 180) || toolSummary;
-      focusHint = focusRange
-        ? `聚焦变更区间第 ${focusRange.startLine}–${focusRange.endLine} 行，确认与上游/下游接口一致。`
-        : "确认变更后是否需要同步更新上游测试或下游调用方。";
+      const editDiff = input.editDiff ?? extractStepEditDiff(input);
+      const changedFiles = editDiff?.files ?? [];
+      const targetNames = changedFiles.length
+        ? [...new Set(changedFiles.map((file) => basename(file.filePath)))]
+        : [...new Set([primaryFile, ...input.targetFiles].filter((file): file is string => Boolean(file)).map(basename))];
+      const targetLabel = targetNames.length
+        ? `${targetNames.slice(0, 2).join("、")}${targetNames.length > 2 ? ` 等 ${targetNames.length} 个文件` : ""}`
+        : "目标文件";
+      const changeKind = changedFiles[0]?.changeKind ?? (actionKind === "write" ? "create" : "modify");
+      const verb = changeKind === "create" ? "新建" : changeKind === "delete" ? "删除" : changeKind === "rename" ? "重命名并修改" : "修改";
+      transitionLabel = changeKind === "create" ? "新建文件" : "修改代码";
+      title = `步骤 ${stepNo}：${verb} ${targetLabel}${editDiff ? `（+${editDiff.totalAdditions} / -${editDiff.totalDeletions} 行）` : ""}`;
+      const purpose = editDiff ? editPurpose(editDiff) : "完成目标文件的代码调整";
+      why = intentFromCot ?? (changeKind === "create"
+        ? `当前任务还缺少独立实现，因此新建 ${targetLabel}，${purpose}。`
+        : `${isContinuation ? "承接前面已确认的问题与调用关系" : "前面已定位到需要调整的旧逻辑"}，本步${verb} ${targetLabel}，${purpose}。`);
+      whatFound = editDiff
+        ? `${verb} ${targetLabel}，${purpose}，共 +${editDiff.totalAdditions} / -${editDiff.totalDeletions} 行；下方按行号说明每处旧逻辑与新增处理。`
+        : `已完成 ${targetLabel} 的${verb}操作；当前工具结果没有可逐行展开的差异，需要打开文件核对实际改动。`;
+      codeExplanation = editDiff ? explainEditDiff(editDiff) : [];
+      if (codeExplanation.length === 0) {
+        codeExplanation = [
+          `${targetLabel}：本步已执行${verb}操作，但缺少可逐行解析的差异；请结合变更后的文件确认增删内容及其对相邻分支的影响。`
+        ];
+      }
+      const firstHunk = changedFiles[0]?.hunks[0];
+      focusHint = firstHunk
+        ? `在左侧代码视图查看 ${changedFiles[0].filePath} 的 ${hunkRange(firstHunk)}，对照删除的旧处理与新增实现。`
+        : focusRange
+          ? `聚焦变更区间第 ${focusRange.startLine}–${focusRange.endLine} 行，确认与上游/下游接口一致。`
+          : "打开变更后的文件核对实际增删，并确认是否需要同步更新调用方与测试。";
       socraticQuestion = "完成这处改动后，你最应该先验证哪条调用链来确认没有引发回归？";
       socraticHint =
         fileCtx.downstreamCount > 0
@@ -1075,15 +1208,34 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
     }
 
     case "bash": {
+      const verification = input.commandVerification ?? resolveStepCommandVerification(input);
       transitionLabel = "检查结果";
-      title = `步骤 ${stepNo}：执行命令验证或排查状态`;
-      why =
-        intentFromCot ??
-        (isContinuation
-          ? `承接上一步发现${priorLead ? `（${priorLead}）` : ""}，执行命令直接验证局部行为或运行状态。`
-          : "通过构建、测试或运行探针命令验证前面的推断，避免仅靠静态阅读产生认知偏差。");
-      whatFound = clip(cleanPreview, 180) || toolSummary;
-      focusHint = "结合命令输出确认前面阅读路径上的假设是否成立。";
+      title = verification ? `步骤 ${stepNo}：${verification.summary}` : `步骤 ${stepNo}：执行命令验证或排查状态`;
+      why = intentFromCot ?? (verification?.status === "failed"
+        ? "先运行检查复现当前问题并保留失败证据，再根据具体报错位置回到源码排查。"
+        : verification?.status === "passed"
+          ? "前面的代码改动已完成，本步运行检查确认相关行为没有回归。"
+          : isContinuation
+            ? `承接上一步发现${priorLead ? `（${priorLead}）` : ""}，执行命令直接验证局部行为或运行状态。`
+            : "通过构建、测试或运行探针命令验证前面的推断，避免仅靠静态阅读产生认知偏差。");
+      const failureLocations = verification?.failureLocations?.slice(0, 2) ?? [];
+      whatFound = verification
+        ? [
+            verification.summary,
+            ...failureLocations.map((location) => `关键报错位于 ${formatFailureLocation(location)}`),
+            verification.status === "failed"
+              ? "这次失败可作为修改前的复现证据，修复后应重新运行同一检查"
+              : verification.status === "passed"
+                ? "本次检查通过，可用于确认代码修改后的行为"
+                : "需要结合后续测试或构建结果确认实际影响"
+          ].join("；")
+        : clip(cleanPreview, 180) || toolSummary;
+      const firstFailure = verification?.status === "failed" ? verification.failureLocations?.[0] : undefined;
+      focusHint = firstFailure
+        ? `优先打开 ${formatFailureLocation(firstFailure)}，对照报错检查该处实现并重新验证。`
+        : verification?.status === "passed"
+          ? "本次检查已通过；可回看对应代码改动，确认测试或构建覆盖了刚才修改的路径。"
+          : "结合命令输出确认前面阅读路径上的假设是否成立。";
       socraticQuestion = "如果这条命令报错，我们应该回退到前几步的哪个节点重新检查？";
       socraticHint = "顺着报错堆栈的文件路径，在左侧代码视图回看对应行。";
       break;

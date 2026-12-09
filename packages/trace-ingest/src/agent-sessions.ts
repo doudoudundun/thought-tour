@@ -145,6 +145,13 @@ function unwrapCodexOutput(raw: unknown): { output: unknown; text: string } {
   return { output: raw, text: extractText(raw) };
 }
 
+function toolExitCode(value: unknown): number | undefined {
+  const result = obj(value);
+  const response = obj(obj(result.functionResponse).response);
+  const code = result.exitCode ?? result.exit_code ?? obj(result.metadata).exit_code ?? response.exitCode ?? response.exit_code;
+  return typeof code === "number" && Number.isFinite(code) ? code : undefined;
+}
+
 function patchFromClaudeResult(toolUseResult: unknown): string {
   const result = obj(toolUseResult);
   const patches = result.structuredPatch;
@@ -255,6 +262,8 @@ export function createClaudeSessionFeed(
                 id,
                 output: rawOut,
                 previewText: mergedPreview,
+                status: block.is_error === true ? "failed" : undefined,
+                exitCode: toolExitCode(entry.toolUseResult),
                 timestamp,
                 ordinal: index
               });
@@ -456,6 +465,7 @@ export function createCodexSessionFeed(
           id,
           output: unwrapped.output,
           previewText: unwrapped.text,
+          exitCode: toolExitCode(unwrapped.output),
           timestamp,
           ordinal: index,
           reasoning,
@@ -577,6 +587,8 @@ export async function parseGeminiSessionFile(
             name,
             input,
             output,
+            exitCode: toolExitCode(Array.isArray(output) ? output[0] : output),
+            status: typeof call.status === "string" ? call.status : undefined,
             timestamp: toIso(call.timestamp ?? msgTs, msgTs),
             ordinal: ordinal++,
             reasoning: thoughts,

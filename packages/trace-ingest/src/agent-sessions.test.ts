@@ -177,7 +177,14 @@ describe("Multi-agent sessions & provider discovery", () => {
     expect(parsed.steps[2]).toMatchObject({
       actionKind: "edit",
       primaryFile: "src/loader.ts",
-      focusRange: { startLine: 2, endLine: 2 }
+      focusRange: { startLine: 2, endLine: 2 },
+      editDiff: { totalAdditions: 1, totalDeletions: 1, files: [{
+        filePath: "src/loader.ts",
+        hunks: [{ lines: [
+          { kind: "del", oldLine: 2, text: '  return "ok";' },
+          { kind: "add", newLine: 2, text: '  return "updated";' }
+        ] }]
+      }] }
     });
 
     const added: string[] = [];
@@ -212,6 +219,38 @@ describe("Multi-agent sessions & provider discovery", () => {
     }
   });
 
+  it("anchors Claude replacements without patches and captures whole-file writes and command outcomes", async () => {
+    const root = await fixture();
+    const repo = await createRepo(root);
+    const log = join(root, "claude-edits.jsonl");
+    await writeFile(log, jsonl(
+      { type: "user", cwd: repo, message: { role: "user", content: "修复 loader 并运行测试" } },
+      ...[
+        { id: "e1", name: "Edit", input: { file_path: join(repo, "src/loader.ts"), old_string: "  return 0;", new_string: "  return 1;" }, output: "Updated" },
+        { id: "e2", name: "Write", input: { file_path: "src/new.ts", content: "export const created = true;\n" }, output: "Written" },
+        { id: "c1", name: "Bash", input: { command: "pnpm vitest run" }, output: "FAIL src/loader.test.ts\n ❯ src/loader.test.ts:12:3\n ❯ src/loader.test.ts:15:3\n ❯ ../outside.ts:3:1\nTests 1 failed | 2 passed" },
+        { id: "c2", name: "Bash", input: { command: "pnpm vitest run" }, output: "Tests 3 passed\nProcess exited with code 0" }
+      ].flatMap(({ id, name, input, output }) => [
+        { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id, name, input }] } },
+        { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: output }] } }
+      ])
+    ));
+    const [edit, write, fail, pass] = (await parseClaudeSessionFile(log)).steps;
+    expect(edit).toMatchObject({ actionKind: "edit", focusRange: { startLine: 5, endLine: 5 } });
+    expect(edit.editDiff?.files[0]?.hunks[0]?.lines).toContainEqual({ kind: "add", text: "  return 1;", newLine: 5 });
+    expect(write.editDiff?.files[0]).toMatchObject({ filePath: "src/new.ts", changeKind: "create", additions: 1 });
+    expect(fail.commandVerification).toMatchObject({
+      command: "pnpm vitest run", kind: "test", status: "failed", failedCount: 1, passedCount: 2,
+      failureLocations: [
+        { file: "src/loader.test.ts", line: 12, column: 3 },
+        { file: "src/loader.test.ts", line: 15, column: 3 }
+      ]
+    });
+    expect(fail.discoveredFiles).toEqual([{ file: "src/loader.test.ts", role: "candidate", line: 12 }]);
+    expect(pass.commandVerification).toMatchObject({ kind: "test", status: "passed", exitCode: 0, passedCount: 3 });
+    expect(pass.commandVerification?.failureLocations).toBeUndefined();
+  });
+
   it("parses Codex CLI rollout logs including custom_tool_call apply_patch and boilerplate skipping", async () => {
     const root = await fixture();
     const repo = await createRepo(root);
@@ -227,7 +266,7 @@ describe("Multi-agent sessions & provider discovery", () => {
       { timestamp: "2026-12-05T18:00:02.000Z", type: "event_msg", payload: { type: "user_message", message: "阅读 index.ts 并修补 loader.ts" } },
       { timestamp: "2026-12-05T18:00:03.000Z", type: "response_item", payload: { type: "reasoning", summary: [{ type: "summary_text", text: "检查入口导入关系" }], encrypted_content: "opaque-secret" } },
       { timestamp: "2026-12-05T18:00:04.000Z", type: "response_item", payload: { type: "function_call", name: "exec_command", call_id: "call_1", arguments: JSON.stringify({ cmd: "nl -ba src/index.ts" }) } },
-      { timestamp: "2026-12-05T18:00:04.200Z", type: "response_item", payload: { type: "function_call_output", call_id: "call_1", output: JSON.stringify({ output: '1\timport { load } from "./loader.js";' }) } },
+      { timestamp: "2026-12-05T18:00:04.200Z", type: "response_item", payload: { type: "function_call_output", call_id: "call_1", output: JSON.stringify({ output: '1\timport { load } from "./loader.js";', metadata: { exit_code: 0 } }) } },
       {
         timestamp: "2026-12-05T18:00:05.000Z",
         type: "response_item",
@@ -256,11 +295,47 @@ describe("Multi-agent sessions & provider discovery", () => {
       rawReasoning: "检查入口导入关系"
     });
     expect(parsed.steps[0].toolOutputPreview).toContain("./loader.js");
+    expect(parsed.steps[0].commandVerification).toMatchObject({ exitCode: 0, kind: "command" });
     expect(parsed.steps[1]).toMatchObject({
       actionKind: "edit",
       primaryFile: "src/loader.ts",
-      focusRange: { startLine: 1, endLine: 3 }
+      focusRange: { startLine: 1, endLine: 3 },
+      editDiff: { files: [{ filePath: "src/loader.ts", additions: 1, deletions: 1 }] }
     });
+  });
+
+  it("anchors Codex bare hunks, tracks added and moved files, and skips oversized or secret content", async () => {
+    const root = await fixture();
+    const repo = await createRepo(root);
+    await writeFile(join(repo, "src/moved.ts"), '// preface\nexport const moved = true;\n');
+    await writeFile(join(repo, "src/large.ts"), "\n".repeat(512 * 1024) + "large\n");
+    await writeFile(join(repo, ".env"), "SENSITIVE_CONTEXT\nvisible\n");
+    const log = join(root, "codex-patches.jsonl");
+    const patch = [
+      "*** Begin Patch",
+      "*** Update File: src/loader.ts", "@@", " export function helper() {", "-  return 0;", "+  return 1;",
+      "*** Add File: src/new.ts", "+export const added = true;",
+      "*** Update File: src/old.ts", "*** Move to: src/moved.ts", "@@", "-export const moved = false;", "+export const moved = true;",
+      "*** Update File: src/large.ts", "@@", "-previous", "+large",
+      "*** Update File: .env", "@@", "-old", "+visible",
+      "*** Update File: ../outside.ts", "@@", "-old", "+outside",
+      "*** End Patch"
+    ].join("\n");
+    await writeFile(log, jsonl(
+      { type: "session_meta", payload: { cwd: repo } },
+      { type: "response_item", payload: { type: "custom_tool_call", call_id: "apply", name: "apply_patch", input: { input: patch } } },
+      { type: "response_item", payload: { type: "custom_tool_call_output", call_id: "apply", output: "Done" } }
+    ));
+    const [step] = (await parseCodexSessionFile(log)).steps;
+    expect(step).toMatchObject({ focusRange: { startLine: 5, endLine: 5 } });
+    expect(step.targetFiles).toEqual(expect.arrayContaining(["src/new.ts", "src/moved.ts"]));
+    expect(step.editDiff?.files).toMatchObject([
+      { filePath: "src/loader.ts", hunks: [{ newStart: 4 }] },
+      { filePath: "src/new.ts", changeKind: "create" },
+      { filePath: "src/moved.ts", oldFilePath: "src/old.ts", changeKind: "rename", hunks: [{ newStart: 2 }] },
+      { filePath: "src/large.ts", hunks: [{ newStart: 1 }] }
+    ]);
+    expect(step.editDiff?.unifiedDiff).not.toContain("SENSITIVE_CONTEXT");
   });
 
   it("parses Gemini CLI chat JSON logs with thoughts, toolCalls, and .project_root fallback", async () => {
@@ -289,6 +364,18 @@ describe("Multi-agent sessions & provider discovery", () => {
               name: "read_file",
               args: { path: "src/loader.ts", startLine: 1, endLine: 5 },
               result: [{ functionResponse: { response: { output: '1: export function load() {\n2:   return "ok";\n3: }' } } }]
+            },
+            {
+              id: "gc_2", name: "replace", args: { file_path: "src/loader.ts", old_string: "  return 0;", new_string: "  return 1;" },
+              result: [{ functionResponse: { response: { output: "Updated" } } }]
+            },
+            {
+              id: "gc_3", name: "write_file", args: { file_path: "src/new.ts", content: "export const gemini = true;" },
+              result: [{ functionResponse: { response: { output: "Written" } } }]
+            },
+            {
+              id: "gc_4", name: "run_shell_command", args: { command: "pnpm build" },
+              result: [{ functionResponse: { response: { output: "Done", exitCode: 0 } } }]
             }
           ]
         }
@@ -303,7 +390,7 @@ describe("Multi-agent sessions & provider discovery", () => {
       cwd: repo,
       model: "gemini-2.5-pro",
       title: "查看 src/loader.ts 中的导出符号",
-      stepCountHint: 1
+      stepCountHint: 4
     });
     expect(parsed.steps[0]).toMatchObject({
       actionKind: "read",
@@ -311,6 +398,9 @@ describe("Multi-agent sessions & provider discovery", () => {
       rawReasoning: "定位目标: 直接读取 loader.ts 全文",
       focusRange: { startLine: 1, endLine: 5, symbolName: "load" }
     });
+    expect(parsed.steps[1]).toMatchObject({ actionKind: "edit", focusRange: { startLine: 5, endLine: 5 }, editDiff: { totalAdditions: 1 } });
+    expect(parsed.steps[2]).toMatchObject({ actionKind: "write", editDiff: { files: [{ filePath: "src/new.ts", changeKind: "create" }] } });
+    expect(parsed.steps[3]).toMatchObject({ actionKind: "bash", commandVerification: { kind: "build", status: "passed", exitCode: 0 } });
 
     const discovered = await discoverAgentSessions({ claudeHome: join(root, "none"), geminiHome });
     expect(discovered).toHaveLength(1);

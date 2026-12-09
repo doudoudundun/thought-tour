@@ -460,6 +460,90 @@ export interface NarratorNote {
   grounding?: GroundingReport;
 }
 
+export type DiffLineKind = "context" | "add" | "del";
+
+export interface StepDiffLine {
+  kind: DiffLineKind;
+  text: string;
+  oldLine?: number;
+  newLine?: number;
+}
+
+export interface StepDiffHunk {
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  header?: string;
+  lines: StepDiffLine[];
+}
+
+export type FileChangeKind = "modify" | "create" | "delete" | "rename";
+
+export interface StepFileEditDiff {
+  filePath: string;
+  changeKind: FileChangeKind;
+  oldFilePath?: string;
+  additions: number;
+  deletions: number;
+  hunks: StepDiffHunk[];
+  truncated?: boolean;
+}
+
+export interface StepEditDiff {
+  files: StepFileEditDiff[];
+  totalAdditions: number;
+  totalDeletions: number;
+  unifiedDiff?: string;
+}
+
+export type CommandVerificationStatus = "passed" | "failed" | "neutral";
+export type CommandVerificationKind = "test" | "build" | "typecheck" | "lint" | "git" | "command";
+
+export interface CommandFailureLocation {
+  file: string;
+  line?: number;
+  column?: number;
+  message?: string;
+}
+
+export interface StepCommandVerification {
+  status: CommandVerificationStatus;
+  kind: CommandVerificationKind;
+  command: string;
+  exitCode?: number;
+  summary: string;
+  passedCount?: number;
+  failedCount?: number;
+  failureLocations?: CommandFailureLocation[];
+}
+
+export interface SessionFileChangeReason {
+  stepIndex: number;
+  title: string;
+  summary: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface SessionFileChangeSummary {
+  filePath: string;
+  changeKind: FileChangeKind;
+  editCount: number;
+  totalAdditions: number;
+  totalDeletions: number;
+  stepIndices: number[];
+  reasons: SessionFileChangeReason[];
+}
+
+export interface SessionChangeSummary {
+  totalFiles: number;
+  totalEditSteps: number;
+  totalAdditions: number;
+  totalDeletions: number;
+  files: SessionFileChangeSummary[];
+}
+
 export interface StepPinnedNote {
   id: string;
   content: string;
@@ -487,6 +571,10 @@ export interface TourStep {
   discoveredFiles?: DiscoveredFileSignal[];
   transitionLabel?: string;
   blastRadiusFiles: string[];
+  /** Structured file/hunk diff captured for edit/write steps. */
+  editDiff?: StepEditDiff;
+  /** Structured pass/fail verification metadata captured for bash/command steps. */
+  commandVerification?: StepCommandVerification;
   narrator: NarratorNote;
   pinnedNotes?: StepPinnedNote[];
   /** 1-based conversation turn number separating distinct user prompts/conversations. */

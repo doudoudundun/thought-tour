@@ -1,4 +1,5 @@
-import { lstat, readdir, readFile, realpath } from "node:fs/promises";
+import { constants, type Stats } from "node:fs";
+import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { basename, extname, join, posix, relative, sep } from "node:path";
 import type { LanguageKind } from "@thought-tour/shared";
 
@@ -77,8 +78,10 @@ const BINARY_EXTENSIONS = new Set([
   ".lib", ".pdb", ".obj", ".pch", ".ilk", ".idb", ".suo", ".user"
 ]);
 const SCANNER_SKIPPED_EXTENSIONS = new Set([".svg", ".map", ".lock"]);
+const SECRET_COMPONENT = /^(?:\.(?:git|dsh|thought-tour|claude|codex|gemini|ssh|aws|gnupg|npmrc|netrc)|\.env(?:\..*)?|\.?credentials(?:\..*)?|\.?secrets?(?:\.ya?ml|\.json|\.toml)?|id_(?:rsa|ed25519|ecdsa|dsa)(?:\..*)?|.*\.(?:pem|key|p12|pfx))$/i;
 const MANIFEST =
-  /(?:^|\/)(?:package\.json|go\.mod|[tj]sconfig[^/]*\.json|settings\.gradle(?:\.kts)?|build\.gradle(?:\.kts)?|CMakeLists\.txt|Android\.mk|Application\.mk|[^/]+\.csproj|[^/]+\.sln)$/;
+  /(?:^|\/)(?:package\.json|go\.mod|[tj]sconfig[^/]*\.json|settings\.gradle(?:\.kts)?|build\.gradle(?:\.kts)?|CMakeLists\.txt|Android\.mk|Application\.mk|[^/]+\.csproj|[^/]+\.sln)$/i;
+const GRAPH_CONFIG = /^(?:settings\.gradle.*|build\.gradle.*|Cargo\.toml|pyproject\.toml)$/i;
 const GRADLE_MANIFEST_RE = /(?:^|\/)(?:settings|build)\.gradle(?:\.kts)?$/i;
 const AUXILIARY_PATH_RE =
   /(?:^|\/)(?:docs?|scripts?|tools?|figma|samples|examples|demos|benchmarks|fixtures|testdata|__fixtures__|migrations?)(?:\/|$)/i;
@@ -186,6 +189,61 @@ export function hasBinaryFileExtension(path: string): boolean {
   return BINARY_EXTENSIONS.has(extname(path).toLowerCase());
 }
 
+export function isSecretPath(path: string): boolean {
+  return path.split(/[\\/]/).some((part) => SECRET_COMPONENT.test(part.replace(/[. ]+$/, "")));
+}
+
+function skipDirectory(name: string, parent: string): boolean {
+  const lower = name.toLowerCase();
+  return isIgnoredDirectory(name) || name.startsWith(".") || lower.startsWith("cmake-build")
+    || (parent.toLowerCase() === "bin" && (lower === "debug" || lower === "release"));
+}
+
+function skipEntry(name: string): boolean {
+  return isSecretPath(name) || name === ".DS_Store" || name === "pnpm-lock.yaml"
+    || name === "package-lock.json" || name.startsWith(".tmp");
+}
+
+function skipFile(name: string): boolean {
+  return hasBinaryFileExtension(name) || SCANNER_SKIPPED_EXTENSIONS.has(extname(name).toLowerCase());
+}
+
+export function isGraphConfigPath(path: string): boolean {
+  return MANIFEST.test(path) || GRAPH_CONFIG.test(posix.basename(path));
+}
+
+export function normalizeGraphRefreshPath(path: string): string | undefined {
+  const input = path.replace(/\\/g, "/");
+  if (!input || posix.isAbsolute(input) || /[\x00-\x1f:]/.test(input) || isSecretPath(input)) return undefined;
+  const normalized = posix.normalize(input);
+  if (normalized === "." || normalized === ".." || normalized.startsWith("../") || normalized.endsWith("/")) return undefined;
+  const parts = normalized.split("/");
+  const name = parts.pop()!;
+  if (parts.some((part, index) => skipEntry(part) || skipDirectory(part, parts[index - 1] ?? ""))
+    || skipEntry(name) || skipFile(name)) return undefined;
+  return normalized;
+}
+
+async function readScanContent(path: string, expected: Stats): Promise<string | undefined> {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.size > MAX_FILE_BYTES || info.ino !== expected.ino || info.dev !== expected.dev
+      || await realpath(path) !== path) return undefined;
+    const bytes = Buffer.allocUnsafe(info.size + 1);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    if (offset !== expected.size || bytes.subarray(0, offset).includes(0)) return undefined;
+    return bytes.toString("utf8", 0, offset);
+  } finally {
+    await file.close();
+  }
+}
+
 function toPosixPath(value: string): string {
   return value.split(sep).join("/");
 }
@@ -234,7 +292,12 @@ export async function readGradleIncludedModules(repoRoot: string): Promise<Set<s
   for (const name of ["settings.gradle.kts", "settings.gradle"]) {
     let raw: string;
     try {
-      raw = await readFile(join(repoRoot, name), "utf8");
+      const path = join(repoRoot, name);
+      const info = await lstat(path);
+      if (!info.isFile() || info.size > MAX_FILE_BYTES || await realpath(path) !== path) continue;
+      const content = await readScanContent(path, info);
+      if (content === undefined) continue;
+      raw = content;
     } catch {
       continue;
     }
@@ -459,6 +522,7 @@ export async function scanRepositoryFiles(
   async function walk(dir: string, depth: number): Promise<void> {
     let entries;
     try {
+      if (await realpath(dir) !== dir) return;
       entries = await readdir(dir, { withFileTypes: true });
     } catch (error) {
       if (depth === 0) throw error;
@@ -466,35 +530,15 @@ export async function scanRepositoryFiles(
     }
 
     for (const entry of entries) {
-      if (
-        entry.name === ".DS_Store" ||
-        entry.name === "pnpm-lock.yaml" ||
-        entry.name === "package-lock.json" ||
-        entry.name.startsWith(".tmp")
-      ) {
-        continue;
-      }
+      if (skipEntry(entry.name)) continue;
       if (entry.isDirectory()) {
-        const lowerDir = entry.name.toLowerCase();
-        if (
-          isIgnoredDirectory(entry.name) ||
-          entry.name.startsWith(".") ||
-          lowerDir.startsWith("cmake-build") ||
-          (basename(dir).toLowerCase() === "bin" && (lowerDir === "debug" || lowerDir === "release"))
-        ) {
-          continue;
-        }
+        if (skipDirectory(entry.name, basename(dir))) continue;
         await walk(join(dir, entry.name), depth + 1);
         continue;
       }
-      if (!entry.isFile()) {
-        continue;
-      }
+      if (!entry.isFile() || skipFile(entry.name)) continue;
 
       const absPath = join(dir, entry.name);
-      if (hasBinaryFileExtension(entry.name) || SCANNER_SKIPPED_EXTENSIONS.has(extname(entry.name).toLowerCase())) {
-        continue;
-      }
 
       const relPath = toPosixPath(relative(repoRoot, absPath));
       if (depth === 0) {
@@ -535,7 +579,7 @@ export async function scanRepositoryFiles(
     if (files.length >= limit && !manifest) continue;
     try {
       const info = await lstat(candidate.absPath);
-      if (!info.isFile() || info.size > MAX_FILE_BYTES) {
+      if (!info.isFile() || info.size > MAX_FILE_BYTES || await realpath(candidate.absPath) !== candidate.absPath) {
         continue;
       }
       if (!manifest && !isRootReadme && canReuseFile && files.length < limit) {
@@ -557,10 +601,8 @@ export async function scanRepositoryFiles(
           continue;
         }
       }
-      const content = await readFile(candidate.absPath, "utf8");
-      if (content.includes("\u0000")) {
-        continue;
-      }
+      const content = await readScanContent(candidate.absPath, info);
+      if (content === undefined) continue;
       readByPath.set(candidate.relPath, content);
       const lineCount = content.length === 0 ? 0 : content.split(/\r?\n/).length;
       const file: ScannedFile = {
@@ -588,9 +630,9 @@ export async function scanRepositoryFiles(
     }
     try {
       const info = await lstat(item.absPath);
-      if (!info.isFile() || info.size > MAX_FILE_BYTES) continue;
-      const content = await readFile(item.absPath, "utf8");
-      if (content.includes("\u0000")) continue;
+      if (!info.isFile() || info.size > MAX_FILE_BYTES || await realpath(item.absPath) !== item.absPath) continue;
+      const content = await readScanContent(item.absPath, info);
+      if (content === undefined) continue;
       readme = content.slice(0, MAX_README_CHARS);
       break;
     } catch {

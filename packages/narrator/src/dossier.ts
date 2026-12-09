@@ -3,9 +3,11 @@ import {
   DOSSIER_RULE_VERSION,
   ENGLISH_COT_LEAK_RE,
   RAW_MARKDOWN_DUMP_RE,
+  aggregateSessionChanges,
   hasChineseText,
   isNoiseModule,
   isNoisePath,
+  resolveStepCommandVerification,
   type ChatMessage,
   type CodeGraph,
   type HypothesisStatus,
@@ -724,6 +726,43 @@ export function consolidateLongTaskPhases(
   });
 }
 
+function phaseOutcomeSummary(phase: SessionPhase, steps: readonly TourStep[], english: boolean): string {
+  const slice = steps.slice(phase.startStep, phase.endStep + 1);
+  const parts: string[] = [];
+  const changes = aggregateSessionChanges(slice);
+  if (changes.totalEditSteps > 0) {
+    parts.push(
+      english
+        ? `Changes cover ${changes.totalFiles} file(s): +${changes.totalAdditions} / -${changes.totalDeletions} lines`
+        : `改动覆盖 ${changes.totalFiles} 个文件，共 +${changes.totalAdditions} / -${changes.totalDeletions} 行`
+    );
+  }
+
+  const checks = slice
+    .filter((step) => step.actionKind === "bash")
+    .map((step) => resolveStepCommandVerification(step))
+    .filter((check): check is NonNullable<ReturnType<typeof resolveStepCommandVerification>> => check !== null);
+  const uniqueChecks = [...new Map(checks.map((check) => [`${check.kind}:${check.status}:${check.summary}`, check])).values()];
+  if (uniqueChecks.length > 0) {
+    const labels = { test: "Tests", build: "Build", typecheck: "Type check", lint: "Lint", git: "Git command", command: "Command" } as const;
+    const results = uniqueChecks.map((check) => {
+      if (!english) return check.summary;
+      const counts = [
+        check.failedCount !== undefined ? `${check.failedCount} failed` : "",
+        check.passedCount !== undefined ? `${check.passedCount} passed` : ""
+      ].filter(Boolean).join(", ");
+      return `${labels[check.kind]} ${check.status}${counts ? ` (${counts})` : ""}`;
+    });
+    parts.push(english ? `Verification: ${results.join("; ")}` : `验证结果：${results.join("；")}`);
+    const firstFailure = uniqueChecks.find((check) => check.status === "failed")?.failureLocations?.[0];
+    if (firstFailure) {
+      const location = `${firstFailure.file}${firstFailure.line ? `:${firstFailure.line}` : ""}`;
+      parts.push(english ? `First failure: ${location}` : `关键报错位于 ${location}`);
+    }
+  }
+  return parts.join(english ? ". " : "；");
+}
+
 function attachPhaseIntentLinks(
   phases: SessionPhase[],
   structuredPivots: readonly SessionPivot[],
@@ -769,8 +808,12 @@ function attachPhaseIntentLinks(
     const turnPrompt =
       phase.turnPrompt ??
       steps.slice(phase.startStep, phase.endStep + 1).find((s) => s.turnPrompt)?.turnPrompt;
+    const outcome = phaseOutcomeSummary(phase, steps, english);
     return {
       ...phase,
+      summary: outcome && !phase.summary.includes(outcome)
+        ? compact([phase.summary, outcome].filter(Boolean).join(english ? ". " : "；"), 800)
+        : phase.summary,
       stageKind,
       ...(dominantModule ? { dominantModule } : {}),
       ...(editCount !== undefined ? { editCount } : {}),

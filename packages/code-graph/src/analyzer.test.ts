@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { computeBlastRadius, findSymbolReferences, scanCodeGraph } from "./analyzer.js";
+import { computeBlastRadius, findSymbolReferences, refreshRepositoryGraphFiles, scanCodeGraph } from "./analyzer.js";
 import { detectLanguage, scanRepositoryFiles } from "./scanner.js";
 
 const tempDirs: string[] = [];
@@ -22,6 +22,42 @@ afterEach(async () => {
 });
 
 describe("code-graph analyzer", () => {
+  it("refreshes symbols and edges for edited, created and deleted files using cached metadata", async () => {
+    const root = await fixture();
+    await mkdir(join(root, "src"));
+    await Promise.all([
+      writeFile(join(root, "src/edited.ts"), "export const old = 0;"),
+      writeFile(join(root, "src/helper.ts"), "export const helper = 1;"),
+      writeFile(join(root, "src/consumer.ts"), 'import { added } from "./added.js";'),
+      writeFile(join(root, "src/deleted.ts"), "export const deleted = 1;")
+    ]);
+    const previous = await scanCodeGraph(root);
+    expect(await refreshRepositoryGraphFiles(previous, [])).toBe(previous);
+    expect(await refreshRepositoryGraphFiles(previous, ["../outside.ts", ".env.local.ts", "dist/ignored.ts"])).toBe(previous);
+
+    await Promise.all([
+      writeFile(join(root, "src/edited.ts"), 'import { helper } from "./helper.js"; export function updated() { return helper; }'),
+      writeFile(join(root, "src/added.ts"), "export const added = 1;"),
+      rm(join(root, "src/deleted.ts")),
+      writeFile(join(root, ".env.local.ts"), "export const secret = 1;")
+    ]);
+    const outside = await fixture();
+    await writeFile(join(outside, "outside.ts"), "export const escaped = true;");
+    await symlink(outside, join(root, "linked"), "junction");
+    const graph = await refreshRepositoryGraphFiles(previous, [
+      "./src\\edited.ts", "src/edited.ts", "src/added.ts", "src/deleted.ts", ".env.local.ts", "linked/outside.ts"
+    ]);
+    expect(graph.nodes.map(({ id }) => id).sort()).toEqual([
+      "src/added.ts", "src/consumer.ts", "src/edited.ts", "src/helper.ts"
+    ]);
+    expect(graph.nodes.find(({ id }) => id === "src/edited.ts")?.symbols).toContainEqual(
+      expect.objectContaining({ name: "updated", kind: "function", exported: true })
+    );
+    expect(graph.nodes.find(({ id }) => id === "src/added.ts")?.symbols).toContainEqual(expect.objectContaining({ name: "added" }));
+    expect(graph.edges.map(({ id }) => id).sort()).toEqual(["src/consumer.ts->src/added.ts", "src/edited.ts->src/helper.ts"]);
+    expect(graph.cacheStats).toMatchObject({ mode: "warm-partial", reusedFiles: 2, reparsedFiles: 2, removedFiles: 1 });
+  });
+
   it("resolves TypeScript paths, JS substitutions and baseUrl through the closest config", async () => {
     const root = await fixture();
     await mkdir(join(root, "src/lib"), { recursive: true });

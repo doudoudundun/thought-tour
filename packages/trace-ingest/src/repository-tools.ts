@@ -1,16 +1,19 @@
 import { execFile } from "node:child_process";
-import { constants } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { open, readdir, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import {
   isNoisePath,
+  renderStepEditDiffUnified,
   type ChatAttachment,
   type CodeGraph,
   type DiscoveredFileSignal,
   type FocusRange,
   type SearchHit,
   type StepActionKind,
+  type StepCommandVerification,
+  type StepEditDiff,
   type StepPhase,
   type TourStep,
   type WorkspaceFilesResponse
@@ -47,6 +50,95 @@ function resolveRelative(root: string, path: string): string {
     throw new RepositoryPathError("A repository-relative file path is required");
   }
   return resolve(root, path);
+}
+
+export function normalizeCandidateRepoPath(rawPath: string, root: string): string | undefined {
+  const path = rawPath.trim().replace(/^["']|["']$/g, "").replace(/^file:\/\//i, "").replace(/\\/g, "/");
+  if (!path || path.includes("\0") || (/^[a-z]:/i.test(path) && !isAbsolute(path))) return undefined;
+  try {
+    return relativeRepositoryPath(root, resolve(root, path));
+  } catch {
+    return undefined;
+  }
+}
+
+export function createDiffFileContentResolver(root: string, redact = (text: string) => text) {
+  return (path: string): string | undefined => {
+    try {
+      const realRoot = realpathSync(root);
+      if (realRoot.split(sep).some((component) => SECRET_COMPONENT.test(component))) return undefined;
+      const requested = resolveRelative(realRoot, path);
+      if (relativeRepositoryPath(realRoot, requested) !== path) return undefined;
+      const absolutePath = realpathSync(requested);
+      relativeRepositoryPath(realRoot, absolutePath);
+      const fd = openSync(absolutePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const info = fstatSync(fd);
+        if (!info.isFile() || info.size > MAX_FILE_BYTES) return undefined;
+        const verifiedPath = realpathSync(absolutePath);
+        relativeRepositoryPath(realRoot, verifiedPath);
+        const verified = statSync(verifiedPath);
+        if (verified.ino !== info.ino || verified.dev !== info.dev) return undefined;
+        const bytes = readFileSync(fd);
+        if (bytes.length > MAX_FILE_BYTES || bytes.includes(0)) return undefined;
+        return redact(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      return undefined;
+    }
+  };
+}
+
+function isRepositoryRelativePath(root: string, file: string): boolean {
+  try {
+    return relativeRepositoryPath(root, resolveRelative(root, file)) === file;
+  } catch {
+    return false;
+  }
+}
+
+export function filterRepositoryEditDiff(root: string, diff: StepEditDiff | null): StepEditDiff | null {
+  if (!diff) return null;
+  const files = diff.files.filter(({ filePath, oldFilePath }) =>
+    isRepositoryRelativePath(root, filePath) && (!oldFilePath || isRepositoryRelativePath(root, oldFilePath))
+  );
+  if (files.length === diff.files.length) return diff;
+  if (files.length === 0) return null;
+  return {
+    ...diff,
+    files,
+    totalAdditions: files.reduce((sum, file) => sum + file.additions, 0),
+    totalDeletions: files.reduce((sum, file) => sum + file.deletions, 0),
+    unifiedDiff: renderStepEditDiffUnified({ files })
+  };
+}
+
+export function diffFocusRange(diff: StepEditDiff | null): FocusRange | undefined {
+  const hunk = diff?.files[0]?.hunks[0];
+  if (!hunk) return undefined;
+  const added = hunk.lines.filter((line) => line.kind === "add");
+  const startLine = added[0]?.newLine ?? Math.max(1, hunk.newStart);
+  return { startLine, endLine: added.at(-1)?.newLine ?? startLine };
+}
+
+export function filterCommandFailureLocations(root: string, verification: StepCommandVerification | null): StepCommandVerification | null {
+  if (!verification?.failureLocations) return verification;
+  const { failureLocations, ...rest } = verification;
+  const allowed = failureLocations.filter(({ file }) => isRepositoryRelativePath(root, file));
+  return allowed.length ? { ...rest, failureLocations: allowed } : rest;
+}
+
+export function commandFailureSignals(verification: StepCommandVerification | null | undefined): DiscoveredFileSignal[] {
+  const signals = new Map<string, DiscoveredFileSignal>();
+  for (const { file, line } of verification?.failureLocations ?? []) {
+    const previous = signals.get(file);
+    if (!previous || (previous.line === undefined && line !== undefined)) {
+      signals.set(file, { file, line, role: "candidate" });
+    }
+  }
+  return [...signals.values()];
 }
 
 export async function readRepositoryText(root: string, path: string): Promise<{ absPath: string; relPath: string; content: string }> {
@@ -194,6 +286,8 @@ export interface ToolObservation {
   files: string[];
   focusRange?: FocusRange;
   searchHits?: SearchHit[];
+  editDiff?: StepEditDiff;
+  commandVerification?: StepCommandVerification;
 }
 
 function integer(value: unknown, fallback: number, min: number, max: number): number {
@@ -763,12 +857,15 @@ export function makeStep(
   graph: CodeGraph, index: number, observation: ToolObservation,
   context: { name?: string; args?: Record<string, unknown>; reasoning?: string; assistant?: string } = {}
 ): TourStep {
-  const { phase, actionKind, summary, output, files, focusRange, searchHits } = observation;
+  const { phase, actionKind, summary, output, files, focusRange, searchHits, editDiff, commandVerification } = observation;
   const exploration = describeExploration(graph, actionKind, files, {
     toolName: context.name, focusRange, searchHits, readLine: integer(context.args?.startLine, 1, 1, Number.MAX_SAFE_INTEGER)
   });
   const targetFiles = exploration.discoveredFiles.map((signal) => signal.file);
   const primaryFile = targetFiles[0];
+  if (files.length === 0 && actionKind === "bash") {
+    exploration.discoveredFiles = commandFailureSignals(commandVerification);
+  }
   const searchLine = actionKind === "grep" ? exploration.discoveredFiles[0]?.line : undefined;
   return {
     id: "step:" + index, index, timestamp: new Date().toISOString(), phase, actionKind,
@@ -777,6 +874,8 @@ export function makeStep(
     rawReasoning: context.reasoning?.slice(0, 16_000) ?? "",
     assistantText: context.assistant?.slice(0, 16_000), targetFiles, primaryFile, ...exploration,
     focusRange: searchLine ? { startLine: searchLine, endLine: searchLine } : focusRange,
+    ...(editDiff ? { editDiff } : {}),
+    ...(commandVerification ? { commandVerification } : {}),
     searchHits, blastRadiusFiles: primaryFile ? computeBlastRadius(graph, primaryFile).downstream : [],
     narrator: { source: "heuristic", status: "pending", title: summary, why: "", whatFound: "" }
   };

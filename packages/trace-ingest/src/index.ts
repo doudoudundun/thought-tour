@@ -10,7 +10,11 @@ export * from "./acp-registry.js";
 export * from "./acp-runner.js";
 export * from "./conversation-import.js";
 export {
+  createDiffFileContentResolver,
+  filterCommandFailureLocations,
+  filterRepositoryEditDiff,
   listWorkspaceFiles,
+  normalizeCandidateRepoPath,
   observeTool,
   readRepositoryText,
   RepositoryPathError,

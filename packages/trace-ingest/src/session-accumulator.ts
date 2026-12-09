@@ -1,7 +1,9 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { computeBlastRadius } from "@thought-tour/code-graph";
 import {
+  analyzeCommandVerification,
   compactTurnPrompt,
+  extractStepEditDiff,
   type AgentSessionSummary,
   type CodeGraph,
   type ConversationTurnSummary,
@@ -12,7 +14,12 @@ import {
   type TourStep
 } from "@thought-tour/shared";
 import {
+  commandFailureSignals,
+  createDiffFileContentResolver,
   describeExploration,
+  diffFocusRange,
+  filterCommandFailureLocations,
+  filterRepositoryEditDiff,
   MAX_DISCOVERED_CANDIDATES,
   relativeRepositoryPath
 } from "./repository-tools.js";
@@ -95,7 +102,7 @@ export function parseArgs(value: unknown): JsonRecord {
       }
       return {};
     } catch {
-      if (trimmed.includes("*** Begin Patch") || trimmed.includes("*** Update File:") || trimmed.includes("*** Add File:")) {
+      if (/^\*\*\* (?:Begin Patch|(?:Update|Add|Delete) File:)/m.test(trimmed)) {
         return { patch: value };
       }
       return {};
@@ -139,6 +146,8 @@ export interface ToolResultRecord {
   ordinal: number;
   reasoning?: string;
   assistant?: string;
+  exitCode?: number;
+  status?: string;
 }
 
 export interface SessionAccumulator {
@@ -166,8 +175,9 @@ export function createSessionAccumulator(meta: AgentSessionSummary, graph?: Code
   let assistant = "";
 
   function normalize(candidate: string): string | undefined {
-    const clean = candidate.trim().replace(/^["']|["']$/g, "");
-    if (!clean || clean.includes("\0") || clean.includes("\\") || /^(?:[a-z]:|\/dev\/null|https?:\/\/)/i.test(clean)) return;
+    const clean = candidate.trim().replace(/^["']|["']$/g, "").replace(/\\/g, "/");
+    if (!clean || clean.includes("\0") || /^(?:\/dev\/null|https?:\/\/)/i.test(clean)) return;
+    if (/^[a-z]:/i.test(clean) && !isAbsolute(clean)) return;
     const workspace = graph?.repoRoot || meta.cwd;
     if (!workspace && isAbsolute(clean)) return;
     const root = workspace || process.cwd();
@@ -336,8 +346,9 @@ export function createSessionAccumulator(meta: AgentSessionSummary, graph?: Code
       const outputText = record.previewText ?? extractText(record.output);
       const preview = actionKind === "glob" ? outputText : outputText.slice(0, 24_000);
       const searchHits = actionKind === "grep" ? hits(record.output, preview) : undefined;
-      const patchText = first(input.patch, input.diff);
-      const diffFiles = actionKind === "edit" || actionKind === "write"
+      const patchText = first(input.patch, input.diff, input.patchText, input.input);
+      const isEdit = actionKind === "edit" || actionKind === "write";
+      const diffFiles = isEdit
         ? [...(preview + "\n" + patchText).matchAll(/^(?:\*\*\* (?:Update|Add|Delete) File: |(?:\+\+\+|---) [ab]\/)([^\t\r\n]+)/gm)].map((m) => m[1])
         : [];
       const proposed = kind === "propose_edit" && Array.isArray(input.files) ? input.files.slice(0, 20) : [];
@@ -346,7 +357,7 @@ export function createSessionAccumulator(meta: AgentSessionSummary, graph?: Code
         input.filePath, input.file_path, input.path, input.filename, input.file, input.target_file,
         ...multiPaths, ...diffFiles, ...proposed
       ].flatMap((candidate) => (typeof candidate === "string" ? normalize(candidate) ?? [] : []));
-      const files = actionKind === "glob" ? scopedListing(kind, input, record.output, preview) : [...new Set(pathArgs)];
+      let files = actionKind === "glob" ? scopedListing(kind, input, record.output, preview) : [...new Set(pathArgs)];
       const [file] = files;
       let focusRange: FocusRange | undefined;
       if (actionKind === "read" && file) {
@@ -360,10 +371,28 @@ export function createSessionAccumulator(meta: AgentSessionSummary, graph?: Code
         const symbolName = first(input.symbolName, input.symbol_name)
           || node?.symbols.find((symbol) => symbol.startLine <= endLine && symbol.endLine >= start)?.name;
         focusRange = { startLine: start, endLine, symbolName };
-      } else if (actionKind === "edit" || actionKind === "write") {
+      } else if (isEdit) {
         const diff = /@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(preview + "\n" + patchText);
         const start = positive(diff?.[1] ?? input.startLine ?? input.line);
         if (start) focusRange = { startLine: start, endLine: start + (positive(diff?.[2]) ?? 1) - 1 };
+      }
+      const workspace = graph?.repoRoot || meta.cwd;
+      const sourceRoot = isAbsolute(meta.cwd) ? meta.cwd : workspace;
+      const readDiffFile = isEdit && isAbsolute(sourceRoot) ? createDiffFileContentResolver(sourceRoot) : undefined;
+      const editDiff = isEdit ? filterRepositoryEditDiff(workspace, extractStepEditDiff({
+        actionKind, toolName: name, toolArgs: input, toolOutputPreview: preview, primaryFile: file, targetFiles: files, focusRange
+      }, {
+        normalizePath: (path) => files.includes(path) ? path : normalize(path),
+        fileContentResolver: readDiffFile && ((path) => {
+          const sourcePath = pathInside(workspace, sourceRoot)
+            ? relative(sourceRoot, resolve(workspace, path)).split(sep).join("/")
+            : path;
+          return readDiffFile(sourcePath);
+        })
+      })) : null;
+      if (editDiff) {
+        files = [...new Set([...editDiff.files.map((entry) => entry.filePath), ...files])];
+        focusRange ??= diffFocusRange(editDiff);
       }
       const exploration = describeExploration(graph, actionKind, files, { toolName: kind, focusRange, searchHits });
       const targetFiles = exploration.transitionLabel ? exploration.discoveredFiles.map((signal) => signal.file) : files;
@@ -377,6 +406,12 @@ export function createSessionAccumulator(meta: AgentSessionSummary, graph?: Code
         input.cmd,
         Array.isArray(input.command) ? input.command.filter((x): x is string => typeof x === "string").join(" ") : undefined
       );
+      const commandVerification = actionKind === "bash" ? filterCommandFailureLocations(workspace, analyzeCommandVerification({
+        toolArgs: input, command: argument, output: preview, status: record.status, exitCode: record.exitCode, normalizePath: normalize
+      })) : null;
+      if (commandVerification && !targetFiles.length) {
+        exploration.discoveredFiles = commandFailureSignals(commandVerification);
+      }
       emit({
         id: "tool:" + (id || record.ordinal),
         timestamp: record.timestamp,
@@ -391,6 +426,8 @@ export function createSessionAccumulator(meta: AgentSessionSummary, graph?: Code
         targetFiles,
         primaryFile,
         focusRange,
+        ...(editDiff ? { editDiff } : {}),
+        ...(commandVerification ? { commandVerification } : {}),
         searchHits,
         ...exploration
       });

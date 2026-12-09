@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { CodeGraph, LlmCallTelemetry, TourSession, TourStep } from "@thought-tour/shared";
+import { extractStepEditDiff, type CodeGraph, type LlmCallTelemetry, type TourSession, type TourStep } from "@thought-tour/shared";
 import {
   analyzeTrajectoryDiagnostics,
   answerNarratorQuestion,
@@ -633,5 +633,291 @@ describe("Narrator Grounding Verifier, Self-Repair, Diagnostics & Agentic Chat",
     });
     expect(verification.status).toBe("verified");
     expect(verification.issues).toHaveLength(0);
+  });
+});
+
+const EDIT_OLD_TEXT = 'return run(config["matrix"]);';
+const EDIT_NEW_TEXT = [
+  "if (!config.matrix) {",
+  '  throw new ConfigError("matrix is required");',
+  "}",
+  "return run(config.matrix);"
+].join("\n");
+
+function makeEditStep(index = 0): TourStep {
+  const input = {
+    index,
+    actionKind: "edit" as const,
+    toolName: "Edit",
+    toolArgs: {
+      file_path: "src/config.py",
+      old_string: EDIT_OLD_TEXT,
+      new_string: EDIT_NEW_TEXT
+    },
+    toolOutputPreview: "Updated src/config.py",
+    primaryFile: "src/config.py",
+    targetFiles: ["src/config.py"],
+    focusRange: { startLine: 122, endLine: 122 }
+  };
+  return makeStep(index, {
+    phase: "edit",
+    actionKind: input.actionKind,
+    toolName: input.toolName,
+    toolArgs: input.toolArgs,
+    toolSummary: "Edit src/config.py",
+    toolOutputPreview: input.toolOutputPreview,
+    primaryFile: input.primaryFile,
+    targetFiles: input.targetFiles,
+    focusRange: input.focusRange,
+    editDiff: extractStepEditDiff(input) ?? undefined,
+    narrator: {
+      source: "heuristic",
+      status: "ready",
+      title: "为配置解析补充必填校验",
+      why: "旧实现直接读取 matrix 字段，缺少时会在后续执行中崩溃。",
+      whatFound: "删除了直接取值执行的一行，改为先判断再抛 ConfigError。"
+    }
+  });
+}
+
+function makeFailingBashStep(index = 1): TourStep {
+  return makeStep(index, {
+    phase: "command",
+    actionKind: "bash",
+    toolName: "bash",
+    toolArgs: { command: "pnpm vitest run src/config.test.ts" },
+    toolSummary: "pnpm vitest run src/config.test.ts",
+    toolOutputPreview: ["Tests  2 failed | 5 passed (7)", "FAIL src/config.test.ts", " ❯ src/config.test.ts:42:9"].join("\n"),
+    primaryFile: undefined,
+    targetFiles: [],
+    focusRange: undefined,
+    blastRadiusFiles: [],
+    narrator: {
+      source: "heuristic",
+      status: "ready",
+      title: "运行配置解析回归测试",
+      why: "改动后需要确认旧行为未被破坏。",
+      whatFound: "测试失败，需要复核必填校验的异常类型。"
+    }
+  });
+}
+
+function jsonResponse(message: Record<string, unknown>, usage = { prompt_tokens: 300, completion_tokens: 40 }): Response {
+  return new Response(JSON.stringify({ choices: [{ message }], usage }), { status: 200 });
+}
+
+function lastUserText(body: Record<string, unknown>): string {
+  const messages = (body.messages ?? []) as Array<{ role: string; content: unknown }>;
+  const last = messages[messages.length - 1];
+  return typeof last?.content === "string"
+    ? last.content
+    : ((last?.content ?? []) as Array<{ type: string; text?: string }>).map((p) => p.text ?? "").join("\n");
+}
+
+function toolMessageTexts(body: Record<string, unknown>): string[] {
+  const messages = (body.messages ?? []) as Array<{ role: string; content: unknown }>;
+  return messages
+    .filter((m) => m.role === "tool" || (m as { type?: string }).type === "function_call_output")
+    .map((m) => (typeof m.content === "string" ? m.content : String(m.content ?? "")));
+}
+
+describe("Narrator chat diff & command-verification awareness", () => {
+  it("passes editDiffSummary and commandVerification in the first-turn context and grounds deleted-line citations", async () => {
+    const skill = resolveDissectionSkill(await loadDissectionSkills(), "intent-dissector");
+    const editStep = makeEditStep(0);
+    const bashStep = makeFailingBashStep(1);
+    const steps = [editStep, bashStep];
+
+    const seenBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (_url, init) => {
+        seenBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return jsonResponse({
+          content:
+            "步骤 #1 删除了旧 L122 的取值执行，并在 `src/config.py:122` 处新增 `ConfigError` 提前拦截缺失配置。"
+        });
+      })
+    );
+
+    const reply = await answerNarratorQuestion(
+      {
+        question: "为什么要删这几行？",
+        skill,
+        graph: SAMPLE_GRAPH,
+        allSteps: steps,
+        recentSteps: steps,
+        activeStep: editStep
+      },
+      LLM_CONFIG
+    );
+
+    expect(reply.source).toBe("llm");
+    expect(reply.grounding).toMatchObject({ status: "verified" });
+    expect(reply.grounding?.issues).toHaveLength(0);
+
+    const firstContext = lastUserText(seenBodies[0]);
+    expect(firstContext).toContain('"editDiffSummary"');
+    expect(firstContext).toContain("总计改动");
+    expect(firstContext).toContain("[旧L122]");
+    expect(firstContext).toContain("[新L123]");
+    expect(firstContext).toContain('"diffStats"');
+    expect(firstContext).toContain('"totalDeletions":1');
+    expect(firstContext).toContain('"sessionChangesHint"');
+    expect(firstContext).toContain('"totalEditSteps":1');
+
+    const toolBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async (_url, init) => {
+        toolBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return jsonResponse({
+          content: "步骤 #2 的 `pnpm vitest run src/config.test.ts` 失败，报错位置在 `src/config.test.ts:42`。"
+        });
+      })
+    );
+
+    const bashReply = await answerNarratorQuestion(
+      {
+        question: "测试为什么挂了？",
+        skill,
+        graph: SAMPLE_GRAPH,
+        allSteps: steps,
+        recentSteps: steps,
+        activeStep: bashStep
+      },
+      LLM_CONFIG
+    );
+
+    const bashContext = lastUserText(toolBodies[0]);
+    expect(bashContext).toContain('"commandVerification"');
+    expect(bashContext).toContain('"status":"failed"');
+    expect(bashContext).toContain("src/config.test.ts");
+    expect(bashContext).toContain('"failureLocations"');
+    expect(bashReply.source).toBe("llm");
+    expect(bashReply.grounding?.issues).toHaveLength(0);
+  });
+
+  it("executes get_session_changes overview, single-file diff history, and inspect_step with diff/verification payloads", async () => {
+    const skill = resolveDissectionSkill(await loadDissectionSkills(), "change-impact");
+    const editStep = makeEditStep(0);
+    const bashStep = makeFailingBashStep(1);
+    const steps = [editStep, bashStep];
+
+    const seenBodies: Array<Record<string, unknown>> = [];
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(async (_url, init) => {
+        seenBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return jsonResponse({
+          content: null,
+          tool_calls: [
+            { id: "t1", type: "function", function: { name: "get_session_changes", arguments: "{}" } },
+            {
+              id: "t2",
+              type: "function",
+              function: { name: "get_session_changes", arguments: JSON.stringify({ file: "config.py" }) }
+            },
+            { id: "t3", type: "function", function: { name: "inspect_step", arguments: JSON.stringify({ stepIndex: 0 }) } },
+            { id: "t4", type: "function", function: { name: "inspect_step", arguments: JSON.stringify({ stepIndex: 1 }) } }
+          ]
+        });
+      })
+      .mockImplementationOnce(async (_url, init) => {
+        seenBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return jsonResponse({
+          content: "会话共修改 1 个文件：`src/config.py` 新增 4 行、删除 1 行；同时测试在 `src/config.test.ts:42` 失败。"
+        });
+      });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const traces: string[] = [];
+    const reply = await answerNarratorQuestion(
+      {
+        question: "这次会话一共改了哪些文件？config.py 具体怎么改的？",
+        skill,
+        graph: SAMPLE_GRAPH,
+        allSteps: steps,
+        recentSteps: steps,
+        activeStep: editStep,
+        onToolTrace: (trace) => {
+          if (trace.status !== "running") traces.push(`${trace.toolName}:${trace.summary}`);
+        }
+      },
+      LLM_CONFIG
+    );
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(reply.source).toBe("llm");
+    expect(reply.toolTraces).toHaveLength(4);
+    expect(traces.some((t) => t.startsWith("get_session_changes:Session changes (1 files, +4/-1)"))).toBe(true);
+    expect(traces.some((t) => t.startsWith("get_session_changes:Diff history for src/config.py"))).toBe(true);
+    expect(traces.some((t) => t.startsWith("inspect_step:"))).toBe(true);
+
+    const toolOutputs = toolMessageTexts(seenBodies[1]);
+    expect(toolOutputs).toHaveLength(4);
+
+    const overview = toolOutputs[0];
+    expect(overview).toContain('"totalFiles":1');
+    expect(overview).toContain('"totalEditSteps":1');
+    expect(overview).toContain('"totalAdditions":4');
+    expect(overview).toContain('"totalDeletions":1');
+    expect(overview).toContain('"src/config.py"');
+    expect(overview).toContain('"changeKind":"modify"');
+    expect(overview).toContain('"reasons"');
+    expect(overview).toContain('"stepIndices":[0]');
+
+    const fileHistory = toolOutputs[1];
+    expect(fileHistory).toContain('"filePath":"src/config.py"');
+    expect(fileHistory).toContain('"hunks"');
+    expect(fileHistory).toContain('"stepNumber":1');
+    expect(fileHistory).toContain("[旧L122]");
+    expect(fileHistory.length).toBeLessThanOrEqual(6_500);
+
+    const inspected = toolOutputs[2];
+    expect(inspected).toContain('"editDiffSummary"');
+    expect(inspected).toContain('"diffStats":{"files":1,"totalAdditions":4,"totalDeletions":1}');
+    expect(inspected).toContain("+4 / -1");
+    expect(inspected).not.toContain(EDIT_NEW_TEXT);
+    expect(inspected).toContain("<已省略");
+
+    const inspectedBash = toolOutputs[3];
+    expect(inspectedBash).toContain('"commandVerification"');
+    expect(inspectedBash).toContain('"status":"failed"');
+    expect(inspectedBash).toContain('"failedCount":2');
+    expect(inspectedBash).toContain('"failureLocations"');
+    expect(inspectedBash).toContain("src/config.test.ts");
+    expect(inspectedBash).not.toContain('"editDiffSummary"');
+  });
+
+  it("summarizes editDiff and commandVerification in the heuristic fallback when the LLM is disabled", async () => {
+    const skill = resolveDissectionSkill(await loadDissectionSkills(), "intent-dissector");
+    const editStep = makeEditStep(0);
+    const bashStep = makeFailingBashStep(1);
+    const steps = [editStep, bashStep];
+
+    const editReply = await answerNarratorQuestion(
+      { question: "为什么要删这几行？", skill, allSteps: steps, recentSteps: steps, activeStep: editStep },
+      { ...LLM_CONFIG, enabled: false }
+    );
+
+    expect(editReply.source).toBe("heuristic");
+    expect(editReply.content).toContain("代码改动");
+    expect(editReply.content).toContain("新增 4 行");
+    expect(editReply.content).toContain("删除 1 行");
+    expect(editReply.content).toContain("src/config.py");
+    expect(editReply.content).toContain("删除旧 L122");
+    expect(editReply.content).toContain("新增新 L122");
+
+    const bashReply = await answerNarratorQuestion(
+      { question: "测试为什么挂了？", skill, allSteps: steps, recentSteps: steps, activeStep: bashStep },
+      { ...LLM_CONFIG, enabled: false }
+    );
+
+    expect(bashReply.source).toBe("heuristic");
+    expect(bashReply.content).toContain("命令验证");
+    expect(bashReply.content).toContain("失败");
+    expect(bashReply.content).toContain("2 项失败");
+    expect(bashReply.content).toContain("src/config.test.ts:42");
   });
 });

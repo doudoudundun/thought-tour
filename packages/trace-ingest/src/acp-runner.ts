@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { estimateTokens } from "@thought-tour/code-graph";
+import { analyzeCommandVerification, buildStepEditDiffFromFileEdits, extractStepEditDiff } from "@thought-tour/shared";
 import type {
   AcpPermissionMode,
   AcpTransportKind,
@@ -12,6 +13,7 @@ import type {
   DshModelOption,
   FocusRange,
   LlmCallTelemetry,
+  RawFileTextEdit,
   ReasoningEffort,
   RemoteModelListResponse,
   SearchHit,
@@ -22,7 +24,12 @@ import type {
 import { getAcpAgentSpec, spawnAcpProcess, terminateProcessTree } from "./acp-registry.js";
 import { discoverProviders } from "./dsh-credentials.js";
 import {
+  createDiffFileContentResolver,
+  diffFocusRange,
+  filterCommandFailureLocations,
+  filterRepositoryEditDiff,
   makeStep,
+  normalizeCandidateRepoPath,
   readRepositoryText,
   relativeRepositoryPath,
   RepositoryPathError,
@@ -30,6 +37,7 @@ import {
   type TaskBase,
   type ToolObservation
 } from "./repository-tools.js";
+import { first, parseArgs } from "./session-accumulator.js";
 
 type Data = Record<string, unknown>;
 
@@ -125,7 +133,9 @@ interface TrackedToolCall {
   status?: string;
   rawInput?: Data;
   rawOutput?: unknown;
+  exitCode?: number;
   contentText: string[];
+  diffEdits: RawFileTextEdit[];
   locations: Array<{ path: string; line?: number }>;
   emitted: boolean;
 }
@@ -146,6 +156,15 @@ function redactText(redact: ((text: string) => string) | undefined, text: string
   return redact ? redact(text) : text;
 }
 
+function redactToolArgs(value: unknown, redact: (text: string) => string): unknown {
+  if (typeof value === "string") return redact(value);
+  if (Array.isArray(value)) return value.map((item) => redactToolArgs(item, redact));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactToolArgs(item, redact)]));
+  }
+  return value;
+}
+
 function extractTextContent(value: unknown): string {
   if (typeof value === "string") return value;
   if (Array.isArray(value)) {
@@ -153,6 +172,7 @@ function extractTextContent(value: unknown): string {
       .map((item) => {
         if (typeof item === "string") return item;
         const obj = asObject(item);
+        if (obj.type === "diff") return "";
         if (typeof obj.text === "string") return obj.text;
         if (obj.content) return extractTextContent(obj.content);
         if (obj.output) return extractTextContent(obj.output);
@@ -162,24 +182,30 @@ function extractTextContent(value: unknown): string {
       .join("\n");
   }
   const obj = asObject(value);
+  if (obj.type === "diff") return "";
   if (typeof obj.text === "string") return obj.text;
   if (obj.content !== undefined) return extractTextContent(obj.content);
   if (obj.output !== undefined) return extractTextContent(obj.output);
   return Object.keys(obj).length ? JSON.stringify(obj, null, 2) : "";
 }
 
-function normalizeCandidateRepoPath(rawPath: string, realRepoRoot: string): string | undefined {
-  const cleaned = rawPath.trim().replace(/^file:\/\//i, "").replace(/^["']|["']$/g, "");
-  if (!cleaned || cleaned.includes("\0")) return undefined;
-  const forward = cleaned.replace(/\\/g, "/");
-  try {
-    if (isAbsolute(cleaned) || /^[a-zA-Z]:/.test(cleaned)) {
-      return relativeRepositoryPath(realRepoRoot, resolve(cleaned)).split("\\").join("/");
-    }
-    const resolved = resolve(realRepoRoot, forward.replace(/^\.\//, ""));
-    return relativeRepositoryPath(realRepoRoot, resolved).split("\\").join("/");
-  } catch {
-    return undefined;
+function collectDiffEdits(value: unknown, edits: RawFileTextEdit[]): void {
+  if (Array.isArray(value)) {
+    for (const item of value) collectDiffEdits(item, edits);
+    return;
+  }
+  const block = asObject(value);
+  if (block.type !== "diff") {
+    if (block.content !== undefined) collectDiffEdits(block.content, edits);
+    if (block.output !== undefined) collectDiffEdits(block.output, edits);
+    return;
+  }
+  const filePath = asString(block.path);
+  const oldText = typeof block.oldText === "string" ? block.oldText : undefined;
+  const newText = typeof block.newText === "string" ? block.newText : undefined;
+  if (!filePath || (oldText === undefined && newText === undefined)) return;
+  if (!edits.some((edit) => edit.filePath === filePath && edit.oldText === oldText && edit.newText === newText)) {
+    edits.push({ filePath, oldText, newText });
   }
 }
 
@@ -270,11 +296,15 @@ function classifyToolAction(kind: string | undefined, nameOrTitle: string, hasFi
   const lowerKind = (kind ?? "").toLowerCase();
   const lower = nameOrTitle.toLowerCase();
 
+  if (lowerKind === "execute") return { phase: "command", actionKind: "bash" };
+  if (["edit", "write", "delete", "move"].includes(lowerKind)) {
+    return { phase: "edit", actionKind: lowerKind === "write" || /\b(write|create|create_file)\b/.test(lower) ? "write" : "edit" };
+  }
   if (lowerKind === "think" || /\b(think|plan|reason)\b/.test(lower)) {
     return { phase: "think", actionKind: "thought" };
   }
-  if (lowerKind === "edit" || lowerKind === "delete" || lowerKind === "move" || /\b(edit|patch|write|replace|apply_diff|create_file)\b/.test(lower)) {
-    const isWrite = /\b(write|create)\b/.test(lower);
+  if (/\b(edit|patch|write|replace|apply_diff|create_file)\b/.test(lower)) {
+    const isWrite = /\b(write|create|create_file)\b/.test(lower);
     return { phase: "edit", actionKind: isWrite ? "write" : "edit" };
   }
   if (lowerKind === "read" || /\b(read|view|open|show_file|cat)\b/.test(lower)) {
@@ -286,7 +316,7 @@ function classifyToolAction(kind: string | undefined, nameOrTitle: string, hasFi
   if (lowerKind === "search" || /\b(grep|ripgrep|search|find|symbol|reference|rg)\b/.test(lower)) {
     return { phase: "search", actionKind: "grep" };
   }
-  if (lowerKind === "execute" || /\b(bash|shell|exec|terminal|command|run|powershell|pwsh)\b/.test(lower)) {
+  if (/\b(bash|shell|exec|terminal|command|run|powershell|pwsh)\b/.test(lower)) {
     return { phase: "command", actionKind: "bash" };
   }
   if (hasFiles) {
@@ -307,7 +337,46 @@ function buildToolObservation(
   ].filter(Boolean).join("\n").trim();
   const output = redactText(redact, outputRaw || `${call.status === "failed" ? "Failed" : "Completed"}: ${call.title || call.name}`);
   const collected = collectCandidateFiles(call.locations, call.rawInput, output, realRepoRoot, graph);
-  const { phase, actionKind } = classifyToolAction(call.kind, `${call.name} ${call.title}`, collected.files.length > 0);
+  const { phase, actionKind } = classifyToolAction(
+    call.kind || (call.diffEdits.length ? "edit" : undefined),
+    `${call.name} ${call.title}`,
+    collected.files.length > 0
+  );
+  const normalizePath = (path: string) => normalizeCandidateRepoPath(path, realRepoRoot);
+  let editDiff: ToolObservation["editDiff"];
+  if (actionKind === "edit" || actionKind === "write") {
+    const options = { normalizePath, fileContentResolver: createDiffFileContentResolver(realRepoRoot, redact) };
+    const edits = redact ? call.diffEdits.map((edit) => ({
+      ...edit,
+      oldText: edit.oldText === undefined ? undefined : redact(edit.oldText),
+      newText: edit.newText === undefined ? undefined : redact(edit.newText)
+    })) : call.diffEdits;
+    const toolArgs = redact ? asObject(redactToolArgs(call.rawInput, redact)) : call.rawInput;
+    editDiff = filterRepositoryEditDiff(realRepoRoot, buildStepEditDiffFromFileEdits(edits, options))
+      ?? filterRepositoryEditDiff(realRepoRoot, extractStepEditDiff({
+        actionKind, toolName: call.name, toolArgs, toolOutputPreview: output,
+        primaryFile: collected.files[0], targetFiles: collected.files, focusRange: collected.focusRange
+      }, options)) ?? undefined;
+    if (editDiff) {
+      collected.files = [...new Set([...collected.files, ...editDiff.files.map((file) => file.filePath)])];
+      collected.focusRange ??= diffFocusRange(editDiff);
+    }
+  }
+  const rawCommand = call.rawInput?.command ?? call.rawInput?.CommandLine ?? call.rawInput?.cmd ?? call.rawInput?.script;
+  const command = first(
+    rawCommand,
+    Array.isArray(rawCommand) ? rawCommand.filter((item): item is string => typeof item === "string").join(" ") : undefined,
+    call.title,
+    call.name
+  );
+  const rawOutput = asObject(call.rawOutput);
+  const commandVerification = actionKind === "bash" ? filterCommandFailureLocations(realRepoRoot, analyzeCommandVerification({
+    command: redactText(redact, command),
+    output,
+    status: call.status,
+    exitCode: call.exitCode ?? asNumber(rawOutput.exitCode) ?? asNumber(rawOutput.exit_code),
+    normalizePath
+  })) : null;
   const searchHits = actionKind === "grep"
     ? (collected.searchHits ?? collected.files.map((file) => ({ file, line: collected.focusRange?.startLine })))
     : collected.searchHits;
@@ -319,7 +388,9 @@ function buildToolObservation(
     output: output.slice(0, 8_000),
     files: collected.files,
     focusRange: collected.focusRange,
-    searchHits
+    searchHits,
+    ...(editDiff ? { editDiff } : {}),
+    ...(commandVerification ? { commandVerification } : {})
   };
 }
 
@@ -1186,17 +1257,22 @@ async function runAcpStdioTask(
         name: asString(update.title) || asString(update.kind) || "acp_tool",
         title: asString(update.title) || "ACP Tool",
         contentText: [],
+        diffEdits: [],
         locations: [],
         emitted: false
       };
       if (asString(update.title)) existing.title = asString(update.title);
       if (asString(update.kind)) existing.kind = asString(update.kind);
       if (asString(update.status)) existing.status = asString(update.status);
-      if (update.rawInput && typeof update.rawInput === "object" && !Array.isArray(update.rawInput)) {
-        existing.rawInput = update.rawInput as Data;
+      if (update.rawInput !== undefined) {
+        existing.rawInput = { ...existing.rawInput, ...parseArgs(update.rawInput) };
       }
-      if (update.rawOutput !== undefined) existing.rawOutput = update.rawOutput;
+      if (update.rawOutput !== undefined) {
+        existing.rawOutput = update.rawOutput;
+        collectDiffEdits(update.rawOutput, existing.diffEdits);
+      }
       if (update.content !== undefined) {
+        collectDiffEdits(update.content, existing.diffEdits);
         const text = extractTextContent(update.content);
         if (text) existing.contentText.push(text);
       }
@@ -1512,6 +1588,7 @@ async function runClaudeStreamJsonTask(
             kind: name,
             rawInput: asObject(block.input),
             contentText: [],
+            diffEdits: [],
             locations: [],
             emitted: false
           });
@@ -1532,6 +1609,7 @@ async function runClaudeStreamJsonTask(
             name: "claude_tool",
             title: "Claude Tool",
             contentText: [],
+            diffEdits: [],
             locations: [],
             emitted: false
           };
@@ -1746,7 +1824,9 @@ async function runCodexExecJsonlTask(
           status: item.exit_code === 0 || item.exit_code === undefined ? "completed" : "failed",
           rawInput: cmd ? { command: cmd } : undefined,
           rawOutput: output,
+          exitCode: asNumber(item.exit_code),
           contentText: [output].filter(Boolean),
+          diffEdits: [],
           locations: [],
           emitted: true
         });
@@ -1766,6 +1846,7 @@ async function runCodexExecJsonlTask(
           status: "completed",
           rawOutput: changes,
           contentText: [JSON.stringify(changes, null, 2)],
+          diffEdits: [],
           locations,
           emitted: true
         });
@@ -1782,6 +1863,7 @@ async function runCodexExecJsonlTask(
           rawInput: asObject(item.arguments),
           rawOutput: item.result ?? item.error,
           contentText: [],
+          diffEdits: [],
           locations: [],
           emitted: true
         });

@@ -19,7 +19,7 @@ import {
   loadGraphCache,
   writeGraphCache
 } from "./graph-cache.js";
-import { readGradleIncludedModules, scanRepositoryFiles, type ScannedFile } from "./scanner.js";
+import { isGraphConfigPath, normalizeGraphRefreshPath, readGradleIncludedModules, scanRepositoryFiles, type ScannedFile } from "./scanner.js";
 
 const MODULE_PALETTE = [
   "#38bdf8", // sky
@@ -476,12 +476,42 @@ export async function scanCodeGraph(
   repoRoot: string,
   options: ScanCodeGraphOptions = {}
 ): Promise<CodeGraph> {
+  return scanCodeGraphWithCache(repoRoot, options);
+}
+
+/** Rebuild graph relationships while reusing metadata for unchanged files. */
+export async function refreshRepositoryGraphFiles(
+  previousGraph: CodeGraph,
+  changedRelPaths: readonly string[],
+  options?: { useCache?: boolean }
+): Promise<CodeGraph> {
+  const changedPaths = new Set<string>();
+  for (const path of changedRelPaths) {
+    const normalized = normalizeGraphRefreshPath(path);
+    if (normalized) changedPaths.add(normalized);
+  }
+  if (!changedPaths.size) return previousGraph;
+  if (await realpath(previousGraph.repoRoot) !== previousGraph.repoRoot) return previousGraph;
+
+  const scanOptions = { cache: options?.useCache ?? true };
+  if (changedRelPaths.length > 25 || [...changedPaths].some(isGraphConfigPath)) {
+    return scanCodeGraph(previousGraph.repoRoot, scanOptions);
+  }
+  return scanCodeGraphWithCache(previousGraph.repoRoot, scanOptions, changedPaths);
+}
+
+async function scanCodeGraphWithCache(
+  repoRoot: string,
+  options: ScanCodeGraphOptions,
+  changedPaths?: ReadonlySet<string>
+): Promise<CodeGraph> {
   const startedAt = performance.now();
   const realRoot = await realpath(repoRoot);
   const useCache = options.cache !== false;
   const isDefaultCachePath = !options.cachePath;
   const cachePath = options.cachePath ?? join(realRoot, ".thought-tour", "graph-cache.json");
-  const loadedCache = useCache
+  const canLoadCache = useCache && (!isDefaultCachePath || await realpath(cachePath).catch(() => undefined) === cachePath);
+  const loadedCache = canLoadCache
     ? await loadGraphCache(cachePath, realRoot)
     : { exists: false, entries: {} as Record<string, CachedFileMetadataEntry> };
   const cachedEntries = loadedCache.entries;
@@ -490,6 +520,7 @@ export async function scanCodeGraph(
     maxFiles: options.maxFiles,
     canReuseFile: useCache
       ? (relPath, language, info) => {
+          if (changedPaths?.has(relPath)) return null;
           const cached = cachedEntries[relPath];
           if (
             cached &&
