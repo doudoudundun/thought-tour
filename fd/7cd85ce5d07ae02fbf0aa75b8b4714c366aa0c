@@ -1,0 +1,20 @@
+apps/server/src/session-history.ts
+  s_880669c3441e9e::t_6a4a6d0015a71c 44
+  s_880669c3441e9e::t_a9b96c8481d55d 5,36-37,43,48-56,93,124,236
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.8",
+  "base_commit_sha": "fd7cd85ce5d07ae02fbf0aa75b8b4714c366aa0c",
+  "prompts": {},
+  "sessions": {
+    "s_880669c3441e9e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a259de-45f5-7dc1-b231-30a8516ae096",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "doudoudundun <1103992580@qq.com>"
+    }
+  }
+}
