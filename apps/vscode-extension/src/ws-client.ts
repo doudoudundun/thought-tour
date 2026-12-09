@@ -195,6 +195,7 @@ export function reduceSessionEvent(state: SessionClientState, evt: ServerWsEvent
 export interface DaemonWsCallbacks {
   onStatusChange(connected: boolean): void;
   onEvent(event: ServerWsEvent): void;
+  onWindowClosed?(fallbackWindowId: string): void;
   onConnectError?(error: unknown): void;
 }
 
@@ -260,17 +261,30 @@ export class DaemonWsClient {
         if (this.ws !== socket) return;
         try {
           const parsed = JSON.parse(raw.toString()) as ServerWsEvent;
+          if (parsed.type === "window.closed") {
+            this.manualDisconnect = true;
+            this.callbacks.onWindowClosed?.(parsed.fallbackWindowId || "default");
+            return;
+          }
           this.callbacks.onEvent(parsed);
         } catch {
           // ignore malformed messages
         }
       });
 
-      socket.on("close", () => {
+      socket.on("close", (code) => {
         if (this.ws !== socket) return;
         this.connected = false;
         this.ws = null;
         this.callbacks.onStatusChange(false);
+        if (code === 4100) {
+          const alreadyNotified = this.manualDisconnect;
+          this.manualDisconnect = true;
+          if (!alreadyNotified) {
+            this.callbacks.onWindowClosed?.("default");
+          }
+          return;
+        }
         if (!this.manualDisconnect && !this.disposed) {
           const delayMs = Math.min(8000, 1000 * Math.pow(1.5, this.reconnectAttempt++));
           this.reconnectTimer = setTimeout(() => this.connect(wsUrl), delayMs);

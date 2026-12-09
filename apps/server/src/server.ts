@@ -15,7 +15,9 @@ import {
   buildSessionOtelTrace,
   classifyStepNoise,
   compactTurnPrompt,
+  DEFAULT_WINDOW_ID,
   pruneNoiseSteps,
+  WINDOW_ID_PATTERN,
   type AcpPermissionMode,
   type ActorExecutionOverride,
   type AgentSourceId,
@@ -43,6 +45,13 @@ import {
   type PickDirectoryResult
 } from "./directory-picker.js";
 import { dataObject, InputError, WorkbenchState, type EffectiveAcpEndpoint, type StateOptions } from "./state.js";
+import {
+  normalizePathKey,
+  sessionAlreadyOpenError,
+  WindowManager,
+  type WindowManagerOptions,
+  type WindowSlot
+} from "./window-manager.js";
 
 const DEFAULT_PORT = 4318;
 
@@ -70,7 +79,7 @@ const MIME: Record<string, string> = {
   ".png": "image/png", ".ico": "image/x-icon", ".woff2": "font/woff2", ".wasm": "application/wasm"
 };
 
-export interface ServerOptions extends StateOptions {
+export interface ServerOptions extends WindowManagerOptions {
   port?: number;
   repoRoot?: string;
   webDist?: string;
@@ -80,9 +89,18 @@ export interface ServerOptions extends StateOptions {
 export interface ThoughtTourServer {
   server: Server;
   state: WorkbenchState;
+  windows: WindowManager;
   port: number;
   url: string;
   close(): Promise<void>;
+}
+
+function extractWindowId(req: IncomingMessage, url: URL): string | undefined {
+  const header = req.headers["x-thought-tour-window"] ?? req.headers["x-thoughttour-window"];
+  if (typeof header === "string" && header.trim()) return header.trim();
+  const query = url.searchParams.get("win");
+  if (query && query.trim()) return query.trim();
+  return undefined;
 }
 
 function loopback(hostname: string): boolean {
@@ -565,11 +583,9 @@ async function serveWeb(
 
 export async function startServer(options: ServerOptions = {}): Promise<ThoughtTourServer> {
   const webDistDir = options.webDist ?? resolveDefaultWebDist();
-  const state = await WorkbenchState.create(options);
-  if (options.repoRoot) await state.setGraph(await workspace(options.repoRoot));
-  let workspaceBusy = false;
-  let startingTask = false;
-  let taskTicket = 0;
+  const manager = await WindowManager.create(options);
+  const defaultState = manager.defaultState;
+  if (options.repoRoot) await defaultState.setGraph(await workspace(options.repoRoot));
   let activePickerAbort: AbortController | null = null;
   let closing = false;
 
@@ -579,7 +595,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff"
       });
-      res.end(JSON.stringify(state.safe(payload)));
+      res.end(JSON.stringify(manager.hub.safe(payload)));
     }
     if (!requestAllowed(req)) return json(403, { error: "Only local requests are allowed" });
     if (req.headers.origin) {
@@ -591,12 +607,51 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
     const method = req.method ?? "GET";
     if (method === "OPTIONS" && path.startsWith("/api/")) {
       res.writeHead(204, {
-        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS", "Access-Control-Allow-Headers": "Content-Type"
+        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, X-Thought-Tour-Window, X-ThoughtTour-Window"
       });
       res.end();
       return;
     }
+    if ((method === "GET" || method === "HEAD") && !/^\/(?:api|ws)(?:\/|$)/.test(path)) {
+      if (await serveWeb(path, webDistDir, res, defaultState, method === "HEAD")) return;
+      return json(404, { error: "Not found" });
+    }
     if (method === "GET" && path === "/api/health") return json(200, { ok: true });
+    if (method === "GET" && path === "/api/windows") {
+      return json(200, { windows: manager.listWindows(), maxWindows: manager.maxWindows });
+    }
+    if (method === "POST" && path === "/api/windows") {
+      const hasBody = Number(req.headers["content-length"] ?? 0) > 0 || Boolean(req.headers["transfer-encoding"]);
+      const body = hasBody ? await readJson(req) : {};
+      if (!hasBody) req.resume();
+      const windowId = optionalText(body.windowId, "windowId", 48);
+      const repoRoot = optionalText(body.repoRoot, "repoRoot", 4096);
+      const sessionId = optionalText(body.sessionId, "sessionId", 120);
+      const reuseRepo = optionalBoolean(body.reuseRepo, "reuseRepo");
+      const syncSession = body.sync === undefined ? true : optionalBoolean(body.sync, "sync");
+      if (sessionId && !SESSION_ID.test(sessionId)) throw new InputError("Invalid session ID");
+      const created = await manager.createWindow({
+        windowId,
+        repoRoot,
+        sessionId,
+        reuseRepo,
+        syncSession,
+        scanWorkspace: workspace
+      });
+      return json(200, created);
+    }
+    const windowRoute = /^\/api\/windows\/([^/]+)$/.exec(path);
+    if (windowRoute && method === "DELETE") {
+      let targetId: string;
+      try { targetId = decodeURIComponent(windowRoute[1]); }
+      catch { throw new InputError("Invalid window ID"); }
+      const windows = await manager.closeWindow(targetId);
+      return json(200, { ok: true, windows });
+    }
+
+    const slot: WindowSlot = await manager.resolve(extractWindowId(req, url), { createIfMissing: true });
+    const state = slot.state;
     if (method === "GET" && path === "/api/state") {
       await Promise.all([state.refreshProviders(wantsForceRefresh(url)), state.refreshSkills()]);
       return json(200, state.snapshot());
@@ -762,18 +817,20 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       if (!target) throw new InputError("Saved session not found", 404);
       return json(200, buildSessionOtelTrace(target));
     }
-    const savedSession = /^\/api\/sessions\/([^/]+)(\/load)?$/.exec(req.url?.split("?", 1)[0] ?? "");
+    const savedSession = /^\/api\/sessions\/([^/]+)(\/load)?$/.exec(path);
     if (savedSession && method === "POST" && savedSession[2]) {
-      if (workspaceBusy || startingTask || state.session?.status === "running") throw new InputError("An operation is already running", 409);
-      const hasBody = Number(req.headers["content-length"] ?? 0) > 0 || Boolean(req.headers["transfer-encoding"]);
-      const body = hasBody ? await readJson(req) : {};
-      if (!hasBody) req.resume();
-      const sync = body.sync === undefined ? true : optionalBoolean(body.sync, "sync");
-      workspaceBusy = true;
+      if (slot.workspaceBusy || slot.startingTask || state.session?.status === "running") {
+        throw new InputError("An operation is already running", 409);
+      }
+      slot.workspaceBusy = true;
       try {
+        const hasBody = Number(req.headers["content-length"] ?? 0) > 0 || Boolean(req.headers["transfer-encoding"]);
+        const body = hasBody ? await readJson(req) : {};
+        if (!hasBody) req.resume();
+        const sync = body.sync === undefined ? true : optionalBoolean(body.sync, "sync");
         return json(200, await state.loadSavedSession(savedSession[1], { sync }));
       } finally {
-        workspaceBusy = false;
+        slot.workspaceBusy = false;
       }
     }
     if (savedSession && method === "DELETE" && !savedSession[2]) {
@@ -838,65 +895,139 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       }
     }
     if (method === "POST" && (path === "/api/workspace/scan" || path === "/api/agent/import" || path === "/api/dsh/import")) {
-      if (workspaceBusy || startingTask) throw new InputError("A workspace operation is already in progress", 409);
-      workspaceBusy = true;
-      try {
-        const body = await readJson(req);
-        const isImport = path === "/api/agent/import" || path === "/api/dsh/import";
-        await state.refreshProviders(isImport);
-        if (path === "/api/workspace/scan") {
+      const body = await readJson(req);
+      const isImport = path === "/api/agent/import" || path === "/api/dsh/import";
+      const openInNewWindow = isImport ? Boolean(optionalBoolean(body.openInNewWindow, "openInNewWindow")) : false;
+
+      if (!openInNewWindow && (slot.workspaceBusy || slot.startingTask)) {
+        throw new InputError("A workspace operation is already in progress", 409);
+      }
+
+      if (path === "/api/workspace/scan") {
+        slot.workspaceBusy = true;
+        try {
+          await state.refreshProviders(false);
           const graph = await workspace(requiredText(body.repoRoot, "repoRoot"));
           if (closing) throw new InputError("Server is closing", 503);
           await state.setGraph(graph);
           return json(200, { graph });
+        } finally {
+          slot.workspaceBusy = false;
         }
-        const liveWatch = body.liveWatch === undefined ? true : body.liveWatch;
-        if (typeof liveWatch !== "boolean") throw new InputError("Invalid liveWatch");
-        const forceNew = optionalBoolean(body.forceNew, "forceNew");
-        const override = body.repoRootOverride === undefined || body.repoRootOverride === ""
-          ? undefined : requiredText(body.repoRootOverride, "repoRootOverride");
+      }
+
+      const liveWatch = body.liveWatch === undefined ? true : body.liveWatch;
+      if (typeof liveWatch !== "boolean") throw new InputError("Invalid liveWatch");
+      const forceNew = optionalBoolean(body.forceNew, "forceNew");
+      const override = body.repoRootOverride === undefined || body.repoRootOverride === ""
+        ? undefined : requiredText(body.repoRootOverride, "repoRootOverride");
+
+      // Reserve busy synchronously before any await when importing into the current window.
+      let reservedCurrentSlot = false;
+      if (!openInNewWindow) {
+        slot.workspaceBusy = true;
+        reservedCurrentSlot = true;
+      }
+
+      let targetSlot = slot;
+      let createdFreshWindow = false;
+      let releaseLogClaim: (() => void) | undefined;
+      try {
         const { canonical: logPath, agent } = await agentSessionPath(requiredText(body.logPath, "logPath"), state);
+        const logPathKey = normalizePathKey(logPath);
+
+        // Prevent opening the same external log or its saved session in two different windows simultaneously.
+        // Only explicit forceNew bypasses the single-owner lock; repoRootOverride still respects ownership.
+        if (!forceNew) {
+          const logOwner = manager.findLogPathOwner(logPath, openInNewWindow ? undefined : slot.id);
+          if (logOwner) {
+            throw sessionAlreadyOpenError(logOwner, logOwner.sessionId ?? "");
+          }
+          const savedList = await state.listSavedSessions();
+          const existingSaved = savedList.find(
+            (item) => item.dshLogPath && normalizePathKey(item.dshLogPath) === logPathKey
+          );
+          if (existingSaved?.openInWindowId && (openInNewWindow || existingSaved.openInWindowId !== slot.id)) {
+            const owner = manager.findSessionOwner(existingSaved.id);
+            if (owner) {
+              throw sessionAlreadyOpenError(owner, existingSaved.id);
+            }
+          }
+        }
+
+        if (openInNewWindow) {
+          const created = await manager.createWindow();
+          const resolvedNew = manager.getSlot(created.window.id);
+          if (!resolvedNew) throw new InputError("Failed to create workspace window", 500);
+          targetSlot = resolvedNew;
+          targetSlot.workspaceBusy = true;
+          createdFreshWindow = true;
+        }
+
+        const targetState = targetSlot.state;
+        if (!forceNew) {
+          releaseLogClaim = manager.claimLogPath(logPath, targetSlot.id);
+        }
+        await targetState.refreshProviders(true);
 
         // Reuse existing active or saved session for the same logPath by default,
         // preserving already-narrated steps, pinned notes, and dissection chat history.
         if (!forceNew && !override) {
-          if (state.session?.dshLogPath === logPath) {
-            const syncResult = await state.syncExternalSessionLog(state.session, { startWatch: liveWatch });
-            return json(200, { session: state.session, graph: state.graph, resumed: true, ...syncResult });
+          if (targetState.session?.dshLogPath && normalizePathKey(targetState.session.dshLogPath) === logPathKey) {
+            const syncResult = await targetState.syncExternalSessionLog(targetState.session, { startWatch: liveWatch });
+            return json(200, {
+              session: targetState.session,
+              graph: targetState.graph,
+              resumed: true,
+              windowId: targetSlot.id,
+              window: manager.summarize(targetSlot),
+              windows: manager.listWindows(),
+              ...syncResult
+            });
           }
-          const savedList = await state.listSavedSessions();
-          const existingSaved = savedList.find((item) => item.dshLogPath === logPath);
+          const savedList = await targetState.listSavedSessions();
+          const existingSaved = savedList.find(
+            (item) => item.dshLogPath && normalizePathKey(item.dshLogPath) === logPathKey
+          );
           if (existingSaved) {
-            await state.loadSavedSession(existingSaved.id, { sync: false });
-            const syncResult = state.session
-              ? await state.syncExternalSessionLog(state.session, { startWatch: liveWatch })
+            await targetState.loadSavedSession(existingSaved.id, { sync: false });
+            const syncResult = targetState.session
+              ? await targetState.syncExternalSessionLog(targetState.session, { startWatch: liveWatch })
               : { syncedCount: 0, filteredCount: 0, watching: false };
-            return json(200, { session: state.session, graph: state.graph, resumed: true, ...syncResult });
+            return json(200, {
+              session: targetState.session,
+              graph: targetState.graph,
+              resumed: true,
+              windowId: targetSlot.id,
+              window: manager.summarize(targetSlot),
+              windows: manager.listWindows(),
+              ...syncResult
+            });
           }
         }
 
         const initialGraphHint = override
-          ? (state.graph?.repoRoot === override ? state.graph : undefined)
-          : state.graph;
+          ? (targetState.graph?.repoRoot === override ? targetState.graph : undefined)
+          : targetState.graph;
         let { meta, steps, userPrompts, turns, subagentRuns } = await parseAgentSessionFile(logPath, initialGraphHint, agent)
           .catch(() => { throw new InputError("Could not parse agent session log", 422); });
         const graph = override
-          ? (state.graph?.repoRoot === override ? state.graph : await workspace(override))
+          ? (targetState.graph?.repoRoot === override ? targetState.graph : await workspace(override))
           : meta.cwd && isAbsolute(meta.cwd)
-            ? (state.graph?.repoRoot === meta.cwd ? state.graph : await workspace(meta.cwd).catch(() => null))
+            ? (targetState.graph?.repoRoot === meta.cwd ? targetState.graph : await workspace(meta.cwd).catch(() => null))
             : null;
-        const importGraph = graph ?? (!meta.cwd ? state.graph : null);
+        const importGraph = graph ?? (!meta.cwd ? targetState.graph : null);
         if (importGraph && importGraph !== initialGraphHint && importGraph.repoRoot !== initialGraphHint?.repoRoot) {
           ({ meta, steps, userPrompts, turns, subagentRuns } = await parseAgentSessionFile(logPath, importGraph, agent)
             .catch(() => { throw new InputError("Could not parse agent session log", 422); }));
         }
         if (closing) throw new InputError("Server is closing", 503);
-        await state.setGraph(importGraph);
+        await targetState.setGraph(importGraph);
         const sourceKind = agent === "dsh"
           ? (liveWatch ? "dsh-live" : "dsh-replay")
           : (liveWatch ? "agent-live" : "agent-replay");
         const prunedImport = pruneNoiseSteps(steps);
-        const session = await state.newSession({
+        const session = await targetState.newSession({
           title: meta.title, task: userPrompts[0] || meta.title, repoRoot: importGraph?.repoRoot ?? meta.cwd,
           sourceKind, agentSource: agent, status: liveWatch ? "watching" : "completed",
           actorModel: meta.model, dshLogPath: logPath,
@@ -912,15 +1043,28 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
             : {})
         }, prunedImport.steps, userPrompts);
         if (session.steps.length) {
-          state.syncExternalActorMessages(session, session.steps, turns);
-          state.refreshDossier(session);
+          targetState.syncExternalActorMessages(session, session.steps, turns);
+          targetState.refreshDossier(session);
         }
         if (liveWatch) {
-          state.attachExternalWatcher(session, logPath, agent, importGraph, steps);
+          targetState.attachExternalWatcher(session, logPath, agent, importGraph, steps);
         }
-        return json(200, { session, graph: state.graph });
+        return json(200, {
+          session,
+          graph: targetState.graph,
+          windowId: targetSlot.id,
+          window: manager.summarize(targetSlot),
+          windows: manager.listWindows()
+        });
+      } catch (error) {
+        if (createdFreshWindow) {
+          await manager.closeWindow(targetSlot.id).catch(() => undefined);
+        }
+        throw error;
       } finally {
-        workspaceBusy = false;
+        if (reservedCurrentSlot) slot.workspaceBusy = false;
+        if (createdFreshWindow) targetSlot.workspaceBusy = false;
+        releaseLogClaim?.();
       }
     }
     function startActorBackgroundRun(params: {
@@ -1065,13 +1209,13 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       return json(200, state.safe({ plan }));
     }
     if (method === "POST" && path === "/api/conversations/handoff") {
-      if (workspaceBusy || startingTask || state.session?.status === "running") {
+      if (slot.workspaceBusy || slot.startingTask || state.session?.status === "running") {
         throw new InputError("An operation is already running", 409);
       }
       const graph = state.graph;
       if (!graph) throw new InputError("Select a workspace first", 409);
-      const ticket = ++taskTicket;
-      startingTask = true;
+      const ticket = ++slot.taskTicket;
+      slot.startingTask = true;
       try {
         const body = await readJson(req, 512 * 1024);
         const prompt = requiredText(body.prompt, "prompt", 32_000);
@@ -1114,7 +1258,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
             ? await state.resolveApiOverride(actorOverride)
             : await state.endpoint("actor");
         if (mode === "open-cot-api" && !endpoint) throw new InputError("Configure the actor endpoint first", 409);
-        if (closing || ticket !== taskTicket) throw new InputError("Task start was cancelled", 409);
+        if (closing || ticket !== slot.taskTicket) throw new InputError("Task start was cancelled", 409);
 
         const sourceKind = acpEndpoint ? "acp-agent" : endpoint ? "open-cot-api" : "local-guided";
         const actorModel = acpEndpoint
@@ -1132,13 +1276,13 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         if (actorOverride) {
           state.setSessionActorOverride(session.id, actorOverride);
         }
-        if (closing || ticket !== taskTicket) {
+        if (closing || ticket !== slot.taskTicket) {
           if (!reusableSession) state.setStatus(session, "stopped");
           throw new InputError("Task start was cancelled", 409);
         }
 
         const repoMemoryContext = endpoint || acpEndpoint ? await state.promptRepoMemoryContext(prompt) : "";
-        if (closing || ticket !== taskTicket) throw new InputError("Task start was cancelled", 409);
+        if (closing || ticket !== slot.taskTicket) throw new InputError("Task start was cancelled", 409);
         if (reusableSession) state.startActorTurn(session, prompt, sourceKind, actorModel);
 
         if (summary || recentMessages.length) {
@@ -1184,15 +1328,15 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         });
         return;
       } finally {
-        startingTask = false;
+        slot.startingTask = false;
       }
     }
     if (method === "POST" && (path === "/api/tasks/run" || path === "/api/chat/actor")) {
-      if (workspaceBusy || startingTask || state.session?.status === "running") throw new InputError("An operation is already running", 409);
+      if (slot.workspaceBusy || slot.startingTask || state.session?.status === "running") throw new InputError("An operation is already running", 409);
       const graph = state.graph;
       if (!graph) throw new InputError("Select a workspace first", 409);
-      const ticket = ++taskTicket;
-      startingTask = true;
+      const ticket = ++slot.taskTicket;
+      slot.startingTask = true;
       try {
         const isChat = path === "/api/chat/actor";
         const body = await readJson(req, isChat ? CHAT_BODY_LIMIT : BODY_LIMIT);
@@ -1226,7 +1370,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
             ? await state.resolveApiOverride(pinnedOverride)
             : await state.endpoint("actor");
         if (mode === "open-cot-api" && !endpoint) throw new InputError("Configure the actor endpoint first", 409);
-        if (closing || ticket !== taskTicket) throw new InputError("Task start was cancelled", 409);
+        if (closing || ticket !== slot.taskTicket) throw new InputError("Task start was cancelled", 409);
         const sourceKind = acpEndpoint ? "acp-agent" : endpoint ? "open-cot-api" : "local-guided";
         const actorModel = acpEndpoint
           ? (acpEndpoint.model || `${acpEndpoint.agentId ?? "acp"}:${acpEndpoint.command}`)
@@ -1236,7 +1380,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           task, repoRoot: graph.repoRoot,
           sourceKind, status: "running", actorModel
         });
-        if (closing || ticket !== taskTicket) {
+        if (closing || ticket !== slot.taskTicket) {
           if (!priorSession) state.setStatus(session, "stopped");
           throw new InputError("Task start was cancelled", 409);
         }
@@ -1249,7 +1393,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           }));
         const priorExploredSummary = priorExploration(session);
         const repoMemoryContext = endpoint || acpEndpoint ? await state.promptRepoMemoryContext(task) : "";
-        if (closing || ticket !== taskTicket) throw new InputError("Task start was cancelled", 409);
+        if (closing || ticket !== slot.taskTicket) throw new InputError("Task start was cancelled", 409);
         if (priorSession) state.startActorTurn(session, task, sourceKind, actorModel);
         const turnIndex = state.nextTurnIndex(session);
         const userMessage = state.appendChatMessage(session, {
@@ -1279,15 +1423,15 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         });
         return;
       } finally {
-        startingTask = false;
+        slot.startingTask = false;
       }
     }
     if (method === "POST" && path === "/api/session/fork") {
-      if (workspaceBusy || startingTask || state.session?.status === "running") throw new InputError("An operation is already running", 409);
+      if (slot.workspaceBusy || slot.startingTask || state.session?.status === "running") throw new InputError("An operation is already running", 409);
       const graph = state.graph;
       if (!graph) throw new InputError("Select a workspace first", 409);
-      const ticket = ++taskTicket;
-      startingTask = true;
+      const ticket = ++slot.taskTicket;
+      slot.startingTask = true;
       try {
         const body = await readJson(req);
         const sourceSessionId = optionalText(body.sourceSessionId, "sourceSessionId", 120);
@@ -1318,7 +1462,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         if (mode === "acp-agent" && !baseAcp) throw new InputError("Configure an ACP actor agent first", 409);
         const baseEndpoint = mode === "local-guided" || baseAcp ? null : await state.endpoint("actor");
         if (mode === "open-cot-api" && !baseEndpoint) throw new InputError("Configure the actor endpoint first", 409);
-        if (closing || ticket !== taskTicket) throw new InputError("Task start was cancelled", 409);
+        if (closing || ticket !== slot.taskTicket) throw new InputError("Task start was cancelled", 409);
 
         const effectiveAcp = baseAcp
           ? {
@@ -1361,7 +1505,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           actorModel,
           forkOrigin
         }, prefixSteps);
-        if (closing || ticket !== taskTicket) {
+        if (closing || ticket !== slot.taskTicket) {
           state.setStatus(session, "stopped");
           throw new InputError("Task start was cancelled", 409);
         }
@@ -1390,13 +1534,13 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         });
         return;
       } finally {
-        startingTask = false;
+        slot.startingTask = false;
       }
     }
     if (method === "POST" && path === "/api/session/analyze") {
       const body = await readJson(req);
       await Promise.all([state.refreshProviders(true), state.refreshSkills()]);
-      if (workspaceBusy) throw new InputError("A workspace operation is already in progress", 409);
+      if (slot.workspaceBusy) throw new InputError("A workspace operation is already in progress", 409);
       const skillId = body.skillId === undefined ? undefined : state.validateSkillId(body.skillId);
       const forceLlm = optionalBoolean(body.forceLlm, "forceLlm");
       const session = state.session ?? await state.ensureIdleSession(state.graph?.repoRoot ?? "");
@@ -1461,7 +1605,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
     if (method === "POST" && path === "/api/chat/narrator") {
       const body = await readJson(req, CHAT_BODY_LIMIT);
       await Promise.all([state.refreshProviders(true), state.refreshSkills()]);
-      if (workspaceBusy) throw new InputError("A workspace operation is already in progress", 409);
+      if (slot.workspaceBusy) throw new InputError("A workspace operation is already in progress", 409);
       const rawMessage = optionalText(body.message, "message", 8_000) ?? "";
       const skillId = body.skillId === undefined ? undefined : state.validateSkillId(body.skillId);
       const stepIndex = optionalInteger(body.stepIndex, "stepIndex", -1);
@@ -1557,7 +1701,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       return json(200, { session, userMessage, assistantMessage });
     }
     if (method === "POST" && path === "/api/tasks/stop") {
-      ++taskTicket;
+      ++slot.taskTicket;
       state.stop();
       return json(200, { session: state.session });
     }
@@ -1580,13 +1724,13 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       return json(200, { session, ...result });
     }
     if (method === "POST" && path === "/api/session/clear") {
-      if (workspaceBusy || startingTask) throw new InputError("An operation is already in progress", 409);
-      workspaceBusy = true;
+      if (slot.workspaceBusy || slot.startingTask) throw new InputError("An operation is already in progress", 409);
+      slot.workspaceBusy = true;
       try {
         await state.clearSession();
         return json(200, { ok: true, session: null });
       } finally {
-        workspaceBusy = false;
+        slot.workspaceBusy = false;
       }
     }
     if (method === "POST" && path === "/api/steps/narrate-batch") {
@@ -1655,8 +1799,6 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       await state.narrate(session, index);
       return json(200, { stepIndex: index, narrator: session.steps[index].narrator });
     }
-    if ((method === "GET" || method === "HEAD") && !/^\/(?:api|ws)(?:\/|$)/.test(path)
-      && await serveWeb(path, webDistDir, res, state, method === "HEAD")) return;
     json(404, { error: "Not found" });
   }
 
@@ -1665,33 +1807,58 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       if (res.headersSent) return res.destroy();
       const status = error instanceof InputError ? error.status : 500;
       const message = error instanceof InputError ? error.message : "Internal server error";
+      const payload = error instanceof InputError && error.details
+        ? { error: message, ...error.details }
+        : { error: message };
       res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(JSON.stringify(state.safe({ error: message })));
+      res.end(JSON.stringify(manager.hub.safe(payload)));
     });
   });
   server.requestTimeout = 120_000;
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 16_384 });
   server.on("upgrade", (req, socket, head) => {
-    if (closing || req.url?.split("?")[0] !== "/ws" || !requestAllowed(req)) {
+    let wsUrl: URL;
+    try {
+      wsUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+    } catch {
+      socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    const rawWin = wsUrl.searchParams.get("win")?.trim();
+    const validWin = !rawWin || WINDOW_ID_PATTERN.test(rawWin);
+    if (closing || wsUrl.pathname !== "/ws" || !requestAllowed(req) || !validWin) {
       socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       socket.destroy();
       return;
     }
     wss.handleUpgrade(req, socket, head, (client) => wss.emit("connection", client, req));
   });
-  wss.on("connection", (socket) => {
-    state.clients.set(socket, null);
-    state.send(socket, state.sessionEvent());
-    socket.on("error", () => socket.terminate());
-    socket.on("close", () => {
-      state.clients.delete(socket);
-      state.broadcast({ type: "clients.status", clients: state.clientsStatus });
-    });
-    socket.on("message", (raw, binary) => {
-      if (binary) return;
+  wss.on("connection", (socket, req) => {
+    const wsUrl = new URL(req.url ?? "/ws", "http://127.0.0.1");
+    const winId = wsUrl.searchParams.get("win")?.trim() || DEFAULT_WINDOW_ID;
+
+    if (manager.isRecentlyClosed(winId)) {
+      if (socket.readyState === socket.OPEN) {
+        socket.send(JSON.stringify({
+          type: "window.closed",
+          windowId: winId,
+          fallbackWindowId: DEFAULT_WINDOW_ID
+        }));
+      }
+      socket.close(4100, "Window closed");
+      return;
+    }
+
+    let boundSlot: WindowSlot | undefined = manager.getSlot(winId);
+    let closedEarly = false;
+    const queuedMessages: string[] = [];
+
+    const handleCommand = (slot: WindowSlot, rawText: string) => {
       try {
-        const command = dataObject(JSON.parse(raw.toString()));
+        const command = dataObject(JSON.parse(rawText));
+        const state = slot.state;
         const session = state.session;
         switch (command.type) {
           case "client.hello":
@@ -1723,7 +1890,57 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       } catch {
         // Ignore malformed commands.
       }
+    };
+
+    const attachSlot = (slot: WindowSlot) => {
+      if (closedEarly || closing || socket.readyState !== socket.OPEN) return;
+      boundSlot = slot;
+      slot.lastActivityAt = Date.now();
+      slot.state.clients.set(socket, null);
+      slot.state.send(socket, slot.state.sessionEvent());
+      slot.state.send(socket, { type: "windows.updated", windows: manager.listWindows() });
+      manager.notifyWindowsChanged();
+      while (queuedMessages.length > 0) {
+        const next = queuedMessages.shift();
+        if (next !== undefined) handleCommand(slot, next);
+      }
+    };
+
+    socket.on("error", () => socket.terminate());
+    socket.on("close", () => {
+      closedEarly = true;
+      if (boundSlot) {
+        boundSlot.state.clients.delete(socket);
+        boundSlot.state.broadcast({ type: "clients.status", clients: boundSlot.state.clientsStatus });
+        manager.notifyWindowsChanged();
+      }
     });
+    socket.on("message", (raw, binary) => {
+      if (binary) return;
+      const text = raw.toString();
+      if (boundSlot) {
+        handleCommand(boundSlot, text);
+      } else if (queuedMessages.length < 16) {
+        queuedMessages.push(text);
+      }
+    });
+
+    if (boundSlot) {
+      attachSlot(boundSlot);
+    } else {
+      void manager.resolve(winId, { createIfMissing: true })
+        .then((slot) => attachSlot(slot))
+        .catch(() => {
+          if (socket.readyState === socket.OPEN) {
+            socket.send(JSON.stringify({
+              type: "window.closed",
+              windowId: winId,
+              fallbackWindowId: DEFAULT_WINDOW_ID
+            }));
+          }
+          socket.close(4100, "Window unavailable");
+        });
+    }
   });
 
   try {
@@ -1736,7 +1953,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
     });
   } catch (error) {
     wss.close();
-    await state.close();
+    await manager.closeAll();
     throw error;
   }
   const address = server.address();
@@ -1744,12 +1961,12 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
   const port = address.port;
   let closed: Promise<void> | undefined;
   return {
-    server, state, port, url: "http://127.0.0.1:" + port,
+    server, state: defaultState, windows: manager, port, url: "http://127.0.0.1:" + port,
     close() {
       if (closed) return closed;
       closing = true;
       activePickerAbort?.abort();
-      const persistence = state.close();
+      const persistence = manager.closeAll();
       for (const socket of wss.clients) socket.terminate();
       wss.close();
       const http = new Promise<void>((accept, reject) => server.close((error) => error ? reject(error) : accept()));

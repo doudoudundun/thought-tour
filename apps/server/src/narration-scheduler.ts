@@ -540,6 +540,49 @@ export interface NarrationPumpHost {
   narrateBatch?(indices: number[], signal: AbortSignal): Promise<void>;
 }
 
+export class GlobalNarrationSlotPool {
+  private active = 0;
+  private readonly listeners: Array<() => void> = [];
+  private cursor = 0;
+
+  constructor(readonly limit: number) {}
+
+  tryAcquire(): boolean {
+    if (this.active >= this.limit) return false;
+    this.active += 1;
+    return true;
+  }
+
+  release(preferAfter?: () => void): void {
+    if (this.active <= 0) return;
+    this.active -= 1;
+    const count = this.listeners.length;
+    if (count === 0) return;
+    const preferIdx = preferAfter ? this.listeners.indexOf(preferAfter) : -1;
+    const start = preferIdx >= 0 ? (preferIdx + 1) % count : this.cursor % count;
+    // Rotate listener start index on each release to guarantee round-robin fairness across windows.
+    this.cursor = (start + 1) % count;
+    const ordered = [...this.listeners.slice(start), ...this.listeners.slice(0, start)];
+    for (const listener of ordered) {
+      if (this.active >= this.limit) break;
+      listener();
+    }
+  }
+
+  onAvailable(listener: () => void): () => void {
+    if (!this.listeners.includes(listener)) {
+      this.listeners.push(listener);
+    }
+    return () => {
+      const idx = this.listeners.indexOf(listener);
+      if (idx >= 0) {
+        this.listeners.splice(idx, 1);
+        this.cursor = this.listeners.length > 0 ? this.cursor % this.listeners.length : 0;
+      }
+    };
+  }
+}
+
 /**
  * Coordinates windowed & concurrency-bounded background LLM step narrations,
  * supporting VIP preemption for the step the user just clicked and optional
@@ -551,8 +594,24 @@ export class NarrationScheduler {
   private readonly vipQueue: number[] = [];
   private readonly active = new Set<number>();
   private activeSlots = 0;
+  private lastHost?: NarrationPumpHost;
+  private poolListener?: () => void;
+  private unsubPool?: () => void;
 
-  constructor(private readonly concurrency: number) {}
+  constructor(
+    private readonly concurrency: number,
+    private readonly sharedPool?: GlobalNarrationSlotPool
+  ) {
+    if (sharedPool) {
+      const listener = () => {
+        if (!this.abortController.signal.aborted && this.pending.size && this.lastHost?.isAlive()) {
+          this.pump(this.lastHost);
+        }
+      };
+      this.poolListener = listener;
+      this.unsubPool = sharedPool.onAvailable(listener);
+    }
+  }
 
   get signal(): AbortSignal {
     return this.abortController.signal;
@@ -565,6 +624,13 @@ export class NarrationScheduler {
     this.vipQueue.length = 0;
     this.active.clear();
     this.activeSlots = 0;
+  }
+
+  dispose(): void {
+    this.cancel();
+    this.unsubPool?.();
+    this.unsubPool = undefined;
+    this.lastHost = undefined;
   }
 
   queue(index: number, canQueue: (stepIndex: number) => boolean): boolean {
@@ -608,8 +674,20 @@ export class NarrationScheduler {
   }
 
   pump(host: NarrationPumpHost): void {
+    this.lastHost = host;
     if (!host.isAlive()) return;
     const signal = this.abortController.signal;
+    const acquireSharedSlot = (): (() => void) | null => {
+      if (!this.sharedPool) return () => {};
+      if (!this.sharedPool.tryAcquire()) return null;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        this.sharedPool?.release(this.poolListener);
+      };
+    };
+
     while (this.activeSlots < this.concurrency && this.pending.size) {
       const selected = host.getSelectedIndex();
 
@@ -627,8 +705,16 @@ export class NarrationScheduler {
       }
 
       if (vipIndex !== undefined) {
+        if (!host.canNarrateStep(vipIndex)) {
+          this.pending.delete(vipIndex);
+          continue;
+        }
+        const releasePool = acquireSharedSlot();
+        if (!releasePool) {
+          this.vipQueue.unshift(vipIndex);
+          break;
+        }
         this.pending.delete(vipIndex);
-        if (!host.canNarrateStep(vipIndex)) continue;
         this.active.add(vipIndex);
         this.activeSlots += 1;
         const idx = vipIndex;
@@ -638,6 +724,7 @@ export class NarrationScheduler {
           .finally(() => {
             this.active.delete(idx);
             this.activeSlots = Math.max(0, this.activeSlots - 1);
+            releasePool();
             if (!signal.aborted && host.isAlive()) this.pump(host);
           });
         continue;
@@ -662,6 +749,8 @@ export class NarrationScheduler {
           batch.push(cand);
         }
         if (batch.length >= 2) {
+          const releasePool = acquireSharedSlot();
+          if (!releasePool) break;
           for (const idx of batch) {
             this.pending.delete(idx);
             this.active.add(idx);
@@ -673,6 +762,7 @@ export class NarrationScheduler {
             .finally(() => {
               for (const idx of batch) this.active.delete(idx);
               this.activeSlots = Math.max(0, this.activeSlots - 1);
+              releasePool();
               if (!signal.aborted && host.isAlive()) this.pump(host);
             });
           continue;
@@ -680,8 +770,13 @@ export class NarrationScheduler {
       }
 
       const index = next;
+      if (!host.canNarrateStep(index)) {
+        this.pending.delete(index);
+        continue;
+      }
+      const releasePool = acquireSharedSlot();
+      if (!releasePool) break;
       this.pending.delete(index);
-      if (!host.canNarrateStep(index)) continue;
       this.active.add(index);
       this.activeSlots += 1;
       void host
@@ -690,6 +785,7 @@ export class NarrationScheduler {
         .finally(() => {
           this.active.delete(index);
           this.activeSlots = Math.max(0, this.activeSlots - 1);
+          releasePool();
           if (!signal.aborted && host.isAlive()) this.pump(host);
         });
     }

@@ -1,9 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
 import { realpath } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { isAbsolute, join } from "node:path";
 import { WebSocket } from "ws";
 import {
   computeBlastRadius,
@@ -33,16 +30,11 @@ import {
   AcpSessionPool,
   AgentSessionWatcher,
   createDiffFileContentResolver,
-  defaultAgentHomes,
-  discoverAcpAgents,
-  discoverProviders,
   disposeAcpTextPool,
   fetchRemoteProviderModels,
   filterCommandFailureLocations,
   filterRepositoryEditDiff,
   getAcpAgentSpec,
-  getDefaultDshConfig,
-  getProviderRedactions,
   listWorkspaceFiles,
   normalizeCandidateRepoPath,
   parseAgentSessionFile,
@@ -61,6 +53,7 @@ import {
   auditSessionQuality,
   classifyStepNoise,
   compactTurnPrompt,
+  DEFAULT_WINDOW_ID,
   extractStepEditDiff,
   isInjectedUserPrompt,
   isNoisePath,
@@ -87,6 +80,7 @@ import {
   type ReasoningEffort,
   type RemoteModelListResponse,
   type RepoMemoryEntry,
+  type SavedSessionSummary,
   type ServerWsEvent,
   type SessionDossier,
   type SessionForkOrigin,
@@ -99,25 +93,36 @@ import {
   type TourSourceKind,
   type TourStep,
   type WorkbenchStateResponse,
-  type WorkspaceFilesResponse
+  type WorkspaceFilesResponse,
+  type WorkspaceWindowSummary
 } from "@thought-tour/shared";
 import { ChatStreamBuffer, type ChatDelta } from "./chat-stream.js";
-import {
-  InputError,
-  loadPersistedConfig,
-  summarizeEndpoint,
-  updateConfig,
-  validEndpointUrl,
-  writeConfig
-} from "./config-store.js";
+import { InputError, validEndpointUrl } from "./config-store.js";
 import { buildNarratorInput, NarrationScheduler } from "./narration-scheduler.js";
 import { SecretVault } from "./secrets.js";
 import { compactSubagentRuns, hasSessionContent, SESSION_ID, SessionHistory } from "./session-history.js";
 import { buildSessionNetDiff, buildWorkspaceGitDiff, type SessionNetDiff } from "./session-net-diff.js";
+import {
+  SharedWorkbenchHub,
+  type ConfigResponsePayload,
+  type StateOptions
+} from "./shared-hub.js";
 import { SessionTelemetryTracker } from "./telemetry-store.js";
 import { type ClientRole, WsClientHub } from "./ws-hub.js";
 
 export { dataObject, InputError, validEndpointUrl } from "./config-store.js";
+export type { StateOptions } from "./shared-hub.js";
+
+export interface WorkbenchWindowHooks {
+  listWindows(): WorkspaceWindowSummary[];
+  onSummaryChanged(): void;
+  flushAllSessions(): Promise<void>;
+  findSessionOwner(sessionId: string): WorkspaceWindowSummary | undefined;
+  claimSession(sessionId: string, windowId: string): () => void;
+  assertSessionNotOpenElsewhere(sessionId: string, windowId: string): void;
+  isSessionActiveOrClaimed?(sessionId: string): boolean;
+  getActiveSession(sessionId: string): TourSession | undefined;
+}
 
 type EffectiveEndpoint = import("@thought-tour/shared").ModelEndpointConfig & {
   apiStyle?: DshEndpoint["apiStyle"];
@@ -132,30 +137,10 @@ export interface EffectiveAcpEndpoint {
   permissionMode: AcpPermissionMode;
 }
 
-/** Resolves the built-in skills directory across source/ESM and bundled CJS VSIX builds. */
-function resolveDefaultSkillsDir(): string {
-  if (process.env.THOUGHT_TOUR_SKILLS_DIR) return process.env.THOUGHT_TOUR_SKILLS_DIR;
-  const base = typeof __dirname === "string" ? __dirname : dirname(fileURLToPath(import.meta.url));
-  const bundled = join(base, "../skills");
-  if (existsSync(bundled)) return bundled;
-  return join(base, "../../../skills");
-}
-
-export interface StateOptions {
-  configPath?: string;
-  dshHome?: string;
-  claudeHome?: string;
-  codexHome?: string;
-  geminiHome?: string;
-  skillsDir?: string;
-  sessionsDir?: string;
-  narrationConcurrency?: number;
-}
-
 /**
- * Facade and lifecycle coordinator for the ThoughtTour local daemon.
- * Delegates secret redaction, config persistence, WebSocket delivery, delta buffering,
- * background narration scheduling, and session disk history to focused helpers.
+ * Facade and lifecycle coordinator for a single ThoughtTour workspace window.
+ * Shared daemon state (config persistence, provider cache, secrets, session history,
+ * global LLM narration concurrency cap) is delegated to SharedWorkbenchHub.
  */
 export class WorkbenchState {
   graph: CodeGraph | null = null;
@@ -163,17 +148,10 @@ export class WorkbenchState {
   watcher?: AgentSessionWatcher;
   abort?: AbortController;
   readonly narrator = new NarratorEngine();
-  private readonly secrets = new SecretVault();
-  private readonly wsHub = new WsClientHub(this.secrets);
+  private readonly wsHub: WsClientHub;
   private readonly chatStream: ChatStreamBuffer;
   private readonly narrationScheduler: NarrationScheduler;
-  private readonly sessionHistory: SessionHistory;
   private readonly telemetryTracker = new SessionTelemetryTracker();
-  private configQueue: Promise<unknown> = Promise.resolve();
-  private providersRefreshedAt = -Infinity;
-  private providerRefresh?: Promise<void>;
-  private providers: DshProviderPreset[] = [];
-  private acpAgents: AcpAgentPreset[] = [];
   readonly acpSessionPool = new AcpSessionPool();
   private sessionActorOverride?: { sessionId: string; override: ActorExecutionOverride };
   private skills: DissectionSkill[] = [];
@@ -196,18 +174,49 @@ export class WorkbenchState {
   private importedPrompts: string[] = [];
   private pendingTurnAnchor = false;
   private repoMemories: RepoMemoryEntry[] = [];
+  private readonly unsubConfig: () => void;
 
   private constructor(
-    private readonly configPath: string,
-    readonly agentHomes: AgentHomes,
-    private config: DualModelConfig,
-    private readonly skillsDir: string,
-    sessionsDir: string,
-    narrationConcurrency: number
+    readonly windowId: string,
+    readonly hub: SharedWorkbenchHub,
+    private readonly windowHooks?: WorkbenchWindowHooks
   ) {
-    this.sessionHistory = new SessionHistory(sessionsDir);
-    this.narrationScheduler = new NarrationScheduler(narrationConcurrency);
-    this.chatStream = new ChatStreamBuffer(this.secrets, (event) => this.wsHub.broadcast(event));
+    this.wsHub = new WsClientHub(hub.secrets);
+    this.narrationScheduler = new NarrationScheduler(hub.narrationConcurrency, hub.narrationPool);
+    this.chatStream = new ChatStreamBuffer(hub.secrets, (event) => this.wsHub.broadcast(event));
+    this.unsubConfig = hub.onConfigUpdated((payload) => {
+      this.narrationScheduler.cancel();
+      this.cancelDossier();
+      this.broadcast({ type: "config.updated", ...payload });
+    });
+  }
+
+  private get config(): DualModelConfig {
+    return this.hub.config;
+  }
+
+  private get providers(): DshProviderPreset[] {
+    return this.hub.providers;
+  }
+
+  private get acpAgents(): AcpAgentPreset[] {
+    return this.hub.acpAgents;
+  }
+
+  private get secrets(): SecretVault {
+    return this.hub.secrets;
+  }
+
+  private get sessionHistory(): SessionHistory {
+    return this.hub.sessionHistory;
+  }
+
+  private get skillsDir(): string {
+    return this.hub.skillsDir;
+  }
+
+  get agentHomes(): AgentHomes {
+    return this.hub.agentHomes;
   }
 
   get clients(): Map<WebSocket, ClientRole | null> {
@@ -215,72 +224,32 @@ export class WorkbenchState {
   }
 
   get dshHome(): string | undefined {
-    return this.agentHomes.dshHome;
+    return this.hub.agentHomes.dshHome;
   }
 
   static async create(options: StateOptions = {}): Promise<WorkbenchState> {
-    const envHome = process.env.THOUGHT_TOUR_HOME?.trim();
-    const defaultHome = envHome ? resolve(envHome) : join(homedir(), ".thought-tour");
-    const path = options.configPath ?? join(defaultHome, "config.json");
-    const hasExplicitHomes =
-      options.dshHome !== undefined ||
-      options.claudeHome !== undefined ||
-      options.codexHome !== undefined ||
-      options.geminiHome !== undefined;
-    const agentHomes: AgentHomes = hasExplicitHomes
-      ? {
-          ...(options.dshHome !== undefined ? { dshHome: options.dshHome } : {}),
-          ...(options.claudeHome !== undefined ? { claudeHome: options.claudeHome } : {}),
-          ...(options.codexHome !== undefined ? { codexHome: options.codexHome } : {}),
-          ...(options.geminiHome !== undefined ? { geminiHome: options.geminiHome } : {})
-        }
-      : defaultAgentHomes();
-    const initial = await getDefaultDshConfig(agentHomes);
-    const rawConcurrency = options.narrationConcurrency ?? 3;
-    const concurrency = Number.isFinite(rawConcurrency)
-      ? Math.max(1, Math.min(4, Math.trunc(rawConcurrency)))
-      : 3;
-    const state = new WorkbenchState(
-      path,
-      agentHomes,
-      initial,
-      options.skillsDir ?? resolveDefaultSkillsDir(),
-      options.sessionsDir ?? join(dirname(path), "sessions"),
-      concurrency
-    );
-    await Promise.all([state.refreshProviders(true), state.refreshSkills()]);
-    const config = await loadPersistedConfig(path, initial, state.providers, state.acpAgents);
-    state.config = config;
-    state.secrets.addConfig(config);
+    const hub = await SharedWorkbenchHub.create(options);
+    return WorkbenchState.createWithHub(DEFAULT_WINDOW_ID, hub);
+  }
+
+  static async createWithHub(
+    windowId: string,
+    hub: SharedWorkbenchHub,
+    windowHooks?: WorkbenchWindowHooks
+  ): Promise<WorkbenchState> {
+    const state = new WorkbenchState(windowId, hub, windowHooks);
+    await state.refreshSkills();
     return state;
   }
 
-  readonly redact = (value: string): string => this.secrets.redact(value);
+  readonly redact = (value: string): string => this.hub.redact(value);
 
   safe<T>(value: T): T {
-    return this.secrets.safe(value);
+    return this.hub.safe(value);
   }
 
-  async refreshProviders(force = false): Promise<void> {
-    if (this.providerRefresh) return this.providerRefresh;
-    if (!force && Date.now() - this.providersRefreshedAt < 5_000) return;
-    const result = Promise.all([
-      discoverProviders(this.agentHomes),
-      getProviderRedactions(this.agentHomes),
-      discoverAcpAgents()
-    ])
-      .then(([providers, dshSecrets, acpAgents]) => {
-        this.providers = providers;
-        this.acpAgents = acpAgents;
-        this.secrets.add(dshSecrets);
-        this.secrets.addConfig(this.config);
-        this.providersRefreshedAt = Date.now();
-      })
-      .finally(() => {
-        this.providerRefresh = undefined;
-      });
-    this.providerRefresh = result;
-    return result;
+  refreshProviders(force = false): Promise<void> {
+    return this.hub.refreshProviders(force);
   }
 
   async refreshSkills(): Promise<void> {
@@ -323,30 +292,15 @@ export class WorkbenchState {
     return this.wsHub.status;
   }
 
-  configResponse(): {
-    config: import("@thought-tour/shared").DualModelConfigSummary;
-    dshProviders: DshProviderPreset[];
-    acpAgents: AcpAgentPreset[];
-  } {
-    return {
-      config: {
-        actor: summarizeEndpoint(this.config.actor, this.providers, this.acpAgents),
-        narrator: {
-          ...summarizeEndpoint(this.config.narrator, this.providers, this.acpAgents),
-          enabled: this.config.narrator.enabled,
-          language: this.config.narrator.language,
-          stepReasoningEffort: this.config.narrator.stepReasoningEffort,
-          stepModel: this.config.narrator.stepModel,
-          autoEffortByStep: this.config.narrator.autoEffortByStep
-        }
-      },
-      dshProviders: this.providers,
-      acpAgents: this.acpAgents
-    };
+  configResponse(): ConfigResponsePayload {
+    return this.hub.configResponse();
   }
 
   snapshot(): WorkbenchStateResponse {
+    const windows = this.windowHooks?.listWindows();
     return {
+      windowId: this.windowId,
+      ...(windows ? { windows } : {}),
       graph: this.graph,
       session: this.session,
       ...this.configResponse(),
@@ -378,17 +332,7 @@ export class WorkbenchState {
   }
 
   update(raw: unknown): Promise<void> {
-    const update = this.configQueue.then(async () => {
-      await this.refreshProviders(true);
-      const next = updateConfig(this.config, raw, this.providers, this.acpAgents);
-      await writeConfig(this.configPath, next);
-      this.secrets.addConfig(next);
-      this.config = next;
-      this.narrationScheduler.cancel();
-      this.cancelDossier();
-    });
-    this.configQueue = update.catch(() => undefined);
-    return update;
+    return this.hub.updateConfig(raw);
   }
 
   manualApiKey(role?: "actor" | "narrator"): string {
@@ -569,6 +513,7 @@ export class WorkbenchState {
 
   setClientRole(socket: WebSocket, role: ClientRole): void {
     this.wsHub.setRole(socket, role);
+    this.windowHooks?.onSummaryChanged();
   }
 
   private cancelActor(): void {
@@ -618,16 +563,20 @@ export class WorkbenchState {
     this.sessionSaveTimer.unref();
   }
 
-  private flushSession(): Promise<void> {
+  flushSession(): Promise<void> {
     clearTimeout(this.sessionSaveTimer);
     this.sessionSaveTimer = undefined;
     const session = this.session;
     if (!this.sessionDirty || !session || this.deletedSessionId === session.id) return this.sessionWrite;
     this.sessionDirty = false;
-    const write = this.sessionHistory.save(session.id, this.safe(session)).catch((error) => {
-      if (this.session === session && this.sessionWrite === write) this.sessionDirty = true;
-      throw error;
-    });
+    const write = this.sessionHistory
+      .save(session.id, this.safe(session), {
+        isProtected: (candidateId) => Boolean(this.windowHooks?.isSessionActiveOrClaimed?.(candidateId))
+      })
+      .catch((error) => {
+        if (this.session === session && this.sessionWrite === write) this.sessionDirty = true;
+        throw error;
+      });
     this.sessionWrite = write;
     return write;
   }
@@ -761,12 +710,22 @@ export class WorkbenchState {
       }
       await this.replaceGraph(graph);
       this.broadcast(this.sessionEvent());
+      this.windowHooks?.onSummaryChanged();
     });
   }
 
-  async listSavedSessions(): Promise<import("@thought-tour/shared").SavedSessionSummary[]> {
-    await this.flushSession();
-    return this.sessionHistory.list();
+  async listSavedSessions(): Promise<SavedSessionSummary[]> {
+    if (this.windowHooks) {
+      await this.windowHooks.flushAllSessions();
+    } else {
+      await this.flushSession();
+    }
+    const list = await this.sessionHistory.list();
+    if (!this.windowHooks) return list;
+    return list.map((item) => {
+      const owner = this.windowHooks?.findSessionOwner(item.id);
+      return owner ? { ...item, openInWindowId: owner.id } : item;
+    });
   }
 
   async getSessionNetDiff(): Promise<SessionNetDiff> {
@@ -826,7 +785,11 @@ export class WorkbenchState {
     options: { sync?: boolean } = {}
   ): Promise<{ session: TourSession; graph: CodeGraph | null }> {
     if (!SESSION_ID.test(id)) throw new InputError("Invalid session ID");
-    return this.transition(async () => {
+    const releaseClaim = this.windowHooks?.claimSession(id, this.windowId);
+    let entered = false;
+    const result = this.transition(async () => {
+      entered = true;
+      try {
       const current = this.session?.id === id;
       if (current) await this.flushSession();
       let session = await this.sessionHistory.load(id);
@@ -916,7 +879,9 @@ export class WorkbenchState {
       this.recordSeenRawStepIds(session, session.steps.map((s) => s.id));
       const stepChangesBackfilled = this.backfillStepChanges(session);
       this.syncSessionTurns(session);
+      this.windowHooks?.assertSessionNotOpenElsewhere(id, this.windowId);
       this.session = session;
+      releaseClaim?.();
       this.telemetryTracker.restore(session.telemetry);
       this.deletedSessionId = undefined;
       this.lastDossierStepCount =
@@ -971,18 +936,31 @@ export class WorkbenchState {
         }
       }
       this.broadcast(this.sessionEvent());
+      this.windowHooks?.onSummaryChanged();
       this.queueNarrationWindow(session, Math.max(0, session.activeStepIndex), 5);
       this.pumpNarrations(session);
       if (options.sync !== false && session.dshLogPath) {
         await this.syncExternalSessionLog(session, { startWatch: true }).catch(() => undefined);
       }
       return { session, graph };
+      } catch (error) {
+        releaseClaim?.();
+        throw error;
+      }
     });
+    if (releaseClaim) {
+      void result.catch(() => {
+        if (!entered) releaseClaim();
+      });
+    }
+    return result;
   }
 
   deleteSavedSession(id: string): Promise<void> {
     if (!SESSION_ID.test(id)) throw new InputError("Invalid session ID");
+    this.windowHooks?.assertSessionNotOpenElsewhere(id, this.windowId);
     return this.transition(async () => {
+      this.windowHooks?.assertSessionNotOpenElsewhere(id, this.windowId);
       const current = this.session?.id === id;
       const previous = this.deletedSessionId;
       if (current) {
@@ -1006,7 +984,10 @@ export class WorkbenchState {
 
   async loadSessionSnapshot(id: string): Promise<TourSession | null> {
     if (!SESSION_ID.test(id)) throw new InputError("Invalid session ID");
-    const loaded = this.session?.id === id ? structuredClone(this.session) : await this.sessionHistory.load(id);
+    const live = this.session?.id === id
+      ? this.session
+      : this.windowHooks?.getActiveSession(id);
+    const loaded = live ? structuredClone(live) : await this.sessionHistory.load(id);
     if (!loaded) return null;
     this.backfillStepChanges(loaded);
     return this.safe(loaded);
@@ -1084,6 +1065,7 @@ export class WorkbenchState {
       session.dossier = this.narrator.analyzeSessionInstant(this.dossierInput(session));
     }
     this.broadcast(this.sessionEvent());
+    this.windowHooks?.onSummaryChanged();
     this.queueNarrationWindow(session, Math.max(0, session.activeStepIndex), 5);
     this.pumpNarrations(session);
     return session;
@@ -1422,6 +1404,7 @@ export class WorkbenchState {
       this.deletedSessionId = undefined;
       this.lastDossierStepCount = 0;
       this.broadcast(this.sessionEvent());
+      this.windowHooks?.onSummaryChanged();
     });
   }
 
@@ -1432,6 +1415,7 @@ export class WorkbenchState {
     session.updatedAt = new Date().toISOString();
     this.scheduleSessionSave();
     this.broadcast({ type: "session.status", status, error });
+    this.windowHooks?.onSummaryChanged();
     if (status === "completed" && session.steps.length > 0 && this.graph?.repoRoot === session.repoRoot) {
       void this.distillActiveSessionMemory(session).catch(() => undefined);
     }
@@ -1817,6 +1801,7 @@ export class WorkbenchState {
     if (publish) {
       this.scheduleGraphRefreshForSteps([step]);
       this.broadcast({ type: "step.added", step, activeStepIndex: session.activeStepIndex });
+      this.windowHooks?.onSummaryChanged();
       this.analyzeInstant(session);
       this.queueNarration(session, step.index);
       this.pumpNarrations(session);
@@ -1860,6 +1845,7 @@ export class WorkbenchState {
     }
     session.updatedAt = new Date().toISOString();
     this.scheduleSessionSave();
+    this.windowHooks?.onSummaryChanged();
     this.analyzeInstant(session);
     this.queueNarrationWindow(session, Math.max(0, session.activeStepIndex), 5);
     if (inputs.length <= 5) {
@@ -2229,12 +2215,16 @@ export class WorkbenchState {
     this.broadcast({ type: "step.narrated", stepIndex: index, narrator });
   }
 
-  async close(): Promise<void> {
+  async close(options: { disposeGlobalPools?: boolean } = {}): Promise<void> {
     this.closing = true;
+    this.unsubConfig();
     this.clearGraphRefresh();
     this.cancel();
+    this.narrationScheduler.dispose();
     this.acpSessionPool.disposeAll();
-    disposeAcpTextPool();
+    if (options.disposeGlobalPools !== false) {
+      disposeAcpTextPool();
+    }
     this.sessionActorOverride = undefined;
     await this.sessionTransition;
     await this.graphRefreshRun;

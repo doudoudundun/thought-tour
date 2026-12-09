@@ -12,7 +12,7 @@ import {
   resolveSafeAttachmentPath
 } from "./attachment-utils";
 import { EditorSyncController, repositoryRelative } from "./editor-sync";
-import { LocalServer, localEndpoint } from "./local-server";
+import { LocalServer, localEndpoint, wsUrlWithWindow } from "./local-server";
 import { GuideWebviewProvider } from "./sidebar-webview";
 import {
   WorkbenchPanel,
@@ -33,6 +33,8 @@ import {
 let deactivateExtension: (() => void) | undefined;
 
 export function activate(context: vscode.ExtensionContext): void {
+  let activeWindowId = "default";
+  const currentWsUrl = () => wsUrlWithWindow(localEndpoint(), activeWindowId);
   let disposed = false;
   let clientState: SessionClientState = { session: null };
   let workbenchOperation: Promise<void> = Promise.resolve();
@@ -120,6 +122,11 @@ export function activate(context: vscode.ExtensionContext): void {
       }
       updateUi(reduced.shouldRevealEditor);
     },
+    onWindowClosed: (fallbackWindowId) => {
+      activeWindowId = fallbackWindowId || "default";
+      clientState = { session: null };
+      updateUi(false);
+    },
     onConnectError: (error) => {
       if (error instanceof Error) {
         void vscode.window.showErrorMessage(error.message);
@@ -162,7 +169,7 @@ export function activate(context: vscode.ExtensionContext): void {
         provider.setTabOverride(msg.tab);
         provider.render(wsClient.isConnected, session, workbench.isOpen);
       }
-    } else if (msg.type === "connect") wsClient.connect(localEndpoint().wsUrl, true);
+    } else if (msg.type === "connect") wsClient.connect(currentWsUrl(), true);
     else if (msg.type === "openFile") editorSync.revealStep(getActiveStep());
     else if (msg.type === "inspectFile" && msg.file) void editorSync.revealFile(msg.file, msg.line);
     else if (msg.type === "openTerm") {
@@ -425,13 +432,15 @@ export function activate(context: vscode.ExtensionContext): void {
       .then(async () => {
         if (disposed) return;
         const endpoint = localEndpoint();
-        const root = await vscode.window.withProgress(
+        const attached = await vscode.window.withProgress(
           { location: vscode.ProgressLocation.Notification, title: "ThoughtTour", cancellable: false },
           async (progress) => {
             progress.report({ message: "正在连接本地服务并同步工作区…" });
             return localServer.attach(endpoint, activeRoot);
           }
         );
+        const root = attached.root;
+        activeWindowId = attached.windowId;
         if (disposed) return;
 
         let outbound: WorkbenchInboundMessage | undefined = outboundOverride;
@@ -455,9 +464,9 @@ export function activate(context: vscode.ExtensionContext): void {
         }
 
         if (disposed) return;
-        wsClient.connect(localEndpoint().wsUrl);
+        wsClient.connect(wsUrlWithWindow(endpoint, activeWindowId));
         clientState = { ...clientState, graphRoot: root };
-        workbench.show(endpoint, root, outbound);
+        workbench.show(endpoint, root, outbound, activeWindowId);
       })
       .catch((error: unknown) => {
         if (!disposed) {
@@ -483,8 +492,9 @@ export function activate(context: vscode.ExtensionContext): void {
           }
         );
         if (disposed) return;
+        activeWindowId = result.windowId;
         clientState = { ...clientState, graphRoot: result.root };
-        wsClient.connect(localEndpoint().wsUrl, true);
+        wsClient.connect(wsUrlWithWindow(endpoint, activeWindowId), true);
         void vscode.window.showInformationMessage(
           result.restartedProcess
             ? "ThoughtTour 本地服务已重启并重新连接。"
@@ -520,7 +530,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.window.registerWebviewViewProvider("thoughtTour.guideView", provider, {
       webviewOptions: { retainContextWhenHidden: true }
     }),
-    vscode.commands.registerCommand("thoughtTour.connect", () => wsClient.connect(localEndpoint().wsUrl, true)),
+    vscode.commands.registerCommand("thoughtTour.connect", () => wsClient.connect(currentWsUrl(), true)),
     vscode.commands.registerCommand("thoughtTour.disconnect", () => wsClient.disconnect(true)),
     vscode.commands.registerCommand("thoughtTour.openWorkbench", () => showWorkbench()),
     vscode.commands.registerCommand("thoughtTour.sendToNarrator", (uri?: vscode.Uri, uris?: vscode.Uri[]) =>
@@ -545,7 +555,7 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   updateUi(false);
-  wsClient.connect(localEndpoint().wsUrl);
+  wsClient.connect(currentWsUrl());
 }
 
 export function deactivate(): void {

@@ -505,7 +505,9 @@ describe("server evolution upgrades", () => {
     expect(app.state.session?.filteredNoiseBreakdown?.["history-context"]).toBe(2);
     expect(app.state.session?.turns?.map((t) => t.turnIndex)).toEqual([1, 2]);
     expect(app.state.session?.dossier?.phases.map((p) => p.turnIndex)).toEqual([1, 2]);
-    expect(wsEvents.some((e) => e.type === "step.added" || e.type === "steps.batch")).toBe(true);
+    await vi.waitFor(() =>
+      expect(wsEvents.some((e) => e.type === "step.added" || e.type === "steps.batch")).toBe(true)
+    );
 
     // Clear session (stops watcher), append Turn 3 offline, then reload saved history -> auto-syncs Turn 3 + resumes watching!
     await post("/api/session/clear");

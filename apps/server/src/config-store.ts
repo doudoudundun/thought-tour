@@ -21,7 +21,11 @@ const API_STYLES = new Set<ModelApiStyle>(["openai-completions", "openai-respons
 const PERMISSION_MODES = new Set<AcpPermissionMode>(["read-only", "approve-reads", "yolo"]);
 
 export class InputError extends Error {
-  constructor(message: string, readonly status = 400) {
+  constructor(
+    message: string,
+    readonly status = 400,
+    readonly details?: Record<string, unknown>
+  ) {
     super(message);
   }
 }

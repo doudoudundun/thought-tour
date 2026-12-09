@@ -303,7 +303,11 @@ export class SessionHistory {
     }) ?? false;
   }
 
-  save(id: string, session: TourSession): Promise<void> {
+  save(
+    id: string,
+    session: TourSession,
+    options?: { isProtected?: (sessionId: string) => boolean }
+  ): Promise<void> {
     return this.serialize(async () => {
       if (!SESSION_ID.test(id)) throw new Error("Invalid session ID");
       const root = await this.root(true);
@@ -334,7 +338,9 @@ export class SessionHistory {
       const entries = await readdir(root, { withFileTypes: true });
       const sessionEntries = entries.filter((entry) => entry.isFile() && isSessionFilename(entry.name));
       if (sessionEntries.length > MAX_SESSIONS) {
-        const old = (await this.summaries(root, sessionEntries)).slice(MAX_SESSIONS);
+        const old = (await this.summaries(root, sessionEntries))
+          .slice(MAX_SESSIONS)
+          .filter((item) => item.id !== id && !options?.isProtected?.(item.id));
         const { entries: refreshedIndex } = await this.readIndex(root);
         let removedAny = false;
         for (const oldSession of old) {

@@ -3,10 +3,11 @@ import { realpath, stat } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type { WorkbenchStateResponse } from "@thought-tour/shared";
+import type { CreateWindowResponse, WorkbenchStateResponse } from "@thought-tour/shared";
 import * as vscode from "vscode";
 
 const DEFAULT_SERVER_URL = "ws://127.0.0.1:4318/ws";
+const DEFAULT_WINDOW_ID = "default";
 const START_TIMEOUT_MS = 15_000;
 const MAX_STDERR_TAIL = 600;
 
@@ -35,6 +36,19 @@ export function localEndpoint(): { wsUrl: string; httpBase: string; port: number
 }
 
 export type LocalEndpoint = ReturnType<typeof localEndpoint>;
+
+export function wsUrlWithWindow(endpoint: LocalEndpoint, windowId?: string): string {
+  const clean = windowId?.trim();
+  if (!clean || clean === DEFAULT_WINDOW_ID) return endpoint.wsUrl;
+  const url = new URL(endpoint.wsUrl);
+  url.searchParams.set("win", clean);
+  return url.href;
+}
+
+export interface AttachWorkspaceResult {
+  root: string | undefined;
+  windowId: string;
+}
 
 async function isExistingFile(filePath: string): Promise<boolean> {
   return Boolean((await stat(filePath).catch(() => undefined))?.isFile());
@@ -69,27 +83,43 @@ export class LocalServer implements vscode.Disposable {
 
   constructor(private readonly output?: vscode.OutputChannel) {}
 
-  async attach(endpoint: LocalEndpoint, workspaceRoot: string | undefined): Promise<string | undefined> {
+  async attach(endpoint: LocalEndpoint, workspaceRoot: string | undefined): Promise<AttachWorkspaceResult> {
     const root = workspaceRoot ? await realpath(workspaceRoot).catch(() => workspaceRoot) : undefined;
     if (!(await healthy(endpoint, 500))) {
       await this.start(endpoint, root);
     }
 
+    if (root) {
+      const winRes = await request(endpoint, "/api/windows", 60_000, { repoRoot: root, reuseRepo: true });
+      if (winRes.ok) {
+        const created = (await winRes.json()) as CreateWindowResponse;
+        return {
+          root: created.window.repoRoot ?? root,
+          windowId: created.window.id || DEFAULT_WINDOW_ID
+        };
+      }
+      if (winRes.status !== 404) {
+        const errBody = (await winRes.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || `无法绑定 ThoughtTour 工作区窗口（HTTP ${winRes.status}）。`);
+      }
+    }
+
     const response = await request(endpoint, "/api/state", 15_000);
     if (!response.ok) throw new Error(`无法读取 ThoughtTour 工作区（HTTP ${response.status}）。`);
-    const { graph } = await response.json() as Pick<WorkbenchStateResponse, "graph">;
+    const { graph, windowId } = await response.json() as Pick<WorkbenchStateResponse, "graph" | "windowId">;
     const currentRoot = graph?.repoRoot;
     if (!root || root === currentRoot || (currentRoot && root === await realpath(currentRoot).catch(() => undefined))) {
-      return currentRoot;
+      return { root: currentRoot, windowId: windowId || DEFAULT_WINDOW_ID };
     }
 
     const scan = await request(endpoint, "/api/workspace/scan", 60_000, { repoRoot: root });
     if (!scan.ok) throw new Error(`无法切换 ThoughtTour 工作区（HTTP ${scan.status}）。`);
-    return root;
+    return { root, windowId: DEFAULT_WINDOW_ID };
   }
 
   async restart(endpoint: LocalEndpoint, workspaceRoot: string | undefined): Promise<{
     root: string | undefined;
+    windowId: string;
     restartedProcess: boolean;
   }> {
     const child = this.children.get(endpoint.port);
@@ -109,8 +139,8 @@ export class LocalServer implements vscode.Disposable {
     } else if (await healthy(endpoint, 500)) {
       this.output?.appendLine("[ThoughtTour] 当前端口上的服务并非由 VS Code 扩展启动，将直接重新连接当前工作区。");
     }
-    const root = await this.attach(endpoint, workspaceRoot);
-    return { root, restartedProcess };
+    const attached = await this.attach(endpoint, workspaceRoot);
+    return { root: attached.root, windowId: attached.windowId, restartedProcess };
   }
 
   private async resolveRuntime(root: string | undefined): Promise<ResolvedRuntime | undefined> {

@@ -917,6 +917,31 @@ export interface SavedSessionSummary {
   turnCount?: number;
   subagentCount?: number;
   forkOrigin?: SessionForkOrigin;
+  /** Transient runtime annotation indicating which workspace window currently holds this session open. */
+  openInWindowId?: string;
+}
+
+export const DEFAULT_WINDOW_ID = "default";
+export const WINDOW_ID_PATTERN = /^[a-zA-Z0-9_-]{1,48}$/;
+
+export interface WorkspaceWindowSummary {
+  id: string;
+  repoRoot: string | null;
+  repoName: string | null;
+  sessionId: string | null;
+  sessionTitle: string | null;
+  sessionStatus: TourSessionStatus | null;
+  dshLogPath?: string;
+  stepCount: number;
+  clients: ClientsStatus;
+  updatedAt: string;
+  isDefault?: boolean;
+}
+
+export interface CreateWindowResponse {
+  window: WorkspaceWindowSummary;
+  windows: WorkspaceWindowSummary[];
+  reusedExisting: boolean;
 }
 
 export type ReasoningEffort =
@@ -1061,6 +1086,8 @@ export interface ClientsStatus {
 }
 
 export interface WorkbenchStateResponse {
+  windowId?: string;
+  windows?: WorkspaceWindowSummary[];
   graph: CodeGraph | null;
   session: TourSession | null;
   config: DualModelConfigSummary;
@@ -1229,6 +1256,21 @@ export type ServerWsEvent =
       relPath: string;
       startLine?: number;
       endLine?: number;
+    }
+  | {
+      type: "windows.updated";
+      windows: WorkspaceWindowSummary[];
+    }
+  | {
+      type: "window.closed";
+      windowId: string;
+      fallbackWindowId: string;
+    }
+  | {
+      type: "config.updated";
+      config: DualModelConfigSummary;
+      dshProviders: DshProviderPreset[];
+      acpAgents?: AcpAgentPreset[];
     };
 
 export type ClientWsCommand =

@@ -45,8 +45,9 @@ function themeKind(theme = vscode.window.activeColorTheme): Theme {
     ? "light" : "dark";
 }
 
-function shell(httpBase: string, theme: Theme): string {
+function shell(httpBase: string, theme: Theme, windowId?: string): string {
   const nonce = randomBytes(16).toString("base64");
+  const winQuery = windowId && windowId !== "default" ? `&amp;win=${encodeURIComponent(windowId)}` : "";
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -146,7 +147,7 @@ function shell(httpBase: string, theme: Theme): string {
   observer.observe(document.documentElement, { attributes: true, attributeFilter: ['style', 'class'] });
   observer.observe(document.body, { attributes: true, attributeFilter: ['class'] });
 </script>
-<iframe id="tt-frame" title="ThoughtTour 工作台" src="${httpBase}/?embed=vscode&amp;theme=${theme}"></iframe>
+<iframe id="tt-frame" title="ThoughtTour 工作台" src="${httpBase}/?embed=vscode&amp;theme=${theme}${winQuery}"></iframe>
 </body>
 </html>`;
 }
@@ -154,6 +155,7 @@ function shell(httpBase: string, theme: Theme): string {
 export class WorkbenchPanel implements vscode.Disposable {
   private panel?: vscode.WebviewPanel;
   private endpoint?: string;
+  private windowId?: string;
   private ready = false;
   private pending: WorkbenchInboundMessage[] = [];
   private readonly themeListener: vscode.Disposable;
@@ -173,15 +175,16 @@ export class WorkbenchPanel implements vscode.Disposable {
     return this.panel !== undefined;
   }
 
-  show(endpoint: LocalEndpoint, root: string | undefined, message?: WorkbenchInboundMessage): void {
+  show(endpoint: LocalEndpoint, root: string | undefined, message?: WorkbenchInboundMessage, windowId = "default"): void {
     if (this.panel && this.endpoint !== endpoint.httpBase) this.panel.dispose();
-    const reload = !this.panel || this.workspaceRoot !== root;
+    const reload = !this.panel || this.workspaceRoot !== root || this.windowId !== windowId;
     if (reload) {
       this.ready = false;
       this.pending = [];
     }
     this.workspaceRoot = root;
     this.endpoint = endpoint.httpBase;
+    this.windowId = windowId;
     if (message) this.pending.push(message);
 
     if (!this.panel) {
@@ -197,6 +200,7 @@ export class WorkbenchPanel implements vscode.Disposable {
         if (this.panel !== panel) return;
         this.panel = undefined;
         this.workspaceRoot = undefined;
+        this.windowId = undefined;
         this.ready = false;
         this.pending = [];
         this.onOpenChange?.(false);
@@ -229,7 +233,7 @@ export class WorkbenchPanel implements vscode.Disposable {
       this.panel.reveal(this.panel.viewColumn);
     }
 
-    if (reload) this.panel.webview.html = shell(endpoint.httpBase, themeKind());
+    if (reload) this.panel.webview.html = shell(endpoint.httpBase, themeKind(), windowId);
     else this.flush();
   }
 
