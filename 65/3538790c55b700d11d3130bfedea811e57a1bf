@@ -1,0 +1,50 @@
+packages/trace-ingest/src/zstd.ts
+  s_880669c3441e9e::t_aa75e8ed902e3b 41,45,59,64,79,84
+packages/narrator/src/edit-narration.test.ts
+  s_5d3baba0003b19::t_d9670079a17864 11,19-20,24
+packages/trace-ingest/src/session-accumulator.ts
+  s_880669c3441e9e::t_d7344afdef2f1d 7,15,70-76,144,168-170,175-186,194-195
+packages/trace-ingest/src/agent-sessions.ts
+  s_880669c3441e9e::t_ac1daab16c640a 301,403,590
+  s_880669c3441e9e::t_b61989dbd89007 4-10,16,29-30,35-39,61-62,212,223,225,228-230,245,280,289-300,302-308,321,357,363,369-402,404-422,993
+  s_880669c3441e9e::t_5f073d9405f77a 449,478,547,557,567-589,591-607,618-619,626,632-652
+  s_880669c3441e9e::t_a9ab39ff118165 784-816,877-879,898-899,901-902,988-992
+packages/narrator/src/chat.ts
+  s_5d3baba0003b19::t_1d7a006e6f5586 146-148,152-154,159,163-164,173,179-180,183-185,189-190,203,210,226-233,290,298,595-612,722,724-728,731
+  s_5d3baba0003b19::t_d9670079a17864 758
+packages/trace-ingest/src/agent-sessions.test.ts
+  s_880669c3441e9e::t_96c50af6c06ce5 5,12,17,20,61-209
+packages/trace-ingest/src/dsh.ts
+  s_880669c3441e9e::t_b61989dbd89007 376
+  s_880669c3441e9e::t_ac1daab16c640a 198,260
+  s_880669c3441e9e::t_c130d260738357 345,405-408,486,488,494,505,516-519
+  s_880669c3441e9e::t_df591ef167631c 2,4,16-19,30-36,47-81,83-84,88-90,94-95,97-103,111-114,124-127,133,145-146,160,182-192,196-197,199-209,237-238,242,246-259,261-262,271,277,281-308,313-322,325-339
+packages/trace-ingest/src/subagent-metadata.ts
+  s_880669c3441e9e::t_aa75e8ed902e3b 2-39,41,44-50,52-61
+  s_880669c3441e9e::t_98b7bb8ef73274 40,42
+  s_880669c3441e9e::t_cd4eb4fc736ddc 1,43,51
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.8",
+  "base_commit_sha": "653538790c55b700d11d3130bfedea811e57a1bf",
+  "prompts": {},
+  "sessions": {
+    "s_5d3baba0003b19": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a259de-45f5-7dc1-b231-3090e37bd132",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "doudoudundun <1103992580@qq.com>"
+    },
+    "s_880669c3441e9e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a259de-45f5-7dc1-b231-30a8516ae096",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "doudoudundun <1103992580@qq.com>"
+    }
+  }
+}
