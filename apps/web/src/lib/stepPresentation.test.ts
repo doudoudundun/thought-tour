@@ -12,6 +12,7 @@ import {
   extractStepEvidence,
   extractStepPitfalls,
   findAllMatchesInLines,
+  findAllSelectionOccurrencesInLines,
   findHighlightIntervals,
   findSelectionOccurrenceIntervals,
   formatScannablePoints,
@@ -1790,6 +1791,38 @@ describe("stepPresentation", () => {
     expect(
       findSelectionOccurrenceIntervals(line93, 93, cmdQuery, [{ start: 4, end: 13 }])
     ).toEqual([]);
+
+    // End-of-line drag with trailing newline still resolves cleanly to single-line variable query
+    const line124 = "        self.cfg = cfg";
+    const eolCfg = buildSelectionOccurrenceQuery("cfg\n", line124, 124, 19, 22);
+    expect(eolCfg).toEqual({
+      term: "cfg",
+      wholeWord: true,
+      sourceLine: 124,
+      sourceStart: 19,
+      sourceEnd: 22
+    });
+    // When native selection collapsed after virtualized scroll, excludeSource=false highlights origin too
+    expect(findSelectionOccurrenceIntervals(line124, 124, eolCfg, [], false)).toEqual([
+      { start: 13, end: 16 },
+      { start: 19, end: 22 }
+    ]);
+
+    // Full-file selection occurrence scan respects whole-word and case sensitivity
+    const fullScan = findAllSelectionOccurrencesInLines(
+      [
+        "def __init__(self, cfg, batch_cfg):",
+        "    self.cfg = cfg",
+        "    CFG = cfg['scenario']"
+      ],
+      eolCfg
+    );
+    expect(fullScan.matches).toEqual([
+      { line: 1, start: 19, end: 22 },
+      { line: 2, start: 9, end: 12 },
+      { line: 2, start: 15, end: 18 },
+      { line: 3, start: 10, end: 13 }
+    ]);
   });
 
   it("finds full-file Ctrl+F matches with case-sensitivity, whole-word, and max-match cap", () => {

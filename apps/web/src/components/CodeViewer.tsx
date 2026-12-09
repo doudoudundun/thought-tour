@@ -26,6 +26,7 @@ import {
   buildSelectionOccurrenceQuery,
   extractCodeBridgeBookmarks,
   findAllMatchesInLines,
+  findAllSelectionOccurrencesInLines,
   findHighlightIntervals,
   findSelectionOccurrenceIntervals,
   getStepFileSearchContext,
@@ -36,7 +37,13 @@ import {
 } from "../lib/stepPresentation.js";
 import { tokenizeDocumentCached } from "../lib/syntaxHighlight.js";
 import { findMatchesInDiff, type DiffLayout } from "../lib/diffPresentation.js";
-import { ChangeKindTag, DiffCounts, DiffLayoutToggle, UnifiedDiff } from "./UnifiedDiff.js";
+import {
+  ChangeKindTag,
+  DiffCounts,
+  DiffLayoutToggle,
+  UnifiedDiff,
+  type DiffSelectionBoxRect
+} from "./UnifiedDiff.js";
 
 export type FileDiscoveryState = ExplorationNodeKind | "active";
 
@@ -145,10 +152,181 @@ function resolveDiffSelection(pane: HTMLElement, range: Range) {
   };
 }
 
-interface SelectionBoxRect {
-  left: number;
-  width: number;
+interface ActiveSelectionOccurrence extends SelectionOccurrenceQuery {
+  sourceDiffKey?: string;
 }
+
+function isSameSelectionOccurrence(
+  a: ActiveSelectionOccurrence | null,
+  b: ActiveSelectionOccurrence | null
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.term === b.term &&
+    a.wholeWord === b.wholeWord &&
+    a.sourceLine === b.sourceLine &&
+    a.sourceStart === b.sourceStart &&
+    a.sourceEnd === b.sourceEnd &&
+    a.sourceDiffKey === b.sourceDiffKey
+  );
+}
+
+function resolveEndpointLine(
+  pane: HTMLElement,
+  node: Node,
+  offset: number,
+  isEnd: boolean
+): number | null {
+  const direct = findLineNumber(node);
+  if (direct) return direct;
+  if (node === pane && pane.childNodes.length > 0) {
+    const idx = isEnd ? Math.max(0, offset - 1) : Math.min(pane.childNodes.length - 1, offset);
+    return findLineNumber(pane.childNodes[idx] ?? null);
+  }
+  return null;
+}
+
+function resolveOffsetInSource(
+  containerEl: HTMLElement,
+  sourceEl: HTMLElement,
+  node: Node,
+  offset: number
+): number {
+  const textLen = (sourceEl.textContent ?? "").length;
+  if (sourceEl.contains(node)) {
+    return getTextOffsetInElement(sourceEl, node, offset) ?? 0;
+  }
+  if (node === containerEl) {
+    const srcIndex = Array.prototype.indexOf.call(containerEl.childNodes, sourceEl);
+    return offset <= srcIndex ? 0 : textLen;
+  }
+  const rel = sourceEl.compareDocumentPosition(node);
+  if (rel & Node.DOCUMENT_POSITION_PRECEDING) return 0;
+  if (rel & Node.DOCUMENT_POSITION_FOLLOWING) return textLen;
+  return 0;
+}
+
+function resolveSourceSelection(pane: HTMLElement, range: Range): {
+  lineA: number | null;
+  lineB: number | null;
+  occurrence: ActiveSelectionOccurrence | null;
+  sourceEl: HTMLElement | null;
+  selectedText?: string;
+} {
+  const lineA = resolveEndpointLine(pane, range.startContainer, range.startOffset, false);
+  const lineB = resolveEndpointLine(pane, range.endContainer, range.endOffset, true);
+  if (!lineA || !lineB) {
+    return { lineA, lineB, occurrence: null, sourceEl: null };
+  }
+  const startLine = Math.min(lineA, lineB);
+  const endLine = Math.max(lineA, lineB);
+
+  const buildSingleLine = (
+    ln: number,
+    endAtLineEnd: boolean
+  ): {
+    lineA: number;
+    lineB: number;
+    occurrence: ActiveSelectionOccurrence | null;
+    sourceEl: HTMLElement | null;
+    selectedText?: string;
+  } => {
+    const lineEl = pane.querySelector<HTMLElement>(`[data-line="${ln}"]`);
+    const sourceEl = lineEl?.querySelector<HTMLElement>(".code-src") ?? null;
+    if (!lineEl || !sourceEl) {
+      return { lineA: ln, lineB: ln, occurrence: null, sourceEl: null };
+    }
+    const lineText = sourceEl.textContent ?? "";
+    const start = resolveOffsetInSource(lineEl, sourceEl, range.startContainer, range.startOffset);
+    const end = endAtLineEnd
+      ? lineText.length
+      : resolveOffsetInSource(lineEl, sourceEl, range.endContainer, range.endOffset);
+    if (end <= start) {
+      return { lineA: ln, lineB: ln, occurrence: null, sourceEl };
+    }
+    const slice = lineText.slice(start, end);
+    const occurrence = buildSelectionOccurrenceQuery(slice, lineText, ln, start, end);
+    return {
+      lineA: ln,
+      lineB: ln,
+      occurrence,
+      sourceEl,
+      selectedText: slice.trim()
+    };
+  };
+
+  if (startLine === endLine) {
+    return buildSingleLine(startLine, false);
+  }
+
+  // Handle dragging past the end of lineA so Chromium lands on offset 0 (or gutter) of lineA + 1.
+  if (endLine === startLine + 1) {
+    const nextLineEl = pane.querySelector<HTMLElement>(`[data-line="${endLine}"]`);
+    const nextSourceEl = nextLineEl?.querySelector<HTMLElement>(".code-src") ?? null;
+    if (
+      nextLineEl &&
+      nextSourceEl &&
+      resolveOffsetInSource(nextLineEl, nextSourceEl, range.endContainer, range.endOffset) === 0
+    ) {
+      return buildSingleLine(startLine, true);
+    }
+  }
+
+  return { lineA: startLine, lineB: endLine, occurrence: null, sourceEl: null };
+}
+
+function findDiffCell(node: Node | null): HTMLElement | null {
+  let current: Node | null = node;
+  while (current) {
+    if (current instanceof HTMLElement && current.dataset.diffLine) {
+      return current;
+    }
+    current = current.parentNode;
+  }
+  return null;
+}
+
+function resolveDiffSelectionOccurrence(
+  pane: HTMLElement,
+  range: Range
+): ActiveSelectionOccurrence | null {
+  const cellA = findDiffCell(range.startContainer);
+  const cellB = findDiffCell(range.endContainer);
+  if (!cellA || !pane.contains(cellA)) return null;
+
+  const codeA = cellA.querySelector<HTMLElement>(".code-diff-text");
+  if (!codeA) return null;
+  const lineText = codeA.textContent ?? "";
+  let endAtLineEnd = false;
+  if (cellB !== cellA) {
+    if (!cellB || !pane.contains(cellB)) return null;
+    const codeB = cellB.querySelector<HTMLElement>(".code-diff-text");
+    if (!codeB) return null;
+    if (resolveOffsetInSource(cellB, codeB, range.endContainer, range.endOffset) !== 0) {
+      return null;
+    }
+    endAtLineEnd = true;
+  }
+
+  const start = resolveOffsetInSource(cellA, codeA, range.startContainer, range.startOffset);
+  const end = endAtLineEnd
+    ? lineText.length
+    : resolveOffsetInSource(cellA, codeA, range.endContainer, range.endOffset);
+  if (end <= start) return null;
+
+  const diffLineNum = Number(cellA.dataset.diffLine);
+  if (!Number.isSafeInteger(diffLineNum)) return null;
+  const slice = lineText.slice(start, end);
+  const base = buildSelectionOccurrenceQuery(slice, lineText, diffLineNum, start, end);
+  if (!base) return null;
+  return {
+    ...base,
+    sourceDiffKey: `${cellA.dataset.diffLine}:${cellA.dataset.diffSide ?? "unified"}`
+  };
+}
+
+interface SelectionBoxRect extends DiffSelectionBoxRect {}
 
 interface FindBoxRect extends SelectionBoxRect {
   active: boolean;
@@ -157,7 +335,8 @@ interface FindBoxRect extends SelectionBoxRect {
 function measureTextIntervals(
   srcEl: HTMLElement,
   lineEl: HTMLElement,
-  intervals: readonly HighlightInterval[]
+  intervals: readonly HighlightInterval[],
+  includeVertical = false
 ): SelectionBoxRect[] {
   if (!intervals.length) return [];
   const walker = document.createTreeWalker(srcEl, NodeFilter.SHOW_TEXT);
@@ -177,6 +356,7 @@ function measureTextIntervals(
 
   const lineRect = lineEl.getBoundingClientRect();
   const originLeft = lineRect.left + lineEl.clientLeft;
+  const originTop = lineRect.top + lineEl.clientTop;
   const boxes: SelectionBoxRect[] = [];
   const range = document.createRange();
 
@@ -200,11 +380,40 @@ function measureTextIntervals(
     try {
       range.setStart(startEntry.node, startOff);
       range.setEnd(endEntry.node, endOff);
+      // Merge rects on the same visual row so multi-token spans (e.g. `self.cfg`) render as one clean box.
+      const rows: Array<{
+        minLeft: number;
+        maxRight: number;
+        minTop: number;
+        maxBottom: number;
+      }> = [];
       for (const rect of range.getClientRects()) {
         if (rect.width <= 0) continue;
+        const existing = rows.find((row) => Math.abs(rect.top - row.minTop) <= 3);
+        if (existing) {
+          existing.minLeft = Math.min(existing.minLeft, rect.left);
+          existing.maxRight = Math.max(existing.maxRight, rect.right);
+          existing.minTop = Math.min(existing.minTop, rect.top);
+          existing.maxBottom = Math.max(existing.maxBottom, rect.bottom);
+        } else {
+          rows.push({
+            minLeft: rect.left,
+            maxRight: rect.right,
+            minTop: rect.top,
+            maxBottom: rect.bottom
+          });
+        }
+      }
+      for (const row of rows) {
         boxes.push({
-          left: Math.max(0, rect.left - originLeft - 1.5),
-          width: rect.width + 3
+          left: Math.max(0, row.minLeft - originLeft - 1.5),
+          width: row.maxRight - row.minLeft + 3,
+          ...(includeVertical
+            ? {
+                top: Math.max(0, row.minTop - originTop - 1),
+                height: Math.max(16, row.maxBottom - row.minTop + 2)
+              }
+            : {})
         });
       }
     } catch {
@@ -263,12 +472,18 @@ export function CodeViewer({
     top: number;
     left: number;
   } | null>(null);
-  const [selectionOccurrence, setSelectionOccurrence] = useState<SelectionOccurrenceQuery | null>(
+  const [selectionOccurrence, setSelectionOccurrence] = useState<ActiveSelectionOccurrence | null>(
     null
   );
+  const [selectionNativeActive, setSelectionNativeActive] = useState(false);
+  const [activeOccIndex, setActiveOccIndex] = useState(-1);
   const [selectionBoxesByLine, setSelectionBoxesByLine] = useState<
     Map<number, SelectionBoxRect[]>
   >(() => new Map());
+  const [diffSelectionBoxesByCell, setDiffSelectionBoxesByCell] = useState<
+    Map<string, SelectionBoxRect[]>
+  >(() => new Map());
+  const [layoutMeasureTick, setLayoutMeasureTick] = useState(0);
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [findMatchCase, setFindMatchCase] = useState(false);
@@ -292,6 +507,13 @@ export function CodeViewer({
   const diffReader = useRef<HTMLDivElement>(null);
   const anchor = useRef<HTMLDivElement>(null);
   const lastScrolledFile = useRef<FileContentResponse | null>(null);
+  const selectionOccurrenceRef = useRef<ActiveSelectionOccurrence | null>(null);
+  const isPointerSelectingRef = useRef(false);
+  const explicitClearPendingRef = useRef(false);
+  const pinnedOccurrenceByStepRef = useRef(false);
+  const occurrenceScrollPendingRef = useRef(false);
+  const visibleRangeRef = useRef({ start: 0, end: 0, isVirtualized: false });
+  selectionOccurrenceRef.current = selectionOccurrence;
 
   const stepEditDiff = useMemo(() => activeStep ? extractStepEditDiff(activeStep) : null, [activeStep]);
   const isEditStep = activeStep?.actionKind === "edit" || activeStep?.actionKind === "write";
@@ -671,18 +893,37 @@ export function CodeViewer({
   useEffect(() => {
     setSelectionPrompt(null);
     setSelectionOccurrence(null);
+    setSelectionNativeActive(false);
+    setActiveOccIndex(-1);
+    pinnedOccurrenceByStepRef.current = false;
+    explicitClearPendingRef.current = false;
   }, [displayedFile, activeStep?.id, showDiff, diffLayout]);
 
   useEffect(() => {
-    const pane = reader.current;
+    const pane = showDiff ? diffReader.current : reader.current;
     if (!pane) return;
-    setScrollState({ scrollTop: pane.scrollTop, height: pane.clientHeight || 600 });
-    const observer = new ResizeObserver(() => {
+    if (!showDiff) {
       setScrollState({ scrollTop: pane.scrollTop, height: pane.clientHeight || 600 });
+    }
+    const observer = new ResizeObserver(() => {
+      if (!showDiff) {
+        setScrollState({ scrollTop: pane.scrollTop, height: pane.clientHeight || 600 });
+      }
+      setLayoutMeasureTick((t) => t + 1);
     });
     observer.observe(pane);
     return () => observer.disconnect();
-  }, [fileContent, showDiff, tokenizedLines.length]);
+  }, [fileContent, showDiff, tokenizedLines.length, diffLayout, activeFileDiff]);
+
+  useEffect(() => {
+    let active = true;
+    document.fonts?.ready?.then(() => {
+      if (active) setLayoutMeasureTick((t) => t + 1);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!fileContent || !reader.current) return;
@@ -754,68 +995,89 @@ export function CodeViewer({
     showDiff
   ]);
 
-  useEffect(() => {
-    if (!selectionPrompt && !selectionOccurrence) return;
-    function onDocSelectionChange() {
-      const sel = window.getSelection();
-      if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !sel.toString().trim()) {
+  visibleRangeRef.current = {
+    start: visibleStart,
+    end: visibleEnd,
+    isVirtualized
+  };
+
+  const syncSelectionOccurrenceFromDom = useCallback(() => {
+    const pane = showDiff ? diffReader.current : reader.current;
+    if (!displayedFile || !pane) return;
+    const sel = window.getSelection();
+    const range = sel && !sel.isCollapsed && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+    if (!range || !pane.contains(range.startContainer) || !pane.contains(range.endContainer)) {
+      const current = selectionOccurrenceRef.current;
+      const vr = visibleRangeRef.current;
+      const unmountedByScroll =
+        !showDiff &&
+        current !== null &&
+        vr.isVirtualized &&
+        (current.sourceLine < vr.start + 1 || current.sourceLine > vr.end);
+      const keepPinned =
+        current !== null &&
+        !explicitClearPendingRef.current &&
+        (pinnedOccurrenceByStepRef.current || (unmountedByScroll && (!sel || sel.isCollapsed)));
+      if (keepPinned) {
+        setSelectionNativeActive(false);
         setSelectionPrompt(null);
-        setSelectionOccurrence(null);
         return;
       }
-      const range = sel.getRangeAt(0);
-      const pane = showDiff ? diffReader.current : reader.current;
-      if (
-        !pane?.contains(range.startContainer) ||
-        !pane.contains(range.endContainer)
-      ) {
-        setSelectionPrompt(null);
-        setSelectionOccurrence(null);
-      }
+      pinnedOccurrenceByStepRef.current = false;
+      explicitClearPendingRef.current = false;
+      setSelectionNativeActive(false);
+      setSelectionPrompt(null);
+      setSelectionOccurrence((prev) => (prev === null ? prev : null));
+      return;
     }
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") {
-        setSelectionPrompt(null);
-        setSelectionOccurrence(null);
-      }
-    }
-    document.addEventListener("selectionchange", onDocSelectionChange);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("selectionchange", onDocSelectionChange);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [selectionOccurrence, selectionPrompt, showDiff]);
+
+    explicitClearPendingRef.current = false;
+    pinnedOccurrenceByStepRef.current = false;
+    const nextOccurrence = showDiff
+      ? resolveDiffSelectionOccurrence(pane, range)
+      : resolveSourceSelection(pane, range).occurrence;
+    setSelectionNativeActive(Boolean(nextOccurrence));
+    setSelectionOccurrence((prev) =>
+      isSameSelectionOccurrence(prev, nextOccurrence) ? prev : nextOccurrence
+    );
+  }, [displayedFile, showDiff]);
 
   const inspectSelection = useCallback(() => {
     const pane = showDiff ? diffReader.current : reader.current;
     if (!displayedFile || !pane || !viewerRef.current) return;
+    syncSelectionOccurrenceFromDom();
+
     const sel = window.getSelection();
     const range = sel && !sel.isCollapsed && sel.rangeCount ? sel.getRangeAt(0) : null;
     const rawSelectedText = sel?.toString() ?? "";
-    if (!range || !rawSelectedText.trim() ||
-      !pane.contains(range.startContainer) || !pane.contains(range.endContainer)) {
+    if (
+      !range ||
+      !rawSelectedText.trim() ||
+      !pane.contains(range.startContainer) ||
+      !pane.contains(range.endContainer)
+    ) {
       setSelectionPrompt(null);
-      setSelectionOccurrence(null);
       return;
     }
 
-    let occurrence: SelectionOccurrenceQuery | null = null;
-    const lineA = showDiff ? null : findLineNumber(range.startContainer);
-    const lineB = showDiff ? null : findLineNumber(range.endContainer);
-    if (lineA && lineA === lineB) {
-      const source = pane.querySelector<HTMLElement>(`[data-line="${lineA}"] .code-src`);
-      const start = source && getTextOffsetInElement(source, range.startContainer, range.startOffset);
-      const end = source && getTextOffsetInElement(source, range.endContainer, range.endOffset);
-      if (source && start !== null && end !== null) {
-        occurrence = buildSelectionOccurrenceQuery(rawSelectedText, source.textContent ?? "", lineA, start, end);
+    let sourceEl: HTMLElement | null = null;
+    let selected: { startLine: number; endLine: number; selectedText: string } | null = null;
+    if (showDiff) {
+      selected = resolveDiffSelection(pane, range);
+    } else {
+      const resolved = resolveSourceSelection(pane, range);
+      sourceEl = resolved.sourceEl;
+      if (resolved.lineA && resolved.lineB) {
+        const text = resolved.selectedText || rawSelectedText.trim();
+        if (text) {
+          selected = {
+            startLine: resolved.lineA,
+            endLine: resolved.lineB,
+            selectedText: text
+          };
+        }
       }
     }
-    setSelectionOccurrence(occurrence);
-
-    const selected = showDiff
-      ? resolveDiffSelection(pane, range)
-      : lineA && lineB ? { startLine: lineA, endLine: lineB, selectedText: rawSelectedText.trim() } : null;
 
     if (!selected || (!onAskSelection && !onSendToNarrator)) {
       setSelectionPrompt(null);
@@ -823,15 +1085,195 @@ export function CodeViewer({
     }
     const rect = range.getBoundingClientRect();
     const hostRect = viewerRef.current.getBoundingClientRect();
+    const pillWidth = onAskSelection && onSendToNarrator ? 226 : 122;
+
+    // For single-line source selections, prefer placing the action pill inline to the right
+    // of the line when empty horizontal space exists so adjacent occurrences above stay visible.
+    let left: number;
+    let top: number;
+    if (!showDiff && selected.startLine === selected.endLine && sourceEl) {
+      const srcRect = sourceEl.getBoundingClientRect();
+      const inlineLeft = Math.max(
+        rect.right - hostRect.left + 14,
+        srcRect.right - hostRect.left + 4
+      );
+      if (inlineLeft + pillWidth <= hostRect.width - 10) {
+        left = inlineLeft;
+        top = Math.max(44, Math.min(hostRect.height - 38, rect.top - hostRect.top - 5));
+        setSelectionPrompt({ ...selected, top, left });
+        return;
+      }
+    }
+
     const midX = (rect.left + rect.right) / 2 - hostRect.left;
-    const left = Math.max(12, Math.min(hostRect.width - 178, midX - 78));
+    left = Math.max(12, Math.min(hostRect.width - pillWidth - 10, midX - pillWidth / 2));
     const aboveTop = rect.top - hostRect.top - 36;
-    const top =
+    top =
       aboveTop >= 52
         ? aboveTop
         : Math.min(hostRect.height - 44, rect.bottom - hostRect.top + 8);
     setSelectionPrompt({ ...selected, top, left });
-  }, [displayedFile, onAskSelection, onSendToNarrator, showDiff]);
+  }, [displayedFile, onAskSelection, onSendToNarrator, showDiff, syncSelectionOccurrenceFromDom]);
+
+  // Continuously track browser selection changes so double-clicks, live drags, drags ending
+  // outside the pane, and keyboard selections all update occurrence highlights reliably.
+  useEffect(() => {
+    if (!displayedFile || (!showDiff && !fileContent)) return;
+    function onDocSelectionChange() {
+      syncSelectionOccurrenceFromDom();
+    }
+    function onWindowMouseUp() {
+      if (!isPointerSelectingRef.current) return;
+      isPointerSelectingRef.current = false;
+      inspectSelection();
+    }
+    document.addEventListener("selectionchange", onDocSelectionChange);
+    window.addEventListener("mouseup", onWindowMouseUp);
+    return () => {
+      document.removeEventListener("selectionchange", onDocSelectionChange);
+      window.removeEventListener("mouseup", onWindowMouseUp);
+    };
+  }, [displayedFile, fileContent, inspectSelection, showDiff, syncSelectionOccurrenceFromDom]);
+
+  useEffect(() => {
+    if (!selectionPrompt && !selectionOccurrence) return;
+    function onDocPointerDown(event: PointerEvent) {
+      const target =
+        event.target instanceof Element
+          ? event.target
+          : event.target instanceof Node
+            ? event.target.parentElement
+            : null;
+      if (
+        target?.closest(".code-selection-actions") ||
+        target?.closest(".code-sel-occ-nav")
+      ) {
+        return;
+      }
+      // Clicking/dragging the pane's native scrollbar should never clear an active highlight.
+      if (target === reader.current || target === diffReader.current) {
+        return;
+      }
+      // When occurrences are pinned via ↑/↓ navigation or virtualized scroll, keep them active
+      // during scrollbar drags and side-panel interactions; only clear when clicking code lines.
+      const clickedCodeLine = Boolean(
+        target?.closest(".code-line, .code-diff-row, .code-diff-pane")
+      );
+      if (!selectionNativeActive) {
+        if (!clickedCodeLine) return;
+        explicitClearPendingRef.current = true;
+        pinnedOccurrenceByStepRef.current = false;
+        setSelectionOccurrence(null);
+        setSelectionPrompt(null);
+        setActiveOccIndex(-1);
+        return;
+      }
+      explicitClearPendingRef.current = true;
+      pinnedOccurrenceByStepRef.current = false;
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        explicitClearPendingRef.current = true;
+        pinnedOccurrenceByStepRef.current = false;
+        occurrenceScrollPendingRef.current = false;
+        const pane = showDiff ? diffReader.current : reader.current;
+        const sel = window.getSelection();
+        if (sel && !sel.isCollapsed && sel.rangeCount > 0 && pane) {
+          const range = sel.getRangeAt(0);
+          if (pane.contains(range.startContainer) && pane.contains(range.endContainer)) {
+            sel.removeAllRanges();
+          }
+        }
+        setSelectionPrompt(null);
+        setSelectionOccurrence(null);
+        setSelectionNativeActive(false);
+        setActiveOccIndex(-1);
+      }
+    }
+    document.addEventListener("pointerdown", onDocPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onDocPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [selectionNativeActive, selectionOccurrence, selectionPrompt, showDiff]);
+
+  const allSelectionOccurrences = useMemo(() => {
+    if (showDiff || !selectionOccurrence || !rawFileLines.length) {
+      return { matches: [], truncated: false };
+    }
+    return findAllSelectionOccurrencesInLines(rawFileLines, selectionOccurrence);
+  }, [rawFileLines, selectionOccurrence, showDiff]);
+
+  const selectionOccurrenceLines = useMemo(
+    () => new Set(allSelectionOccurrences.matches.map((match) => match.line)),
+    [allSelectionOccurrences.matches]
+  );
+
+  useEffect(() => {
+    if (!selectionOccurrence || !allSelectionOccurrences.matches.length) {
+      setActiveOccIndex(-1);
+      return;
+    }
+    const idx = allSelectionOccurrences.matches.findIndex(
+      (match) =>
+        match.line === selectionOccurrence.sourceLine &&
+        match.start === selectionOccurrence.sourceStart
+    );
+    setActiveOccIndex(idx >= 0 ? idx : 0);
+  }, [allSelectionOccurrences.matches, selectionOccurrence]);
+
+  const activeSelectionOccMatch =
+    !selectionNativeActive &&
+    activeOccIndex >= 0 &&
+    activeOccIndex < allSelectionOccurrences.matches.length
+      ? allSelectionOccurrences.matches[activeOccIndex]
+      : null;
+
+  const stepSelectionOccurrence = useCallback(
+    (delta: number) => {
+      const matches = allSelectionOccurrences.matches;
+      if (!matches.length || showDiff) return;
+      const base = activeOccIndex >= 0 && activeOccIndex < matches.length ? activeOccIndex : 0;
+      const nextIdx = (base + delta + matches.length) % matches.length;
+      const target = matches[nextIdx];
+      pinnedOccurrenceByStepRef.current = true;
+      explicitClearPendingRef.current = false;
+      occurrenceScrollPendingRef.current = true;
+      setSelectionNativeActive(false);
+      setSelectionPrompt(null);
+      setActiveOccIndex(nextIdx);
+      window.getSelection()?.removeAllRanges();
+
+      const pane = reader.current;
+      if (!pane || !target) return;
+      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (isVirtualized) {
+        const targetTop = Math.max(
+          0,
+          CODE_TOP_PAD + (target.line - 1) * LINE_HEIGHT - pane.clientHeight * 0.36
+        );
+        const farJump = Math.abs(targetTop - pane.scrollTop) > Math.max(pane.clientHeight * 2, 900);
+        const behavior: ScrollBehavior = reduced || farJump ? "instant" : "smooth";
+        pane.scrollTo({ top: targetTop, behavior });
+        setScrollState((prev) => ({ ...prev, scrollTop: targetTop }));
+        return;
+      }
+      const lineEl = pane.querySelector<HTMLElement>(`[data-line="${target.line}"]`);
+      if (!lineEl) return;
+      const top =
+        lineEl.getBoundingClientRect().top -
+        pane.getBoundingClientRect().top +
+        pane.scrollTop;
+      const targetTop = Math.max(0, top - pane.clientHeight * 0.36);
+      const farJump = Math.abs(targetTop - pane.scrollTop) > Math.max(pane.clientHeight * 2, 900);
+      pane.scrollTo({
+        top: targetTop,
+        behavior: reduced || farJump ? "instant" : "smooth"
+      });
+    },
+    [activeOccIndex, allSelectionOccurrences.matches, isVirtualized, showDiff]
+  );
 
   const findIntervalsByLine = useMemo(() => {
     const map = new Map<number, Array<HighlightInterval & { active: boolean }>>();
@@ -878,8 +1320,8 @@ export function CodeViewer({
   }, [activeFindMatch, activeTermTarget, findMatches, findOpen, renderedLines, showDiff, visibleEnd, visibleStart]);
 
   const selectionIntervalsByLine = useMemo(() => {
-    const map = new Map<number, HighlightInterval[]>();
-    if (!selectionOccurrence || !renderedLines.length) return map;
+    const map = new Map<number, Array<HighlightInterval & { active: boolean }>>();
+    if (showDiff || !selectionOccurrence || !renderedLines.length) return map;
     const hoverStart = activeTermTarget?.line;
     const hoverEnd = activeTermTarget?.endLine ?? activeTermTarget?.line;
 
@@ -921,14 +1363,26 @@ export function CodeViewer({
         lineText,
         ln,
         selectionOccurrence,
-        blocked
+        blocked,
+        selectionNativeActive
       );
       if (intervals.length > 0) {
-        map.set(ln, intervals);
+        map.set(
+          ln,
+          intervals.map((span) => ({
+            ...span,
+            active:
+              activeSelectionOccMatch !== null &&
+              activeSelectionOccMatch.line === ln &&
+              activeSelectionOccMatch.start === span.start &&
+              activeSelectionOccMatch.end === span.end
+          }))
+        );
       }
     }
     return map;
   }, [
+    activeSelectionOccMatch,
     activeTermTarget,
     allowSecondaryInlineMatch,
     findIntervalsByLine,
@@ -936,7 +1390,9 @@ export function CodeViewer({
     renderedLines,
     searchContext.allowWhitespaceFallback,
     searchQuery,
+    selectionNativeActive,
     selectionOccurrence,
+    showDiff,
     visibleStart
   ]);
 
@@ -984,35 +1440,98 @@ export function CodeViewer({
     fileContent,
     findIntervalsByLine,
     findOpen,
+    layoutMeasureTick,
     visibleEnd,
     visibleStart
   ]);
 
   useLayoutEffect(() => {
     const pane = reader.current;
-    if (!pane || !selectionOccurrence || selectionIntervalsByLine.size === 0) {
+    if (showDiff || !pane || !selectionOccurrence || selectionIntervalsByLine.size === 0) {
       setSelectionBoxesByLine((prev) => (prev.size === 0 ? prev : new Map()));
       return;
     }
     const next = new Map<number, SelectionBoxRect[]>();
-    for (const [ln, intervals] of selectionIntervalsByLine) {
+    let activeBoxLeft: number | undefined;
+    let activeBoxWidth = 0;
+    for (const [ln, entries] of selectionIntervalsByLine) {
       const lineEl = pane.querySelector<HTMLElement>(`[data-line="${ln}"]`);
       const srcEl = lineEl?.querySelector<HTMLElement>(".code-src") ?? null;
       if (!lineEl || !srcEl) continue;
-      const boxes = measureTextIntervals(srcEl, lineEl, intervals);
+      const boxes: SelectionBoxRect[] = [];
+      for (const entry of entries) {
+        const measured = measureTextIntervals(srcEl, lineEl, [entry]);
+        for (const rect of measured) {
+          boxes.push({ ...rect, active: entry.active });
+          if (entry.active && activeBoxLeft === undefined) {
+            activeBoxLeft = rect.left;
+            activeBoxWidth = rect.width;
+          }
+        }
+      }
       if (boxes.length > 0) next.set(ln, boxes);
     }
     setSelectionBoxesByLine(next);
+
+    if (occurrenceScrollPendingRef.current && activeBoxLeft !== undefined) {
+      occurrenceScrollPendingRef.current = false;
+      const viewLeft = pane.scrollLeft;
+      const viewRight = viewLeft + pane.clientWidth;
+      if (activeBoxLeft < viewLeft + 48 || activeBoxLeft + activeBoxWidth > viewRight - 48) {
+        pane.scrollLeft = Math.max(0, activeBoxLeft - pane.clientWidth * 0.35);
+      }
+    }
   }, [
     activeStep?.id,
     activeTermTarget,
     bridgeBookmarkByLine,
     displayedFile,
     fileContent,
+    layoutMeasureTick,
     selectionIntervalsByLine,
     selectionOccurrence,
+    showDiff,
     visibleEnd,
     visibleStart
+  ]);
+
+  useLayoutEffect(() => {
+    const pane = diffReader.current;
+    if (!showDiff || !pane || !selectionOccurrence) {
+      setDiffSelectionBoxesByCell((prev) => (prev.size === 0 ? prev : new Map()));
+      return;
+    }
+    const next = new Map<string, SelectionBoxRect[]>();
+    for (const cell of pane.querySelectorAll<HTMLElement>("[data-diff-line]")) {
+      const codeEl = cell.querySelector<HTMLElement>(".code-diff-text");
+      if (!codeEl) continue;
+      const diffLineNum = Number(cell.dataset.diffLine);
+      if (!Number.isSafeInteger(diffLineNum)) continue;
+      const cellKey = `${cell.dataset.diffLine}:${cell.dataset.diffSide ?? "unified"}`;
+      const isSourceCell =
+        selectionNativeActive &&
+        selectionOccurrence.sourceDiffKey !== undefined &&
+        cellKey === selectionOccurrence.sourceDiffKey;
+      const intervals = findSelectionOccurrenceIntervals(
+        codeEl.textContent ?? "",
+        diffLineNum,
+        selectionOccurrence,
+        [],
+        isSourceCell
+      );
+      if (!intervals.length) continue;
+      const boxes = measureTextIntervals(codeEl, cell, intervals, true);
+      if (boxes.length > 0) next.set(cellKey, boxes);
+    }
+    setDiffSelectionBoxesByCell(next);
+  }, [
+    activeFileDiff,
+    diffLayout,
+    layoutMeasureTick,
+    selectionNativeActive,
+    selectionOccurrence,
+    showDiff,
+    stepKey
   ]);
 
   useEffect(() => {
@@ -1475,9 +1994,15 @@ export function CodeViewer({
             ref={diffReader}
             tabIndex={0}
             aria-label="本步改动"
+            onMouseDown={() => {
+              isPointerSelectingRef.current = true;
+              setSelectionPrompt(null);
+            }}
             onMouseUp={inspectSelection}
             onDoubleClick={inspectSelection}
-            onKeyUp={inspectSelection}
+            onKeyUp={(e) => {
+              if (e.key !== "Escape") inspectSelection();
+            }}
             onScroll={() => setSelectionPrompt(null)}
           >
             <UnifiedDiff
@@ -1487,6 +2012,7 @@ export function CodeViewer({
               layout={diffLayout}
               matches={findMatches}
               activeMatch={activeFindMatch}
+              selectionBoxesByCell={diffSelectionBoxesByCell}
             />
           </div>
         </>
@@ -1516,9 +2042,15 @@ export function CodeViewer({
             const target = e.currentTarget;
             setScrollState({ scrollTop: target.scrollTop, height: target.clientHeight || 600 });
           }}
+          onMouseDown={() => {
+            isPointerSelectingRef.current = true;
+            setSelectionPrompt(null);
+          }}
           onMouseUp={inspectSelection}
           onDoubleClick={inspectSelection}
-          onKeyUp={inspectSelection}
+          onKeyUp={(e) => {
+            if (e.key !== "Escape") inspectSelection();
+          }}
         >
           {isVirtualized && visibleStart > 0 && (
             <div style={{ height: visibleStart * LINE_HEIGHT }} aria-hidden="true" />
@@ -1549,12 +2081,14 @@ export function CodeViewer({
               ln <= hoverEnd + 2;
             const isFindMatchLine = findOpen && findMatchLines.has(ln);
             const isActiveFindLine = findOpen && activeFindMatch?.line === ln;
+            const isSelectionOccLine = selectionOccurrenceLines.has(ln);
             const dim =
               focusMode &&
               anchorLine !== undefined &&
               !inFocus &&
               !isHit &&
               !isFindMatchLine &&
+              !isSelectionOccLine &&
               !bridgeBookmark &&
               !inHoverContext &&
               Math.abs(ln - anchorLine) > 4;
@@ -1598,22 +2132,6 @@ export function CodeViewer({
                 <span className="code-ln" aria-hidden="true">
                   {ln}
                 </span>
-                {selectionBoxesByLine.get(ln)?.map((box, boxIdx) => (
-                  <span
-                    key={`sel-occ-${boxIdx}`}
-                    className="code-sel-occ"
-                    aria-hidden="true"
-                    style={{ left: box.left, width: box.width }}
-                  />
-                ))}
-                {findBoxesByLine.get(ln)?.map((box, boxIdx) => (
-                  <span
-                    key={`find-occ-${boxIdx}`}
-                    className={`code-find-occ${box.active ? " is-active" : ""}`}
-                    aria-hidden="true"
-                    style={{ left: box.left, width: box.width }}
-                  />
-                ))}
                 {bridgeBookmark && (
                   <button
                     type="button"
@@ -1675,6 +2193,22 @@ export function CodeViewer({
                             )
                           )}
                 </span>
+                {selectionBoxesByLine.get(ln)?.map((box, boxIdx) => (
+                  <span
+                    key={`sel-occ-${boxIdx}`}
+                    className={`code-sel-occ${box.active ? " is-active" : ""}`}
+                    aria-hidden="true"
+                    style={{ left: box.left, width: box.width }}
+                  />
+                ))}
+                {findBoxesByLine.get(ln)?.map((box, boxIdx) => (
+                  <span
+                    key={`find-occ-${boxIdx}`}
+                    className={`code-find-occ${box.active ? " is-active" : ""}`}
+                    aria-hidden="true"
+                    style={{ left: box.left, width: box.width }}
+                  />
+                ))}
               </div>
             );
           })}
@@ -1684,6 +2218,68 @@ export function CodeViewer({
               aria-hidden="true"
             />
           )}
+        </div>
+      )}
+
+      {!showDiff && selectionOccurrence && allSelectionOccurrences.matches.length >= 2 && (
+        <div
+          className={`code-sel-occ-nav${touchingSteps.length > 0 ? " has-step-links" : ""}`}
+          role="group"
+          aria-label="选中变量出现位置导航"
+          onMouseDown={(e) => e.preventDefault()}
+        >
+          <span
+            className="code-sel-occ-term input-mono"
+            title={selectionOccurrence.term}
+          >
+            {selectionOccurrence.term}
+          </span>
+          <span
+            className="code-sel-occ-badge input-mono"
+            title={`"${selectionOccurrence.term}" 在当前文件共出现 ${allSelectionOccurrences.matches.length}${allSelectionOccurrences.truncated ? "+" : ""} 处`}
+          >
+            {activeOccIndex >= 0 ? `${activeOccIndex + 1}/` : ""}
+            {allSelectionOccurrences.matches.length}
+            {allSelectionOccurrences.truncated ? "+" : ""} 处
+          </span>
+          <button
+            type="button"
+            className="code-sel-occ-btn"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => stepSelectionOccurrence(-1)}
+            title="上一个相同变量"
+            aria-label="上一个相同变量"
+          >
+            <ChevronUp size={13} />
+          </button>
+          <button
+            type="button"
+            className="code-sel-occ-btn"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => stepSelectionOccurrence(1)}
+            title="下一个相同变量"
+            aria-label="下一个相同变量"
+          >
+            <ChevronDown size={13} />
+          </button>
+          <button
+            type="button"
+            className="code-sel-occ-btn"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              explicitClearPendingRef.current = true;
+              pinnedOccurrenceByStepRef.current = false;
+              setSelectionOccurrence(null);
+              setSelectionPrompt(null);
+              setSelectionNativeActive(false);
+              setActiveOccIndex(-1);
+              window.getSelection()?.removeAllRanges();
+            }}
+            title="清除高亮 (Esc)"
+            aria-label="清除同名变量高亮"
+          >
+            <X size={12} />
+          </button>
         </div>
       )}
 
@@ -1704,8 +2300,12 @@ export function CodeViewer({
                   endLine: selectionPrompt.endLine,
                   selectedText: selectionPrompt.selectedText
                 });
+                explicitClearPendingRef.current = true;
+                pinnedOccurrenceByStepRef.current = false;
                 setSelectionPrompt(null);
                 setSelectionOccurrence(null);
+                setSelectionNativeActive(false);
+                setActiveOccIndex(-1);
                 window.getSelection()?.removeAllRanges();
               }}
             >
@@ -1729,8 +2329,12 @@ export function CodeViewer({
                   endLine: selectionPrompt.endLine,
                   text: selectionPrompt.selectedText
                 });
+                explicitClearPendingRef.current = true;
+                pinnedOccurrenceByStepRef.current = false;
                 setSelectionPrompt(null);
                 setSelectionOccurrence(null);
+                setSelectionNativeActive(false);
+                setActiveOccIndex(-1);
                 window.getSelection()?.removeAllRanges();
               }}
               title="仅将该选区加入拆解对话输入框附件，稍后再补充问题"

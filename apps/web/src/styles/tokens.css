@@ -85,8 +85,13 @@
   --code-hover-mark-bg: rgba(45, 212, 191, 0.36);
   --code-hover-mark-fg: #f0fdfa;
   --code-hover-mark-ring: rgba(94, 234, 212, 0.9);
-  --code-sel-occ-bg: rgba(148, 163, 184, 0.16);
-  --code-sel-occ-border: rgba(148, 163, 184, 0.36);
+  --selection-bg: rgba(138, 218, 195, 0.24);
+  --code-selection-bg: rgba(56, 189, 248, 0.30);
+  --code-sel-occ-bg: rgba(56, 189, 248, 0.20);
+  --code-sel-occ-border: rgba(125, 211, 252, 0.72);
+  --code-sel-occ-active-bg: rgba(56, 189, 248, 0.36);
+  --code-sel-occ-active-border: rgba(186, 230, 253, 0.94);
+  --code-sel-occ-fg: #7dd3fc;
 
   --shadow-float: 0 14px 40px rgba(0, 0, 0, 0.48), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
   --shadow-lg: 0 22px 56px rgba(0, 0, 0, 0.56);
@@ -184,8 +189,13 @@
   --code-hover-mark-bg: rgba(13, 148, 136, 0.28);
   --code-hover-mark-fg: #042f2e;
   --code-hover-mark-ring: rgba(13, 148, 136, 0.85);
-  --code-sel-occ-bg: rgba(100, 116, 139, 0.14);
-  --code-sel-occ-border: rgba(100, 116, 139, 0.32);
+  --selection-bg: rgba(20, 123, 102, 0.18);
+  --code-selection-bg: rgba(2, 132, 199, 0.22);
+  --code-sel-occ-bg: rgba(2, 132, 199, 0.15);
+  --code-sel-occ-border: rgba(2, 132, 199, 0.58);
+  --code-sel-occ-active-bg: rgba(2, 132, 199, 0.28);
+  --code-sel-occ-active-border: rgba(3, 105, 161, 0.92);
+  --code-sel-occ-fg: #0369a1;
 
   --shadow-float: 0 12px 34px rgba(15, 23, 42, 0.11), 0 1px 0 rgba(255, 255, 255, 0.8) inset;
   --shadow-lg: 0 20px 50px rgba(15, 23, 42, 0.16);
@@ -235,6 +245,10 @@
 
 * {
   box-sizing: border-box;
+}
+
+::selection {
+  background: var(--selection-bg);
 }
 
 html,

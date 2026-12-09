@@ -1461,14 +1461,22 @@ export function buildSelectionOccurrenceQuery(
   rawStartCol: number,
   rawEndCol: number
 ): SelectionOccurrenceQuery | null {
-  if (!rawSelectedText || /[\r\n]/.test(rawSelectedText)) return null;
-  const leadLen = (/^[ \t]+/.exec(rawSelectedText)?.[0].length) ?? 0;
-  const trailLen = (/[ \t]+$/.exec(rawSelectedText)?.[0].length) ?? 0;
-  const term = rawSelectedText.slice(leadLen, rawSelectedText.length - trailLen);
-  if (!term || term.length > 120) return null;
+  if (!rawSelectedText) return null;
+  const leadLen = (/^[ \t\r\n]+/.exec(rawSelectedText)?.[0].length) ?? 0;
+  const trailLen = (/[ \t\r\n]+$/.exec(rawSelectedText)?.[0].length) ?? 0;
+  const term = rawSelectedText.slice(
+    leadLen,
+    Math.max(leadLen, rawSelectedText.length - trailLen)
+  );
+  if (!term || /[\r\n]/.test(term) || term.length > 120) return null;
 
-  const sourceStart = Math.max(0, rawStartCol + leadLen);
-  const sourceEnd = Math.max(sourceStart, rawEndCol - trailLen);
+  const startCol = Math.min(rawStartCol, rawEndCol);
+  const endCol = Math.max(rawStartCol, rawEndCol);
+  const sourceStart = Math.max(0, startCol + leadLen);
+  const sourceEnd =
+    lineText.slice(sourceStart, sourceStart + term.length) === term
+      ? sourceStart + term.length
+      : Math.max(sourceStart, endCol - trailLen);
   const isIdentTerm = IDENT_ONLY_RE.test(term);
   const isWordLike = isIdentTerm || WORD_LIKE_RE.test(term);
 
@@ -1491,14 +1499,33 @@ export function buildSelectionOccurrenceQuery(
 }
 
 /**
- * Find case-sensitive selection occurrence spans on a line, excluding the active selection span
- * itself and any higher-priority intervals (pinned/hovered keyword or search match blocks).
+ * Find all case-sensitive occurrences of the active selection query across the entire file.
+ */
+export function findAllSelectionOccurrencesInLines(
+  lines: readonly string[],
+  query: SelectionOccurrenceQuery | null,
+  maxMatches = DEFAULT_MAX_FIND_MATCHES
+): FileFindResult {
+  if (!query || !query.term || !lines.length) {
+    return { matches: [], truncated: false };
+  }
+  return findAllMatchesInLines(lines, query.term, {
+    matchCase: true,
+    wholeWord: query.wholeWord,
+    maxMatches
+  });
+}
+
+/**
+ * Find case-sensitive selection occurrence spans on a line, optionally excluding the active
+ * selection span itself and any higher-priority intervals (pinned/hovered keyword or search marks).
  */
 export function findSelectionOccurrenceIntervals(
   lineText: string,
   lineNumber: number,
   query: SelectionOccurrenceQuery | null,
-  blockedIntervals: readonly HighlightInterval[] = []
+  blockedIntervals: readonly HighlightInterval[] = [],
+  excludeSource = true
 ): HighlightInterval[] {
   if (!query || !lineText || !query.term) return [];
   const term = query.term;
@@ -1521,6 +1548,7 @@ export function findSelectionOccurrenceIntervals(
 
     if (
       valid &&
+      excludeSource &&
       lineNumber === query.sourceLine &&
       idx < query.sourceEnd &&
       end > query.sourceStart

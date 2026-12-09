@@ -50,6 +50,7 @@
   font-size: 13.5px;
   font-weight: 600;
   cursor: pointer;
+  overflow: hidden;
 }
 
 .file-trigger:disabled { cursor: default; }
@@ -1042,6 +1043,7 @@
 }
 
 .code-diff-row {
+  position: relative;
   display: grid;
   grid-template-columns: 6ch 6ch 3ch minmax(0, 1fr);
   border-inline-start: 2px solid transparent;
@@ -1093,6 +1095,7 @@
 }
 
 .code-diff-pane {
+  position: relative;
   display: grid;
   grid-template-columns: 6ch 3ch minmax(0, 1fr);
   min-width: 0;
@@ -1153,6 +1156,8 @@
 .diff-count-del { color: var(--diff-del-fg); }
 
 .code-diff-text {
+  position: relative;
+  z-index: 1;
   padding-inline-end: 12px;
   color: var(--text-strong);
   font: inherit;
@@ -1842,6 +1847,11 @@
   outline-offset: -2px;
 }
 
+.code-scroll ::selection,
+.code-diff-scroll ::selection {
+  background: var(--code-selection-bg);
+}
+
 .code-line {
   display: flex;
   width: max-content;
@@ -1969,6 +1979,74 @@
   pointer-events: none;
 }
 
+.code-sel-occ.is-active {
+  background: var(--code-sel-occ-active-bg);
+  box-shadow: 0 0 0 1.5px var(--code-sel-occ-active-border);
+}
+
+.code-sel-occ-nav {
+  position: absolute;
+  z-index: var(--z-pane-popover);
+  right: 16px;
+  bottom: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: min(320px, calc(100% - 32px));
+  padding: 4px 6px 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--code-sel-occ-border);
+  background: color-mix(in srgb, var(--bg-surface-solid) 92%, var(--code-sel-occ-bg));
+  color: var(--code-sel-occ-fg);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: var(--shadow-float);
+  backdrop-filter: blur(8px);
+}
+
+.code-sel-occ-nav.has-step-links {
+  bottom: 52px;
+}
+
+.code-sel-occ-term {
+  max-width: 128px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-strong);
+  padding-right: 4px;
+  border-right: 1px solid var(--border-strong);
+}
+
+.code-sel-occ-badge {
+  font-variant-numeric: tabular-nums;
+  padding: 0 2px;
+}
+
+.code-sel-occ-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.code-sel-occ-btn:hover {
+  background: var(--code-sel-occ-active-bg);
+  color: var(--text-strong);
+}
+
+.code-sel-occ-btn svg {
+  pointer-events: none;
+}
+
 .code-find-occ {
   position: absolute;
   z-index: 0;
@@ -2006,7 +2084,7 @@
 
 
 @container (max-width: 540px) { .code-external span { display: none; } }
-@container (max-width: 490px) {
+@container (max-width: 680px) {
   .code-viewer-header {
     flex-wrap: wrap;
     padding: 6px 10px;

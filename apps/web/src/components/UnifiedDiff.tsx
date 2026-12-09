@@ -54,13 +54,22 @@ export function DiffLayoutToggle({
   );
 }
 
+export interface DiffSelectionBoxRect {
+  left: number;
+  width: number;
+  top?: number;
+  height?: number;
+  active?: boolean;
+}
+
 export function UnifiedDiff({
   file,
   targetLine,
   targetEndLine = targetLine,
   layout = "unified",
   matches,
-  activeMatch
+  activeMatch,
+  selectionBoxesByCell
 }: {
   file: StepFileEditDiff;
   targetLine?: number;
@@ -68,6 +77,7 @@ export function UnifiedDiff({
   layout?: DiffLayout;
   matches?: readonly FileFindMatch[];
   activeMatch?: FileFindMatch | null;
+  selectionBoxesByCell?: ReadonlyMap<string, readonly DiffSelectionBoxRect[]>;
 }) {
   const hunks = useMemo(() => prepareDiffHunks(file), [file]);
   const matchesByLine = useMemo(() => {
@@ -94,6 +104,8 @@ export function UnifiedDiff({
       (side !== "new" && isTarget(line.oldLine)) || (side !== "old" && isTarget(line.newLine));
     const sign = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
     const primaryMatch = side !== "old" || line.kind === "del";
+    const cellKey = `${id}:${side ?? "unified"}`;
+    const selBoxes = selectionBoxesByCell?.get(cellKey);
     return (
       <div
         key={id}
@@ -124,6 +136,19 @@ export function UnifiedDiff({
               </span>
             ))}
         </code>
+        {selBoxes?.map((box, boxIdx) => (
+          <span
+            key={`diff-sel-occ-${boxIdx}`}
+            className={`code-sel-occ${box.active ? " is-active" : ""}`}
+            aria-hidden="true"
+            style={{
+              left: box.left,
+              width: box.width,
+              ...(box.top !== undefined ? { top: box.top } : {}),
+              ...(box.height !== undefined ? { height: box.height } : {})
+            }}
+          />
+        ))}
       </div>
     );
   };
