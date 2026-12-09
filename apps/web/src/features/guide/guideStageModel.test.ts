@@ -168,4 +168,25 @@ describe("Guide stage model helpers", () => {
     expect(detectStageBottleneck(steps, 0, 1)).toBe("repeat-edit");
     expect(detectStageBottleneck(steps, 2, 3)).toBe("repeat-verify");
   });
+
+  it("maps scrubber order and activeDisplayPos cleanly when given custom reading order", () => {
+    const steps = Array.from({ length: 5 }, (_, i) => makeStep(i));
+    const session: TourSession = {
+      id: "s-order",
+      title: "Order",
+      task: "Order",
+      repoRoot: "/repo",
+      sourceKind: "open-cot-api",
+      status: "completed",
+      steps,
+      activeStepIndex: 4,
+      liveFollow: false,
+      createdAt: "",
+      updatedAt: ""
+    };
+    // Reading order pulls #5 (index 4) before #4 (index 3): [0, 1, 2, 4, 3]
+    const model = buildStageModel(session, 4, [0, 1, 2, 4, 3]);
+    expect(model.activeDisplayPos).toBe(3);
+    expect(model.scrubberItems.map((seg) => seg.targetIdx)).toEqual([0, 1, 2, 4, 3]);
+  });
 });

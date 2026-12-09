@@ -17,6 +17,7 @@ import type { SessionPhase, SessionStageKind, StepActionKind, SubagentRunSummary
 import { SubagentRunCard } from "../../components/SubagentRunCard.js";
 import { DiffCounts } from "../../components/UnifiedDiff.js";
 import { downloadStageMarkdown, downloadTourMarkdown } from "../../lib/exportTour.js";
+import type { ReadingOrderModel, StepOrderMode } from "../../lib/readingOrder.js";
 import { SUBAGENT_STATUS_LABELS, type StepEvidenceResult } from "../../lib/stepPresentation.js";
 import {
   cleanStepTitle,
@@ -79,6 +80,9 @@ export interface GuidePopoversProps {
   activeIndex: number;
   steps: TourStep[];
   stageModel: StageModel;
+  stepOrderMode?: StepOrderMode;
+  readingOrder?: ReadingOrderModel;
+  onChangeStepOrderMode?: (mode: StepOrderMode) => void;
   evidence: StepEvidenceResult;
   pinBlast: boolean;
   hitCount: number;
@@ -131,6 +135,9 @@ export function GuidePopovers({
   activeIndex,
   steps,
   stageModel,
+  stepOrderMode = "execution",
+  readingOrder,
+  onChangeStepOrderMode,
   evidence,
   pinBlast,
   hitCount,
@@ -406,6 +413,31 @@ export function GuidePopovers({
                 </button>
               ))}
             </div>
+            {readingOrder?.hasReordering && onChangeStepOrderMode && (
+              <div className="guide-step-filter-seg" role="group" aria-label="步骤展示顺序">
+                {(
+                  [
+                    ["reading", "阅读序"],
+                    ["execution", "执行序"]
+                  ] as const
+                ).map(([val, label]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    className={stepOrderMode === val ? "active" : ""}
+                    aria-pressed={stepOrderMode === val}
+                    onClick={() => onChangeStepOrderMode(val)}
+                    title={
+                      val === "reading"
+                        ? `将 ${readingOrder.reorderedCount} 处被并行打断的同文件续读聚拢到一起`
+                        : "按模型原始工具调用的时间顺序展示"
+                    }
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
             <input
               type="search"
               className="guide-step-search input"
@@ -423,9 +455,17 @@ export function GuidePopovers({
                 phases.length > 0 && phases[phases.length - 1]?.endStep === steps.length - 1;
               const normalizedQuery = stepsQuery.trim().toLowerCase();
               const isFiltered = stepsFilter !== "all" || normalizedQuery.length > 0;
+              const orderedStepIndices =
+                readingOrder && readingOrder.orderedStepIndices.length === steps.length
+                  ? readingOrder.orderedStepIndices
+                  : steps.map((_, idx) => idx);
 
               const renderRow = (step: TourStep, idx: number) => {
                 const badge = getStepListBadge(step);
+                const orderNote =
+                  stepOrderMode === "reading" && readingOrder?.hasReordering
+                    ? readingOrder.stepNoteByIndex.get(idx)
+                    : undefined;
                 return (
                   <button
                     key={step.id}
@@ -441,6 +481,14 @@ export function GuidePopovers({
                     <span className="guide-step-num input-mono">#{idx + 1}</span>
                     {renderActionIcon(step.actionKind)}
                     <span className="guide-step-title">{cleanStepTitle(step)}</span>
+                    {orderNote && (
+                      <span
+                        className={`guide-step-order-tag is-${orderNote.kind}`}
+                        title={orderNote.tooltip}
+                      >
+                        {orderNote.label}
+                      </span>
+                    )}
                     {pivotSet.has(idx) && (
                       <span className="guide-step-pivot-tag" title="思路转折">
                         转折
@@ -471,8 +519,8 @@ export function GuidePopovers({
               };
 
               if (!validGrouped) {
-                const matched = steps
-                  .map((step, idx) => ({ step, idx }))
+                const matched = orderedStepIndices
+                  .map((idx) => ({ step: steps[idx], idx }))
                   .filter(({ step, idx }) =>
                     matchesStepFilter(step, idx, stepsFilter, normalizedQuery, pivotSet)
                   );
@@ -526,9 +574,9 @@ export function GuidePopovers({
               const autoCollapseThreshold = steps.length > 24;
               const renderedGroups = phases
                 .map((phase, pIdx) => {
-                  const slice = steps
-                    .slice(phase.startStep, phase.endStep + 1)
-                    .map((step, offset) => ({ step, idx: phase.startStep + offset }))
+                  const slice = orderedStepIndices
+                    .filter((idx) => idx >= phase.startStep && idx <= phase.endStep)
+                    .map((idx) => ({ step: steps[idx], idx }))
                     .filter(({ step, idx }) =>
                       matchesStepFilter(step, idx, stepsFilter, normalizedQuery, pivotSet)
                     );

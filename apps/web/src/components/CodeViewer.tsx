@@ -31,6 +31,7 @@ import {
   findSelectionOccurrenceIntervals,
   getStepFileSearchContext,
   highlightSyntaxTokens,
+  resolveCodeFindKeyAction,
   type CodeHoverTarget,
   type HighlightInterval,
   type SelectionOccurrenceQuery
@@ -489,6 +490,7 @@ export function CodeViewer({
   const [findMatchCase, setFindMatchCase] = useState(false);
   const [findWholeWord, setFindWholeWord] = useState(false);
   const [findMatchIndex, setFindMatchIndex] = useState(0);
+  const [findJumpNonce, setFindJumpNonce] = useState(0);
   const [diffLayout, setDiffLayout] = useState<DiffLayout>("unified");
   const [viewModeOverride, setViewModeOverride] = useState<{
     step: string;
@@ -498,7 +500,12 @@ export function CodeViewer({
     () => new Map()
   );
   const viewerRef = useRef<HTMLElement>(null);
+  const findBarRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
+  const selectionNavRef = useRef<{ active: boolean; step: (delta: number) => void }>({
+    active: false,
+    step: () => {}
+  });
   const picker = useRef<HTMLDivElement>(null);
   const symbolPicker = useRef<HTMLDivElement>(null);
   const symbolTrigger = useRef<HTMLButtonElement>(null);
@@ -698,6 +705,7 @@ export function CodeViewer({
         const base = prev >= 0 && prev < findMatches.length ? prev : 0;
         return (base + delta + findMatches.length) % findMatches.length;
       });
+      setFindJumpNonce((n) => n + 1);
     },
     [findMatches.length]
   );
@@ -752,9 +760,41 @@ export function CodeViewer({
     setFindMatchIndex(nearestIdx >= 0 ? nearestIdx : 0);
   }, [displayedFile, fileContent, findMatches, findOpen, showDiff]);
 
+  const applyFindKeyAction = useCallback(
+    (action: ReturnType<typeof resolveCodeFindKeyAction>, event: { preventDefault: () => void; stopPropagation?: () => void }) => {
+      if (!action) return false;
+      event.preventDefault();
+      if (action.type === "step-find") {
+        stepFindMatch(action.delta);
+        return true;
+      }
+      if (action.type === "toggle-case") {
+        setFindMatchCase((v) => !v);
+        findInputRef.current?.focus();
+        return true;
+      }
+      if (action.type === "toggle-whole-word") {
+        setFindWholeWord((v) => !v);
+        findInputRef.current?.focus();
+        return true;
+      }
+      if (action.type === "close-find") {
+        event.stopPropagation?.();
+        closeFind();
+        return true;
+      }
+      if (action.type === "step-selection") {
+        selectionNavRef.current.step(action.delta);
+        return true;
+      }
+      return false;
+    },
+    [closeFind, stepFindMatch]
+  );
+
   useEffect(() => {
     function onGlobalKeyDown(event: KeyboardEvent) {
-      if (event.isComposing || event.defaultPrevented) return;
+      if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
       const activeEl = document.activeElement;
       const externalDialog =
         activeEl instanceof HTMLElement ? activeEl.closest('dialog, [role="dialog"]') : null;
@@ -770,27 +810,45 @@ export function CodeViewer({
         openFind();
         return;
       }
-      if (findOpen && canFind && (event.key === "F3" ||
-        (event.key === "Enter" && diffReader.current === event.target))) {
-        event.preventDefault();
-        stepFindMatch(event.shiftKey ? -1 : 1);
-        return;
-      }
-      if (
-        findOpen &&
-        event.key === "Escape" &&
-        !pickerOpen &&
-        !symbolOpen &&
-        document.activeElement instanceof Node &&
-        viewerRef.current?.contains(document.activeElement)
-      ) {
-        event.preventDefault();
-        closeFind();
-      }
+
+      const targetNode = event.target instanceof Node ? event.target : activeEl;
+      const inFindBar = Boolean(targetNode && findBarRef.current?.contains(targetNode));
+      const inFindInput = targetNode === findInputRef.current;
+      const inCodePane = targetNode === reader.current || targetNode === diffReader.current;
+      const inViewer = Boolean(targetNode && viewerRef.current?.contains(targetNode));
+      const targetEl = targetNode instanceof HTMLElement ? targetNode : null;
+      const isEditable = Boolean(
+        targetEl &&
+          (targetEl.tagName === "INPUT" ||
+            targetEl.tagName === "TEXTAREA" ||
+            targetEl.tagName === "SELECT" ||
+            targetEl.isContentEditable)
+      );
+
+      const action = resolveCodeFindKeyAction({
+        key: event.key,
+        code: event.code,
+        ctrlKey: event.ctrlKey,
+        metaKey: event.metaKey,
+        altKey: event.altKey,
+        shiftKey: event.shiftKey,
+        isComposing: event.isComposing,
+        keyCode: event.keyCode,
+        findOpen,
+        canFind,
+        inFindBar,
+        inFindInput,
+        inCodePane,
+        inViewer,
+        inEditableOther: isEditable && !inFindInput,
+        hasSelectionOccurrences: selectionNavRef.current.active,
+        pickerOrSymbolOpen: pickerOpen || symbolOpen
+      });
+      applyFindKeyAction(action, event);
     }
     window.addEventListener("keydown", onGlobalKeyDown);
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
-  }, [canFind, closeFind, findOpen, openFind, pickerOpen, stepFindMatch, symbolOpen]);
+  }, [applyFindKeyAction, canFind, findOpen, openFind, pickerOpen, symbolOpen]);
 
   const fileSymbols = useMemo(() => {
     if (!graph || !displayedFile) return [];
@@ -811,18 +869,19 @@ export function CodeViewer({
   useEffect(() => {
     if (!findOpen || !activeFindMatch) return;
     const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const behavior = reduced ? "instant" : "smooth";
     if (showDiff) {
       const pane = diffReader.current;
       const match = pane?.querySelector<HTMLElement>(".code-diff-find-match.is-active");
       if (!pane || !match) return;
       const viewport = pane.getBoundingClientRect();
       const rect = match.getBoundingClientRect();
+      const targetTop = Math.max(0, pane.scrollTop + rect.top - viewport.top - pane.clientHeight * 0.36);
+      const farJump = Math.abs(targetTop - pane.scrollTop) > Math.max(pane.clientHeight * 2, 900);
       const horizontalJump = rect.left < viewport.left || rect.right > viewport.right;
       pane.scrollTo({
-        top: Math.max(0, pane.scrollTop + rect.top - viewport.top - pane.clientHeight * 0.36),
+        top: targetTop,
         left: horizontalJump ? Math.max(0, pane.scrollLeft + rect.left - viewport.left - 24) : pane.scrollLeft,
-        behavior
+        behavior: reduced || farJump ? "instant" : "smooth"
       });
       return;
     }
@@ -834,7 +893,8 @@ export function CodeViewer({
         0,
         CODE_TOP_PAD + (activeFindMatch.line - 1) * LINE_HEIGHT - pane.clientHeight * 0.36
       );
-      pane.scrollTo({ top: targetTop, behavior });
+      const farJump = Math.abs(targetTop - pane.scrollTop) > Math.max(pane.clientHeight * 2, 900);
+      pane.scrollTo({ top: targetTop, behavior: reduced || farJump ? "instant" : "smooth" });
       setScrollState((prev) => ({ ...prev, scrollTop: targetTop }));
       return;
     }
@@ -844,11 +904,13 @@ export function CodeViewer({
       lineEl.getBoundingClientRect().top -
       pane.getBoundingClientRect().top +
       pane.scrollTop;
+    const targetTop = Math.max(0, top - pane.clientHeight * 0.36);
+    const farJump = Math.abs(targetTop - pane.scrollTop) > Math.max(pane.clientHeight * 2, 900);
     pane.scrollTo({
-      top: Math.max(0, top - pane.clientHeight * 0.36),
-      behavior
+      top: targetTop,
+      behavior: reduced || farJump ? "instant" : "smooth"
     });
-  }, [activeFindMatch, diffLayout, findOpen, isVirtualized, showDiff]);
+  }, [activeFindMatch, diffLayout, findJumpNonce, findOpen, isVirtualized, showDiff]);
   const visibleStart = isVirtualized
     ? Math.max(0, Math.floor(Math.max(0, scrollState.scrollTop - CODE_TOP_PAD) / LINE_HEIGHT) - VIRTUAL_OVERSCAN)
     : 0;
@@ -1172,6 +1234,7 @@ export function CodeViewer({
       pinnedOccurrenceByStepRef.current = false;
     }
     function onKeyDown(event: KeyboardEvent) {
+      if (event.defaultPrevented) return;
       if (event.key === "Escape") {
         explicitClearPendingRef.current = true;
         pinnedOccurrenceByStepRef.current = false;
@@ -1274,6 +1337,11 @@ export function CodeViewer({
     },
     [activeOccIndex, allSelectionOccurrences.matches, isVirtualized, showDiff]
   );
+
+  selectionNavRef.current = {
+    active: !showDiff && Boolean(selectionOccurrence) && allSelectionOccurrences.matches.length >= 2,
+    step: stepSelectionOccurrence
+  };
 
   const findIntervalsByLine = useMemo(() => {
     const map = new Map<number, Array<HighlightInterval & { active: boolean }>>();
@@ -1807,27 +1875,48 @@ export function CodeViewer({
       </div>
 
       {findOpen && canFind && (
-        <div className="code-find-bar" role="search" aria-label={showDiff ? "差异内查找" : "文件内查找"}>
+        <div
+          ref={findBarRef}
+          className="code-find-bar"
+          role="search"
+          aria-label={showDiff ? "差异内查找" : "文件内查找"}
+          onKeyDown={(event) => {
+            const action = resolveCodeFindKeyAction({
+              key: event.key,
+              code: event.code,
+              ctrlKey: event.ctrlKey,
+              metaKey: event.metaKey,
+              altKey: event.altKey,
+              shiftKey: event.shiftKey,
+              isComposing: event.nativeEvent.isComposing,
+              keyCode: event.nativeEvent.keyCode,
+              findOpen,
+              canFind,
+              inFindBar: true,
+              inFindInput: event.target === findInputRef.current,
+              inCodePane: false,
+              inViewer: true,
+              inEditableOther: false,
+              hasSelectionOccurrences: selectionNavRef.current.active,
+              pickerOrSymbolOpen: pickerOpen || symbolOpen
+            });
+            applyFindKeyAction(action, event);
+          }}
+        >
           <div className="code-find-input-wrap">
             <Search size={13} className="code-find-icon" aria-hidden="true" />
             <input
               ref={findInputRef}
               type="text"
               className="code-find-input input-mono"
-              placeholder={showDiff ? "在本步差异中查找…" : "在当前文件中查找… (Enter 下一个)"}
+              placeholder={
+                showDiff
+                  ? "在本步差异中查找… (↑/↓ 或 Enter 切换)"
+                  : "在当前文件中查找… (↑/↓ 或 Enter 切换)"
+              }
               aria-label="查找关键词"
               value={findQuery}
               onChange={(event) => setFindQuery(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  stepFindMatch(event.shiftKey ? -1 : 1);
-                } else if (event.key === "Escape") {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  closeFind();
-                }
-              }}
             />
             <div className="code-find-flags" role="group" aria-label="查找选项">
               <button
@@ -1838,7 +1927,7 @@ export function CodeViewer({
                   setFindMatchCase((v) => !v);
                   findInputRef.current?.focus();
                 }}
-                title="区分大小写"
+                title="区分大小写 (Alt+C)"
               >
                 Aa
               </button>
@@ -1850,7 +1939,7 @@ export function CodeViewer({
                   setFindWholeWord((v) => !v);
                   findInputRef.current?.focus();
                 }}
-                title="全词匹配"
+                title="全词匹配 (Alt+W)"
               >
                 Ab
               </button>
@@ -1876,7 +1965,7 @@ export function CodeViewer({
               className="code-find-btn"
               disabled={findMatches.length === 0}
               onClick={() => stepFindMatch(-1)}
-              title="上一个匹配 (Shift+Enter)"
+              title="上一个匹配 (↑ / Shift+Enter / Shift+F3)"
               aria-label="上一个匹配"
             >
               <ChevronUp size={14} />
@@ -1886,7 +1975,7 @@ export function CodeViewer({
               className="code-find-btn"
               disabled={findMatches.length === 0}
               onClick={() => stepFindMatch(1)}
-              title="下一个匹配 (Enter)"
+              title="下一个匹配 (↓ / Enter / F3)"
               aria-label="下一个匹配"
             >
               <ChevronDown size={14} />
@@ -2247,7 +2336,7 @@ export function CodeViewer({
             className="code-sel-occ-btn"
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => stepSelectionOccurrence(-1)}
-            title="上一个相同变量"
+            title="上一个相同变量 (Alt+↑ / Shift+F3)"
             aria-label="上一个相同变量"
           >
             <ChevronUp size={13} />
@@ -2257,7 +2346,7 @@ export function CodeViewer({
             className="code-sel-occ-btn"
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => stepSelectionOccurrence(1)}
-            title="下一个相同变量"
+            title="下一个相同变量 (Alt+↓ / F3)"
             aria-label="下一个相同变量"
           >
             <ChevronDown size={13} />
@@ -2354,19 +2443,34 @@ export function CodeViewer({
       {touchingSteps.length > 0 && (
         <div className="code-step-links" role="group" aria-label="触及此文件的步骤">
           <span>相关步骤</span>
-          {touchingSteps.map(({ step, index }) => (
-            <button
-              key={step.id}
-              type="button"
-              className="btn btn-sm"
-              title={step.narrator.title}
-              aria-label={`跳转到第 ${index + 1} 步`}
-              aria-current={index === session?.activeStepIndex ? "step" : undefined}
-              onClick={() => onSelectStep(index)}
-            >
-              #{index + 1}
-            </button>
-          ))}
+          {touchingSteps.map(({ step, index }) => {
+            const rangeText =
+              step.actionKind === "read" &&
+              step.primaryFile === displayedFile &&
+              step.focusRange
+                ? step.focusRange.endLine > step.focusRange.startLine
+                  ? ` L${step.focusRange.startLine}–${step.focusRange.endLine}`
+                  : ` L${step.focusRange.startLine}`
+                : "";
+            return (
+              <button
+                key={step.id}
+                type="button"
+                className="btn btn-sm"
+                title={
+                  rangeText
+                    ? `#${index + 1} (${rangeText.trim()}) · ${step.narrator.title}`
+                    : step.narrator.title
+                }
+                aria-label={`跳转到第 ${index + 1} 步${rangeText ? `（${rangeText.trim()}）` : ""}`}
+                aria-current={index === session?.activeStepIndex ? "step" : undefined}
+                onClick={() => onSelectStep(index)}
+              >
+                #{index + 1}
+                {rangeText && <span className="code-step-link-range input-mono">{rangeText}</span>}
+              </button>
+            );
+          })}
         </div>
       )}
     </section>

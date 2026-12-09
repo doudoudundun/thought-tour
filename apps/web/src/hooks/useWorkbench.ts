@@ -35,6 +35,13 @@ import type {
   WorkspaceWindowSummary
 } from "@thought-tour/shared";
 import { ApiError, apiFetch } from "../lib/apiFetch.js";
+import {
+  buildReadingOrder,
+  getAdjacentStepIndex,
+  loadSavedStepOrderMode,
+  saveStepOrderMode,
+  type StepOrderMode
+} from "../lib/readingOrder.js";
 import { parseGlobFiles, pickPreferredStepFile } from "../lib/stepPresentation.js";
 import {
   focusOrSwitchToWindow,
@@ -218,6 +225,15 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
   const [windowNotice, setWindowNotice] = useState<string | null>(null);
   const [graph, setGraph] = useState<CodeGraph | null>(null);
   const [session, setSession] = useState<TourSession | null>(null);
+  const [stepOrderMode, setStepOrderModeState] = useState<StepOrderMode>(() => loadSavedStepOrderMode());
+  const setStepOrderMode = useCallback((next: StepOrderMode) => {
+    setStepOrderModeState(next);
+    saveStepOrderMode(next);
+  }, []);
+  const readingOrder = useMemo(
+    () => buildReadingOrder(session, stepOrderMode, graph),
+    [graph, session, stepOrderMode]
+  );
   const [config, setConfig] = useState<DualModelConfigSummary | null>(null);
   const [dshProviders, setDshProviders] = useState<DshProviderPreset[]>([]);
   const [acpAgents, setAcpAgents] = useState<AcpAgentPreset[]>([]);
@@ -764,14 +780,18 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
   );
 
   const nextStep = useCallback(() => {
-    if (!session || session.activeStepIndex >= session.steps.length - 1) return;
-    void selectStep(session.activeStepIndex + 1);
-  }, [selectStep, session]);
+    if (!session) return;
+    const nextIdx = getAdjacentStepIndex(readingOrder, session.activeStepIndex, 1);
+    if (nextIdx === null) return;
+    void selectStep(nextIdx);
+  }, [readingOrder, selectStep, session]);
 
   const prevStep = useCallback(() => {
-    if (!session || session.activeStepIndex <= 0) return;
-    void selectStep(session.activeStepIndex - 1);
-  }, [selectStep, session]);
+    if (!session) return;
+    const prevIdx = getAdjacentStepIndex(readingOrder, session.activeStepIndex, -1);
+    if (prevIdx === null) return;
+    void selectStep(prevIdx);
+  }, [readingOrder, selectStep, session]);
 
   const toggleLiveFollow = useCallback((liveFollow: boolean) => {
     setSession((prev) => (prev ? { ...prev, liveFollow } : prev));
@@ -1675,6 +1695,9 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
     selectStep,
     nextStep,
     prevStep,
+    stepOrderMode,
+    setStepOrderMode,
+    readingOrder,
     toggleLiveFollow,
     inspectFile,
     sendEditorFocus,

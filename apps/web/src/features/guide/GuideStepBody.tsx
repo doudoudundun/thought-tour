@@ -6,6 +6,10 @@ import { VerificationBadge, VerificationLocations } from "../../components/Comma
 import { SubagentRunCard } from "../../components/SubagentRunCard.js";
 import { DiffCounts } from "../../components/UnifiedDiff.js";
 import type {
+  FileReadSegmentGroup,
+  ReadingOrderStepNote
+} from "../../lib/readingOrder.js";
+import type {
   CodeHoverTarget,
   ImportantFileInfo,
   NextStepLinkInfo,
@@ -32,6 +36,8 @@ export interface GuideStepBodyProps {
   renderActionIcon: (kind: StepActionKind) => ReactNode;
   priorAnchor: PriorStepAnchor | null;
   nextStepLink?: NextStepLinkInfo | null;
+  fileSegmentGroup?: FileReadSegmentGroup | null;
+  readingOrderNote?: ReadingOrderStepNote | null;
   discardedText?: string;
   whyText: string;
   isContinuationWhy: boolean;
@@ -75,6 +81,8 @@ export function GuideStepBody({
   renderActionIcon,
   priorAnchor,
   nextStepLink = null,
+  fileSegmentGroup = null,
+  readingOrderNote = null,
   discardedText,
   whyText,
   isContinuationWhy,
@@ -181,6 +189,17 @@ export function GuideStepBody({
               {action.rangeLabel && (
                 <span className="guide-action-range input-mono">{action.rangeLabel}</span>
               )}
+              {fileSegmentGroup &&
+                fileSegmentGroup.segments.length === 1 &&
+                fileSegmentGroup.partiallyRead &&
+                fileSegmentGroup.totalLines && (
+                  <span
+                    className="guide-action-coverage input-mono"
+                    title={`全文件共 ${fileSegmentGroup.totalLines} 行，本会话仅精读此片段（约 ${fileSegmentGroup.coveredLines} 行），其余部分未展开`}
+                  >
+                    共 {fileSegmentGroup.totalLines} 行 · 局部精读
+                  </span>
+                )}
               {!isVsCodeEmbed && action.symbolLabel && (
                 <span className="guide-action-symbol input-mono" title={action.symbolLabel}>
                   {action.symbolLabel}
@@ -237,6 +256,53 @@ export function GuideStepBody({
               )}
             </div>
           ) : null}
+          {fileSegmentGroup && fileSegmentGroup.segments.length >= 2 && (
+            <div className="guide-file-segments" role="group" aria-label="同文件分段精读导航">
+              <span className="guide-file-segments-label">
+                同文件分段 {fileSegmentGroup.currentSegmentIdx + 1}/{fileSegmentGroup.segments.length}
+              </span>
+              <div className="guide-file-segments-chips">
+                {fileSegmentGroup.segments.map((seg, segIdx) => {
+                  const isCurrentSeg = seg.stepIndex === activeStep.index;
+                  return (
+                    <button
+                      key={`${seg.stepIndex}:${seg.rangeLabel}`}
+                      type="button"
+                      className={`guide-file-seg-chip input-mono${isCurrentSeg ? " is-active" : ""}`}
+                      aria-current={isCurrentSeg ? "step" : undefined}
+                      onClick={() => {
+                        if (isCurrentSeg) return;
+                        onPauseAutoPlay();
+                        onSelect(seg.stepIndex);
+                      }}
+                      title={
+                        isCurrentSeg
+                          ? `当前片段（第 ${segIdx + 1}/${fileSegmentGroup.segments.length} 段 · #${seg.stepIndex + 1} ${seg.rangeLabel}）`
+                          : `跳转到同文件第 ${segIdx + 1}/${fileSegmentGroup.segments.length} 段（#${seg.stepIndex + 1} · ${seg.rangeLabel}）`
+                      }
+                    >
+                      <span>#{seg.stepIndex + 1}</span>
+                      <span>{seg.rangeLabel}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              {fileSegmentGroup.totalLines && (
+                <span
+                  className="guide-file-segments-coverage input-mono"
+                  title={
+                    fileSegmentGroup.partiallyRead
+                      ? `本会话对该文件共精读 ${fileSegmentGroup.segments.length} 个片段，合并覆盖约 ${fileSegmentGroup.coveredLines}/${fileSegmentGroup.totalLines} 行，其余行未展开`
+                      : `本会话合并覆盖该文件 ${fileSegmentGroup.coveredLines}/${fileSegmentGroup.totalLines} 行`
+                  }
+                >
+                  {fileSegmentGroup.partiallyRead
+                    ? `共 ${fileSegmentGroup.totalLines} 行 · 已精读 ~${fileSegmentGroup.coveredLines} 行`
+                    : `共 ${fileSegmentGroup.totalLines} 行`}
+                </span>
+              )}
+            </div>
+          )}
           {verification && <VerificationLocations verification={verification} onInspectFile={onInspectFile} />}
         </div>
       </section>
@@ -269,6 +335,11 @@ export function GuideStepBody({
               title={`本步与第 #${priorAnchor.stepIndex + 1} 步由模型在同一轮推理中并行发起`}
             >
               同轮并行
+            </span>
+          )}
+          {!priorAnchor?.isParallelWithPrior && readingOrderNote?.kind === "deferred-parallel" && (
+            <span className="guide-parallel-pill" title={readingOrderNote.tooltip}>
+              {readingOrderNote.label}
             </span>
           )}
           <p
@@ -511,6 +582,14 @@ export function GuideStepBody({
                   </span>
                 )}
               </button>
+            )}
+            {nextStepLink?.isSameFileContinuation && (
+              <span
+                className="guide-continuation-pill"
+                title={`下一步 #${nextStepLink.stepIndex + 1} 将继续精读同一文件的下一段代码`}
+              >
+                同文件续读
+              </span>
             )}
             {nextStepLink?.isParallelWithCurrent && (
               <span

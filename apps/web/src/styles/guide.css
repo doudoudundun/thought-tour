@@ -2551,3 +2551,136 @@ button.guide-step-phase-head.is-current {
   font-size: var(--text-meta);
   line-height: 1.45;
 }
+
+/* Reading-order toggle, step badges, and same-file segment progress strip */
+.guide-order-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.guide-order-toggle:hover {
+  border-color: var(--accent-border);
+  color: var(--text-strong);
+}
+
+.guide-order-toggle.is-reading {
+  border-color: color-mix(in srgb, var(--teal) 42%, transparent);
+  background: color-mix(in srgb, var(--teal) 13%, transparent);
+  color: var(--teal);
+}
+
+.guide-order-pill,
+.guide-continuation-pill,
+.guide-step-order-tag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.guide-order-pill.is-clustered-continuation,
+.guide-continuation-pill,
+.guide-step-order-tag.is-clustered-continuation {
+  border: 1px solid color-mix(in srgb, var(--teal) 36%, transparent);
+  background: color-mix(in srgb, var(--teal) 14%, transparent);
+  color: var(--teal);
+}
+
+.guide-order-pill.is-deferred-parallel,
+.guide-step-order-tag.is-deferred-parallel {
+  border: 1px solid color-mix(in srgb, var(--violet) 30%, transparent);
+  background: color-mix(in srgb, var(--graph-dep-bg) 60%, transparent);
+  color: color-mix(in srgb, var(--violet) 82%, var(--text-muted));
+}
+
+.guide-action-coverage {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px dashed var(--border);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 10.5px;
+  line-height: 17px;
+  white-space: nowrap;
+}
+
+.guide-file-segments {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px dashed color-mix(in srgb, var(--border) 75%, transparent);
+}
+
+.guide-file-segments-label {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.guide-file-segments-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.guide-file-seg-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, color 0.14s;
+}
+
+.guide-file-seg-chip:hover:not(.is-active) {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.guide-file-seg-chip.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 700;
+  cursor: default;
+}
+
+.guide-file-segments-coverage {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}

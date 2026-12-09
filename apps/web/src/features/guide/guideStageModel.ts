@@ -81,6 +81,7 @@ export interface ScrubberItem {
 export interface StageModel {
   phases: SessionPhase[];
   activePhaseIdx: number;
+  activeDisplayPos: number;
   pivotSet: Set<number>;
   scrubberItems: ScrubberItem[];
   turnCount: number;
@@ -135,7 +136,11 @@ export function detectStageBottleneck(
  * Computes macro-stage bounds, pivot indices, and bounded (<= 80 buckets)
  * timeline scrubber markers for the current session.
  */
-export function buildStageModel(session: TourSession | null, activeIndex: number): StageModel {
+export function buildStageModel(
+  session: TourSession | null,
+  activeIndex: number,
+  orderedStepIndices?: readonly number[]
+): StageModel {
   const steps = session?.steps ?? [];
   const phases = session?.dossier?.phases ?? [];
   const activePhaseIdx = phases.findIndex(
@@ -149,6 +154,16 @@ export function buildStageModel(session: TourSession | null, activeIndex: number
   });
 
   const n = steps.length;
+  const order =
+    orderedStepIndices && orderedStepIndices.length === n
+      ? orderedStepIndices
+      : Array.from({ length: n }, (_, i) => i);
+  const posByIndex = new Map<number, number>();
+  for (let pos = 0; pos < n; pos++) {
+    posByIndex.set(order[pos], pos);
+  }
+  const activeDisplayPos = posByIndex.get(activeIndex) ?? activeIndex;
+
   const phaseStarts = new Set(phases.map((p) => p.startStep).filter((s) => s > 0));
   const turnStarts = new Set<number>();
   const distinctTurns = new Set<number>();
@@ -171,16 +186,17 @@ export function buildStageModel(session: TourSession | null, activeIndex: number
   const scrubberItems: ScrubberItem[] = [];
 
   if (n > 0 && n <= MAX_SCRUBBER_BUCKETS) {
-    for (let i = 0; i < n; i++) {
+    for (let pos = 0; pos < n; pos++) {
+      const stepIdx = order[pos];
       scrubberItems.push({
-        id: steps[i].id,
-        start: i,
-        end: i,
-        targetIdx: i,
-        phaseBoundary: phaseStarts.has(i),
-        turnBoundary: turnStarts.has(i),
-        turnIndex: steps[i].turnIndex,
-        hasPivot: pivotSet.has(i)
+        id: steps[stepIdx].id,
+        start: pos,
+        end: pos,
+        targetIdx: stepIdx,
+        phaseBoundary: phaseStarts.has(stepIdx),
+        turnBoundary: turnStarts.has(stepIdx),
+        turnIndex: steps[stepIdx].turnIndex,
+        hasPivot: pivotSet.has(stepIdx)
       });
     }
   } else if (n > MAX_SCRUBBER_BUCKETS) {
@@ -190,25 +206,36 @@ export function buildStageModel(session: TourSession | null, activeIndex: number
       let phaseBoundary = false;
       let turnBoundary = false;
       let hasPivot = false;
-      for (let s = start; s <= end; s++) {
-        if (phaseStarts.has(s)) phaseBoundary = true;
-        if (turnStarts.has(s)) turnBoundary = true;
-        if (pivotSet.has(s)) hasPivot = true;
+      for (let pos = start; pos <= end; pos++) {
+        const stepIdx = order[pos];
+        if (phaseStarts.has(stepIdx)) phaseBoundary = true;
+        if (turnStarts.has(stepIdx)) turnBoundary = true;
+        if (pivotSet.has(stepIdx)) hasPivot = true;
       }
+      const startStepIdx = order[start];
       scrubberItems.push({
         id: `bucket-${b}-${start}`,
         start,
         end,
-        targetIdx: activeIndex >= start && activeIndex <= end ? activeIndex : start,
+        targetIdx: activeDisplayPos >= start && activeDisplayPos <= end ? activeIndex : startStepIdx,
         phaseBoundary,
         turnBoundary,
-        turnIndex: steps[start]?.turnIndex,
+        turnIndex: steps[startStepIdx]?.turnIndex,
         hasPivot
       });
     }
   }
 
-  return { phases, activePhaseIdx, pivotSet, scrubberItems, turnCount, activeTurnIndex, turnStarts };
+  return {
+    phases,
+    activePhaseIdx,
+    activeDisplayPos,
+    pivotSet,
+    scrubberItems,
+    turnCount,
+    activeTurnIndex,
+    turnStarts
+  };
 }
 
 export function matchesStepFilter(

@@ -2243,3 +2243,9 @@
   background: var(--accent-soft);
   outline: none;
 }
+
+.code-step-link-range {
+  margin-left: 3px;
+  opacity: 0.78;
+  font-size: 10.5px;
+}

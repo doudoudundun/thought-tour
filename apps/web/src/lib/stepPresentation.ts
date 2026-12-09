@@ -81,6 +81,8 @@ export interface NextStepLinkInfo {
   toolLabel: string;
   targetLabel?: string;
   isParallelWithCurrent: boolean;
+  /** True when the next reading step continues reading the exact same file. */
+  isSameFileContinuation?: boolean;
   /** True when the next step starts a new conversation turn. */
   isNewTurnStart?: boolean;
   nextTurnIndex?: number;
@@ -734,10 +736,19 @@ function areParallelSteps(a?: TourStep, b?: TourStep): boolean {
 /** Return the previous step's title and finding summary so Step 2+ can link back cleanly. */
 export function getPriorStepAnchor(
   session: TourSession | null,
-  activeIndex: number
+  activeIndex: number,
+  orderedStepIndices?: readonly number[]
 ): PriorStepAnchor | null {
-  if (!session || activeIndex <= 0) return null;
-  const prev = session.steps[activeIndex - 1];
+  if (!session) return null;
+  let prevIndex = activeIndex - 1;
+  if (orderedStepIndices && orderedStepIndices.length === session.steps.length) {
+    const pos = orderedStepIndices.indexOf(activeIndex);
+    if (pos <= 0) return null;
+    prevIndex = orderedStepIndices[pos - 1];
+  } else if (activeIndex <= 0) {
+    return null;
+  }
+  const prev = session.steps[prevIndex];
   const curr = session.steps[activeIndex];
   if (!prev) return null;
   const title =
@@ -753,7 +764,7 @@ export function getPriorStepAnchor(
     curr?.turnPrompt ||
     session.turns?.find((t) => t.turnIndex === curr?.turnIndex)?.prompt;
   return {
-    stepIndex: activeIndex - 1,
+    stepIndex: prevIndex,
     title,
     whatFound,
     ...(isParallelWithPrior ? { isParallelWithPrior: true } : {}),
@@ -771,11 +782,18 @@ export function getPriorStepAnchor(
 /** Return the immediate next step's compact label and whether it ran in parallel with the active step. */
 export function getNextStepLink(
   session: TourSession | null,
-  activeIndex: number
+  activeIndex: number,
+  orderedStepIndices?: readonly number[]
 ): NextStepLinkInfo | null {
   if (!session || activeIndex < 0) return null;
+  let nextIndex = activeIndex + 1;
+  if (orderedStepIndices && orderedStepIndices.length === session.steps.length) {
+    const pos = orderedStepIndices.indexOf(activeIndex);
+    if (pos < 0 || pos >= orderedStepIndices.length - 1) return null;
+    nextIndex = orderedStepIndices[pos + 1];
+  }
   const curr = session.steps[activeIndex];
-  const next = session.steps[activeIndex + 1];
+  const next = session.steps[nextIndex];
   if (!curr || !next) return null;
   const nextAction = formatStepAction(next);
   let targetLabel: string | undefined;
@@ -785,14 +803,20 @@ export function getNextStepLink(
     targetLabel = clipOneLine(nextAction.targetLabel, 36);
   }
   const isNewTurnStart = isCrossTurnPair(curr, next);
+  const isSameFileContinuation =
+    !isNewTurnStart &&
+    curr.actionKind === "read" &&
+    next.actionKind === "read" &&
+    Boolean(curr.primaryFile && curr.primaryFile === next.primaryFile);
   const nextTurnPrompt =
     next.turnPrompt ||
     session.turns?.find((t) => t.turnIndex === next.turnIndex)?.prompt;
   return {
-    stepIndex: next.index ?? activeIndex + 1,
+    stepIndex: next.index ?? nextIndex,
     toolLabel: nextAction.toolLabel,
     targetLabel,
     isParallelWithCurrent: !isNewTurnStart && areParallelSteps(curr, next),
+    ...(isSameFileContinuation ? { isSameFileContinuation: true } : {}),
     ...(isNewTurnStart
       ? {
           isNewTurnStart: true,
@@ -2975,4 +2999,93 @@ export function tokenizeRichHighlights(
 
   pushPlainUpTo(text.length);
   return segments.length ? segments : [{ text }];
+}
+
+export type CodeFindKeyAction =
+  | { type: "step-find"; delta: 1 | -1 }
+  | { type: "toggle-case" }
+  | { type: "toggle-whole-word" }
+  | { type: "close-find" }
+  | { type: "step-selection"; delta: 1 | -1 };
+
+export interface CodeFindKeyInput {
+  key: string;
+  code?: string;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  shiftKey: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
+  findOpen: boolean;
+  canFind: boolean;
+  inFindBar: boolean;
+  inFindInput: boolean;
+  inCodePane: boolean;
+  inViewer: boolean;
+  inEditableOther: boolean;
+  hasSelectionOccurrences: boolean;
+  pickerOrSymbolOpen: boolean;
+}
+
+/** Resolve keyboard shortcuts for CodeViewer's in-file find bar and selection occurrence navigator. */
+export function resolveCodeFindKeyAction(input: CodeFindKeyInput): CodeFindKeyAction | null {
+  if (input.isComposing || input.keyCode === 229) return null;
+
+  const lowerKey = input.key.toLowerCase();
+  const noMods = !input.ctrlKey && !input.metaKey && !input.altKey && !input.shiftKey;
+  const noCtrlMetaAlt = !input.ctrlKey && !input.metaKey && !input.altKey;
+  const altOnly = input.altKey && !input.ctrlKey && !input.metaKey && !input.shiftKey;
+  const ctrlOrMeta = (input.ctrlKey || input.metaKey) && !input.altKey;
+
+  if (input.findOpen && input.canFind) {
+    if (input.key === "Escape") {
+      if (input.inFindBar) return { type: "close-find" };
+      if (!input.pickerOrSymbolOpen && input.inViewer) return { type: "close-find" };
+      return null;
+    }
+
+    if (input.inFindBar) {
+      if (noMods && input.key === "ArrowDown") return { type: "step-find", delta: 1 };
+      if (noMods && input.key === "ArrowUp") return { type: "step-find", delta: -1 };
+      if (input.inFindInput && noCtrlMetaAlt && input.key === "Enter") {
+        return { type: "step-find", delta: input.shiftKey ? -1 : 1 };
+      }
+      if (altOnly && (input.code === "KeyC" || lowerKey === "c")) return { type: "toggle-case" };
+      if (altOnly && (input.code === "KeyW" || lowerKey === "w")) return { type: "toggle-whole-word" };
+    }
+
+    if (noCtrlMetaAlt && input.key === "F3") {
+      return { type: "step-find", delta: input.shiftKey ? -1 : 1 };
+    }
+    if (ctrlOrMeta && (input.code === "KeyG" || lowerKey === "g")) {
+      return { type: "step-find", delta: input.shiftKey ? -1 : 1 };
+    }
+    if (
+      altOnly &&
+      (input.key === "ArrowDown" || input.key === "ArrowUp") &&
+      (input.inFindBar || input.inViewer || !input.inEditableOther)
+    ) {
+      return { type: "step-find", delta: input.key === "ArrowDown" ? 1 : -1 };
+    }
+    if (input.inCodePane && noCtrlMetaAlt && input.key === "Enter") {
+      return { type: "step-find", delta: input.shiftKey ? -1 : 1 };
+    }
+    if (input.inViewer && !input.inEditableOther && altOnly) {
+      if (input.code === "KeyC" || lowerKey === "c") return { type: "toggle-case" };
+      if (input.code === "KeyW" || lowerKey === "w") return { type: "toggle-whole-word" };
+    }
+    return null;
+  }
+
+  if (!input.findOpen && input.hasSelectionOccurrences && !input.inEditableOther && !input.pickerOrSymbolOpen) {
+    if (noCtrlMetaAlt && input.key === "F3") {
+      return { type: "step-selection", delta: input.shiftKey ? -1 : 1 };
+    }
+    if (altOnly && (input.key === "ArrowDown" || input.key === "ArrowUp")) {
+      return { type: "step-selection", delta: input.key === "ArrowDown" ? 1 : -1 };
+    }
+  }
+
+  return null;
 }

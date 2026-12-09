@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
+  BookOpen,
   Brain,
   ChevronDown,
   ChevronLeft,
@@ -9,6 +10,7 @@ import {
   FileCode2,
   Flame,
   GitBranch,
+  Layers,
   MessageSquare,
   Pause,
   PencilLine,
@@ -37,6 +39,11 @@ import {
   STEP_RENDER_BATCH,
   type StepFilterKind
 } from "../features/guide/guideStageModel.js";
+import {
+  buildReadingOrder,
+  type ReadingOrderModel,
+  type StepOrderMode
+} from "../lib/readingOrder.js";
 import {
   analyzeStepContractBridge,
   buildFallbackNextStepUsage,
@@ -71,6 +78,9 @@ interface GuideDockProps {
   activeHoverTarget?: CodeHoverTarget | null;
   session: TourSession | null;
   activeStep: TourStep | null;
+  stepOrderMode?: StepOrderMode;
+  readingOrder?: ReadingOrderModel;
+  onChangeStepOrderMode?: (mode: StepOrderMode) => void;
   popover: GuidePopover;
   pinBlast: boolean;
   collapsed?: boolean;
@@ -137,6 +147,9 @@ export function GuideDock({
   activeHoverTarget = null,
   session,
   activeStep,
+  stepOrderMode = "execution",
+  readingOrder: readingOrderProp,
+  onChangeStepOrderMode,
   popover,
   pinBlast,
   collapsed = false,
@@ -182,12 +195,17 @@ export function GuideDock({
 
   const steps = session?.steps ?? [];
   const activeIndex = session?.activeStepIndex ?? 0;
-  const remainingSteps = Math.max(0, steps.length - 1 - activeIndex);
+  const readingOrder = useMemo(
+    () => readingOrderProp ?? buildReadingOrder(session, stepOrderMode, graph ?? null),
+    [graph, readingOrderProp, session, stepOrderMode]
+  );
+  const activeDisplayPos = readingOrder.positionByStepIndex.get(activeIndex) ?? activeIndex;
+  const remainingSteps = Math.max(0, steps.length - 1 - activeDisplayPos);
   const isStreaming = session?.status === "running" || session?.status === "watching";
   const speed = AUTOPLAY_SPEEDS[speedIndex] ?? AUTOPLAY_SPEEDS[1];
-  const prevIndexRef = useRef<number>(activeIndex);
+  const prevPosRef = useRef<number>(activeDisplayPos);
   const stepDirection: "forward" | "backward" =
-    activeIndex < prevIndexRef.current ? "backward" : "forward";
+    activeDisplayPos < prevPosRef.current ? "backward" : "forward";
   const onNextRef = useRef(onNext);
   onNextRef.current = onNext;
   const hoverTimerRef = useRef<number | null>(null);
@@ -195,8 +213,8 @@ export function GuideDock({
   onHoverTargetRef.current = onHoverTarget;
 
   useEffect(() => {
-    prevIndexRef.current = activeIndex;
-  }, [activeIndex]);
+    prevPosRef.current = activeDisplayPos;
+  }, [activeDisplayPos]);
 
   useEffect(() => {
     setAutoPlaying(false);
@@ -213,8 +231,8 @@ export function GuideDock({
   }, [stepsFilter, stepsQuery]);
 
   const stageModel = useMemo(
-    () => buildStageModel(session, activeIndex),
-    [activeIndex, session]
+    () => buildStageModel(session, activeIndex, readingOrder.orderedStepIndices),
+    [activeIndex, readingOrder.orderedStepIndices, session]
   );
 
   useEffect(() => {
@@ -258,7 +276,7 @@ export function GuideDock({
 
   useEffect(() => {
     if (!autoPlaying) return;
-    if (steps.length <= 1 || popover !== "none" || activeIndex >= steps.length - 1) {
+    if (steps.length <= 1 || popover !== "none" || activeDisplayPos >= steps.length - 1) {
       setAutoPlaying(false);
       return;
     }
@@ -266,7 +284,7 @@ export function GuideDock({
       onNextRef.current();
     }, speed.ms);
     return () => clearTimeout(timer);
-  }, [activeIndex, autoPlaying, popover, speed.ms, steps.length]);
+  }, [activeDisplayPos, autoPlaying, popover, speed.ms, steps.length]);
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
@@ -293,14 +311,14 @@ export function GuideDock({
         e.preventDefault();
         setAutoPlaying((playing) => {
           if (playing) return false;
-          if (activeIndex >= steps.length - 1) onSelect(0);
+          if (activeDisplayPos >= steps.length - 1) onSelect(readingOrder.orderedStepIndices[0] ?? 0);
           return true;
         });
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeIndex, onSelect, steps.length]);
+  }, [activeDisplayPos, onSelect, readingOrder.orderedStepIndices, steps.length]);
 
   useEffect(() => {
     if (popover === "none") return;
@@ -327,7 +345,7 @@ export function GuideDock({
       return;
     }
     if (popover !== "none") onSetPopover("none");
-    if (activeIndex >= steps.length - 1) onSelect(0);
+    if (activeDisplayPos >= steps.length - 1) onSelect(readingOrder.orderedStepIndices[0] ?? 0);
     setAutoPlaying(true);
   };
 
@@ -537,8 +555,13 @@ export function GuideDock({
   const hitCount = activeStep.searchHits?.length ?? 0;
   const copiedCot = copiedStep === activeStep.id;
   const grounding = activeStep.narrator.grounding;
-  const priorAnchor = getPriorStepAnchor(session, activeIndex);
-  const nextStepLink = getNextStepLink(session, activeIndex);
+  const priorAnchor = getPriorStepAnchor(session, activeIndex, readingOrder.orderedStepIndices);
+  const nextStepLink = getNextStepLink(session, activeIndex, readingOrder.orderedStepIndices);
+  const fileSegmentGroup = readingOrder.fileSegmentsByStepIndex.get(activeIndex) ?? null;
+  const activeOrderNote =
+    stepOrderMode === "reading" && readingOrder.hasReordering
+      ? (readingOrder.stepNoteByIndex.get(activeIndex) ?? null)
+      : null;
   const discardedText = sanitizeDiscardedHypothesis(activeStep.narrator.discardedHypothesis);
   const whyText = activeStep.narrator.why.trim();
   const isContinuationWhy = activeIndex > 0 && whyText.length > 220;
@@ -579,14 +602,14 @@ export function GuideDock({
         {stageModel.scrubberItems.length > 0 && (
           <div className="guide-progress-strip" aria-label="步骤进度条">
             {stageModel.scrubberItems.map((seg) => {
-              const isActiveSeg = activeIndex >= seg.start && activeIndex <= seg.end;
-              const isVisitedSeg = activeIndex > seg.end;
-              const isAutoSeg = autoPlaying && isActiveSeg && activeIndex < steps.length - 1;
+              const isActiveSeg = activeDisplayPos >= seg.start && activeDisplayPos <= seg.end;
+              const isVisitedSeg = activeDisplayPos > seg.end;
+              const isAutoSeg = autoPlaying && isActiveSeg && activeDisplayPos < steps.length - 1;
               const repStep = steps[seg.targetIdx];
               const tip =
                 seg.end > seg.start
-                  ? `#${seg.start + 1}–#${seg.end + 1} · ${repStep?.narrator?.title || repStep?.toolSummary || ""}`
-                  : `#${seg.start + 1} ${repStep?.narrator?.title || repStep?.toolSummary || ""}`;
+                  ? `第 ${seg.start + 1}–${seg.end + 1} 步 · #${seg.targetIdx + 1} ${repStep?.narrator?.title || repStep?.toolSummary || ""}`
+                  : `#${seg.targetIdx + 1} ${repStep?.narrator?.title || repStep?.toolSummary || ""}`;
               return (
                 <button
                   key={isAutoSeg ? `${seg.id}-auto-${speed.ms}` : seg.id}
@@ -606,7 +629,7 @@ export function GuideDock({
                     onSelect(seg.targetIdx);
                   }}
                   title={tip}
-                  aria-label={`跳转到第 ${seg.start + 1} 步`}
+                  aria-label={`跳转到第 ${seg.targetIdx + 1} 步`}
                   aria-current={isActiveSeg ? "step" : undefined}
                   tabIndex={-1}
                 />
@@ -659,6 +682,32 @@ export function GuideDock({
                   <ChevronDown size={10} />
                 </button>
               )}
+              {readingOrder.hasReordering && onChangeStepOrderMode && (
+                <button
+                  type="button"
+                  className={`guide-order-toggle${stepOrderMode === "reading" ? " is-reading" : ""}`}
+                  aria-pressed={stepOrderMode === "reading"}
+                  onClick={() =>
+                    onChangeStepOrderMode(stepOrderMode === "reading" ? "execution" : "reading")
+                  }
+                  title={
+                    stepOrderMode === "reading"
+                      ? `阅读序：已自动将 ${readingOrder.reorderedCount} 处被并行调用打断的同文件续读聚拢到一起，点击切回原始执行时间序`
+                      : `执行序：按模型原始调用时间线展示；检测到 ${readingOrder.reorderedCount} 处同文件续读被并行打断，点击切到阅读序`
+                  }
+                >
+                  {stepOrderMode === "reading" ? <BookOpen size={11} /> : <Layers size={11} />}
+                  <span>{stepOrderMode === "reading" ? "阅读序" : "执行序"}</span>
+                </button>
+              )}
+              {activeOrderNote && (
+                <span
+                  className={`guide-order-pill is-${activeOrderNote.kind}`}
+                  title={activeOrderNote.tooltip}
+                >
+                  {activeOrderNote.label}
+                </span>
+              )}
             </div>
 
             <div
@@ -697,7 +746,7 @@ export function GuideDock({
               <button
                 type="button"
                 className="btn btn-sm"
-                disabled={activeIndex <= 0}
+                disabled={activeDisplayPos <= 0}
                 onClick={() => {
                   setAutoPlaying(false);
                   onPrev();
@@ -712,17 +761,21 @@ export function GuideDock({
                 type="button"
                 className={`step-count-btn ${popover === "steps" ? "open" : ""}`}
                 onClick={() => togglePopover("steps")}
-                title="查看全部步骤"
+                title={
+                  activeDisplayPos !== activeIndex
+                    ? `阅读序第 ${activeDisplayPos + 1} / ${steps.length} 步（原执行序 #${activeIndex + 1}）· 点击查看全部步骤`
+                    : "查看全部步骤"
+                }
                 aria-haspopup="dialog"
                 aria-expanded={popover === "steps"}
               >
-                {activeIndex + 1} / {steps.length}
+                {activeDisplayPos + 1} / {steps.length}
               </button>
 
               <button
                 type="button"
                 className={`btn btn-sm btn-primary guide-next-btn${remainingSteps > 0 ? " has-more" : ""}`}
-                disabled={activeIndex >= steps.length - 1}
+                disabled={activeDisplayPos >= steps.length - 1}
                 onClick={() => {
                   setAutoPlaying(false);
                   onNext();
@@ -766,6 +819,8 @@ export function GuideDock({
               renderActionIcon={renderActionIcon}
               priorAnchor={priorAnchor}
               nextStepLink={nextStepLink}
+              fileSegmentGroup={fileSegmentGroup}
+              readingOrderNote={activeOrderNote}
               discardedText={discardedText}
               whyText={whyText}
               isContinuationWhy={isContinuationWhy}
@@ -1005,6 +1060,9 @@ export function GuideDock({
         activeIndex={activeIndex}
         steps={steps}
         stageModel={stageModel}
+        stepOrderMode={stepOrderMode}
+        readingOrder={readingOrder}
+        onChangeStepOrderMode={onChangeStepOrderMode}
         evidence={evidence}
         pinBlast={pinBlast}
         hitCount={hitCount}

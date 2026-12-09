@@ -538,7 +538,7 @@ export function App() {
           return {
             title: "步骤精讲",
             meta: wb.session?.steps.length
-              ? `#${(wb.session.activeStepIndex ?? 0) + 1}/${wb.session.steps.length}`
+              ? `${(wb.readingOrder.positionByStepIndex.get(wb.session.activeStepIndex ?? 0) ?? (wb.session.activeStepIndex ?? 0)) + 1}/${wb.session.steps.length}`
               : undefined,
             content: wb.activeStep ? (
               <GuideDock
@@ -549,6 +549,9 @@ export function App() {
                 activeHoverTarget={hoverTarget ?? pinnedTarget}
                 session={wb.session}
                 activeStep={wb.activeStep}
+                stepOrderMode={wb.stepOrderMode}
+                readingOrder={wb.readingOrder}
+                onChangeStepOrderMode={wb.setStepOrderMode}
                 popover={guidePopover}
                 pinBlast={pinBlast}
                 collapsed={guideCollapsed}

@@ -33,6 +33,7 @@ import {
   pickPreferredStepFile,
   sanitizeDiscardedHypothesis,
   resolveAutoToolPaneLayout,
+  resolveCodeFindKeyAction,
   tokenizeResultMentions,
   tokenizeRichHighlights
 } from "./stepPresentation.js";
@@ -2045,5 +2046,81 @@ describe("stepPresentation", () => {
     expect(action.targetFile).toBe("traceperf/comparator.py");
     expect(action.diffStats).toEqual({ additions: 2, deletions: 1, fileCount: 1 });
     expect(action.scopeMetric).toBe("+2 / -1 行");
+  });
+
+  it("resolves CodeViewer find-bar and selection-occurrence keyboard shortcuts safely", () => {
+    const base = {
+      key: "",
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      isComposing: false,
+      findOpen: true,
+      canFind: true,
+      inFindBar: true,
+      inFindInput: true,
+      inCodePane: false,
+      inViewer: true,
+      inEditableOther: false,
+      hasSelectionOccurrences: false,
+      pickerOrSymbolOpen: false
+    };
+
+    // ArrowDown / ArrowUp / Enter / Shift+Enter inside find input
+    expect(resolveCodeFindKeyAction({ ...base, key: "ArrowDown" })).toEqual({ type: "step-find", delta: 1 });
+    expect(resolveCodeFindKeyAction({ ...base, key: "ArrowUp" })).toEqual({ type: "step-find", delta: -1 });
+    expect(resolveCodeFindKeyAction({ ...base, key: "Enter" })).toEqual({ type: "step-find", delta: 1 });
+    expect(resolveCodeFindKeyAction({ ...base, key: "Enter", shiftKey: true })).toEqual({ type: "step-find", delta: -1 });
+
+    // ArrowLeft / ArrowRight stay free for editing inside find input
+    expect(resolveCodeFindKeyAction({ ...base, key: "ArrowLeft" })).toBeNull();
+    expect(resolveCodeFindKeyAction({ ...base, key: "ArrowRight" })).toBeNull();
+
+    // IME composition must never be hijacked
+    expect(resolveCodeFindKeyAction({ ...base, key: "ArrowDown", isComposing: true })).toBeNull();
+    expect(resolveCodeFindKeyAction({ ...base, key: "Enter", keyCode: 229 })).toBeNull();
+
+    // Alt+C / Alt+W toggle flags (including macOS Option key via event.code)
+    expect(resolveCodeFindKeyAction({ ...base, key: "ç", code: "KeyC", altKey: true })).toEqual({ type: "toggle-case" });
+    expect(resolveCodeFindKeyAction({ ...base, key: "∑", code: "KeyW", altKey: true })).toEqual({ type: "toggle-whole-word" });
+
+    // Focus on a button inside find bar: ArrowUp/Down still step matches, Enter stays native button click
+    expect(resolveCodeFindKeyAction({ ...base, key: "ArrowDown", inFindInput: false })).toEqual({ type: "step-find", delta: 1 });
+    expect(resolveCodeFindKeyAction({ ...base, key: "Enter", inFindInput: false })).toBeNull();
+
+    // Focus inside code pane while find bar is open: plain ArrowDown scrolls code, Alt+ArrowDown / F3 / Ctrl+G / Enter step matches
+    const inPane = { ...base, inFindBar: false, inFindInput: false, inCodePane: true };
+    expect(resolveCodeFindKeyAction({ ...inPane, key: "ArrowDown" })).toBeNull();
+    expect(resolveCodeFindKeyAction({ ...inPane, key: "ArrowDown", altKey: true })).toEqual({ type: "step-find", delta: 1 });
+    expect(resolveCodeFindKeyAction({ ...inPane, key: "ArrowUp", altKey: true })).toEqual({ type: "step-find", delta: -1 });
+    expect(resolveCodeFindKeyAction({ ...inPane, key: "F3" })).toEqual({ type: "step-find", delta: 1 });
+    expect(resolveCodeFindKeyAction({ ...inPane, key: "F3", shiftKey: true })).toEqual({ type: "step-find", delta: -1 });
+    expect(resolveCodeFindKeyAction({ ...inPane, key: "g", code: "KeyG", ctrlKey: true })).toEqual({ type: "step-find", delta: 1 });
+    expect(resolveCodeFindKeyAction({ ...inPane, key: "G", code: "KeyG", metaKey: true, shiftKey: true })).toEqual({ type: "step-find", delta: -1 });
+    expect(resolveCodeFindKeyAction({ ...inPane, key: "Enter" })).toEqual({ type: "step-find", delta: 1 });
+    expect(resolveCodeFindKeyAction({ ...inPane, key: "Escape" })).toEqual({ type: "close-find" });
+
+    // Focus inside external editable (e.g. chat textarea) ignores plain/Alt arrows and Escape
+    const inChat = { ...base, inFindBar: false, inFindInput: false, inViewer: false, inEditableOther: true };
+    expect(resolveCodeFindKeyAction({ ...inChat, key: "ArrowDown" })).toBeNull();
+    expect(resolveCodeFindKeyAction({ ...inChat, key: "ArrowDown", altKey: true })).toBeNull();
+    expect(resolveCodeFindKeyAction({ ...inChat, key: "Escape" })).toBeNull();
+    expect(resolveCodeFindKeyAction({ ...inChat, key: "F3" })).toEqual({ type: "step-find", delta: 1 });
+
+    // When find bar is closed and selection occurrences are active: F3 & Alt+Arrow step occurrences
+    const selActive = {
+      ...base,
+      findOpen: false,
+      inFindBar: false,
+      inFindInput: false,
+      inCodePane: true,
+      hasSelectionOccurrences: true
+    };
+    expect(resolveCodeFindKeyAction({ ...selActive, key: "F3" })).toEqual({ type: "step-selection", delta: 1 });
+    expect(resolveCodeFindKeyAction({ ...selActive, key: "F3", shiftKey: true })).toEqual({ type: "step-selection", delta: -1 });
+    expect(resolveCodeFindKeyAction({ ...selActive, key: "ArrowDown", altKey: true })).toEqual({ type: "step-selection", delta: 1 });
+    expect(resolveCodeFindKeyAction({ ...selActive, key: "ArrowUp", altKey: true })).toEqual({ type: "step-selection", delta: -1 });
+    expect(resolveCodeFindKeyAction({ ...selActive, key: "ArrowDown" })).toBeNull();
   });
 });
