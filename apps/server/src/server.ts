@@ -1,14 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { existsSync } from "node:fs";
-import { readFile, realpath, stat } from "node:fs/promises";
-import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
+import { lstat, readFile, realpath, stat } from "node:fs/promises";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
 import { detectLanguage, scanCodeGraph } from "@thought-tour/code-graph";
 import { computeTrajectoryDiff, distillConversationTasks, type NarratorChatInput } from "@thought-tour/narrator";
 import {
-  discoverAgentSessions, parseAgentSessionFile, parseExternalConversation, readRepositoryText,
+  CODEX_LOG_NAME, discoverAgentSessions, DSH_LOG_NAME, loadSubagentTrajectory, parseAgentSessionFile, parseExternalConversation, readRepositoryText,
   RepositoryPathError, resolveAllowedAgentSessionPath, runAcpAgentTask, runLocalGuidedTask, runOpenCotTask
 } from "@thought-tour/trace-ingest";
 import {
@@ -28,10 +28,13 @@ import {
   type ModelApiStyle,
   type ReasoningEffort,
   type SessionForkOrigin,
+  type SubagentRunSummary,
   type TourSession,
-  type TourStep
+  type TourStep,
+  type WorkspaceGitDiffScope
 } from "@thought-tour/shared";
 import { SESSION_ID } from "./session-history.js";
+import { validateGitDiffRef, WORKSPACE_GIT_DIFF_SCOPES } from "./session-net-diff.js";
 import {
   browseLocalDirectory,
   DirectoryPickerError,
@@ -475,6 +478,48 @@ function inside(root: string, path: string): boolean {
   return !!rel && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
 }
 
+async function subagentLogPath(state: WorkbenchState, session: TourSession, run: SubagentRunSummary): Promise<string> {
+  if (typeof run.logPath !== "string" || !isAbsolute(run.logPath)) {
+    throw new InputError("Subagent log path is not allowed", 403);
+  }
+  const canonical = await realpath(run.logPath).catch(() => "");
+  if (!canonical) throw new InputError("Subagent log is unavailable", 404);
+  const file = await lstat(canonical).catch(() => null);
+  const name = basename(canonical);
+  const homes = state.agentHomes;
+  let root: string | undefined;
+  let logNameAllowed = false;
+  switch (run.logFormat) {
+    case "dsh-session":
+      root = homes.dshHome && join(homes.dshHome, "sessions");
+      logNameAllowed = DSH_LOG_NAME.test(name);
+      break;
+    case "claude-subagents":
+      root = homes.claudeHome && join(homes.claudeHome, "projects");
+      logNameAllowed = /^agent-[a-z0-9_-]+\.jsonl$/i.test(name) && basename(dirname(canonical)) === "subagents";
+      break;
+    case "codex-rollout":
+      root = homes.codexHome && join(homes.codexHome, "sessions");
+      logNameAllowed = CODEX_LOG_NAME.test(name);
+      break;
+  }
+  if (!file?.isFile() || file.nlink !== 1 || !logNameAllowed) {
+    throw new InputError("Subagent log path is not allowed", 403);
+  }
+  const allowed = (dir: string) => inside(dir, canonical) && Boolean(relativeRepositoryPath(relative(dir, canonical).split(sep).join("/")));
+  const knownRoot = root && await realpath(root).catch(() => "");
+  const parent = session.dshLogPath && await realpath(session.dshLogPath).catch(() => "");
+  if (parent !== canonical) {
+    if (knownRoot && inside(knownRoot, canonical)) {
+      if (allowed(knownRoot)) return canonical;
+    } else if (parent && !dirname(parent).split(sep).some(sensitiveName)
+      && (await lstat(parent).catch(() => null))?.isFile() && allowed(dirname(parent))) {
+      return canonical;
+    }
+  }
+  throw new InputError("Subagent log path is not allowed", 403);
+}
+
 async function serveWeb(
   pathname: string,
   root: string,
@@ -833,7 +878,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         const initialGraphHint = override
           ? (state.graph?.repoRoot === override ? state.graph : undefined)
           : state.graph;
-        let { meta, steps, userPrompts, turns } = await parseAgentSessionFile(logPath, initialGraphHint, agent)
+        let { meta, steps, userPrompts, turns, subagentRuns } = await parseAgentSessionFile(logPath, initialGraphHint, agent)
           .catch(() => { throw new InputError("Could not parse agent session log", 422); });
         const graph = override
           ? (state.graph?.repoRoot === override ? state.graph : await workspace(override))
@@ -842,7 +887,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
             : null;
         const importGraph = graph ?? (!meta.cwd ? state.graph : null);
         if (importGraph && importGraph !== initialGraphHint && importGraph.repoRoot !== initialGraphHint?.repoRoot) {
-          ({ meta, steps, userPrompts, turns } = await parseAgentSessionFile(logPath, importGraph, agent)
+          ({ meta, steps, userPrompts, turns, subagentRuns } = await parseAgentSessionFile(logPath, importGraph, agent)
             .catch(() => { throw new InputError("Could not parse agent session log", 422); }));
         }
         if (closing) throw new InputError("Server is closing", 503);
@@ -856,6 +901,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           sourceKind, agentSource: agent, status: liveWatch ? "watching" : "completed",
           actorModel: meta.model, dshLogPath: logPath,
           ...(turns?.length ? { turns } : {}),
+          ...(subagentRuns?.length ? { subagentRuns } : {}),
           seenRawStepIds: steps.map((s) => s.id),
           ...(prunedImport.removedCount > 0
             ? {
@@ -1359,8 +1405,40 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       if (state.session !== session) throw new InputError("Session changed during analysis", 409);
       return json(200, { dossier: session.dossier ?? null, activeSkillId: session.activeSkillId });
     }
+    if (method === "GET" && path === "/api/workspace/git-diff") {
+      const rawScope = url.searchParams.get("scope")?.trim() || "worktree";
+      if (!WORKSPACE_GIT_DIFF_SCOPES.has(rawScope as WorkspaceGitDiffScope)) {
+        throw new InputError("Invalid git diff scope", 400);
+      }
+      const scope = rawScope as WorkspaceGitDiffScope;
+      const rawRef = url.searchParams.get("ref") ?? undefined;
+      let ref: string | undefined;
+      if (scope === "ref") {
+        const validated = validateGitDiffRef(rawRef);
+        if (!validated) throw new InputError("Invalid git ref", 400);
+        ref = validated;
+      }
+      return json(200, await state.getWorkspaceGitDiff({ scope, ref }));
+    }
     if (method === "GET" && path === "/api/session/net-diff") {
       return json(200, await state.getSessionNetDiff());
+    }
+    const subagentRoute = method === "GET" ? /^\/api\/session\/subagent\/([^/]+)$/.exec(path) : null;
+    if (subagentRoute) {
+      const session = state.session;
+      if (!session) throw new InputError("No active session", 404);
+      let runId: string;
+      try {
+        runId = decodeURIComponent(subagentRoute[1]);
+      } catch {
+        throw new InputError("Invalid subagent run ID", 400);
+      }
+      const run = session.subagentRuns?.find((entry) => entry.id === runId);
+      if (!run) throw new InputError("Subagent run not found", 404);
+      const logPath = run.logPath === undefined ? undefined : await subagentLogPath(state, session, run);
+      const result = await loadSubagentTrajectory({ ...run, logPath }, state.graph)
+        .catch(() => { throw new InputError("Could not parse subagent session log", 422); });
+      return json(200, result);
     }
     if (method === "GET" && path === "/api/session/audit") {
       const session = state.session;

@@ -62,6 +62,7 @@ import {
   classifyStepNoise,
   compactTurnPrompt,
   extractStepEditDiff,
+  isInjectedUserPrompt,
   isNoisePath,
   pruneNoiseSteps,
   resolveStepCommandVerification,
@@ -93,6 +94,7 @@ import {
   type StepNoiseClassification,
   type StepNoiseReason,
   type StepPinnedNote,
+  type SubagentRunSummary,
   type TourSession,
   type TourSourceKind,
   type TourStep,
@@ -110,8 +112,8 @@ import {
 } from "./config-store.js";
 import { buildNarratorInput, NarrationScheduler } from "./narration-scheduler.js";
 import { SecretVault } from "./secrets.js";
-import { hasSessionContent, SESSION_ID, SessionHistory } from "./session-history.js";
-import { buildSessionNetDiff, type SessionNetDiff } from "./session-net-diff.js";
+import { compactSubagentRuns, hasSessionContent, SESSION_ID, SessionHistory } from "./session-history.js";
+import { buildSessionNetDiff, buildWorkspaceGitDiff, type SessionNetDiff } from "./session-net-diff.js";
 import { SessionTelemetryTracker } from "./telemetry-store.js";
 import { type ClientRole, WsClientHub } from "./ws-hub.js";
 
@@ -773,6 +775,14 @@ export class WorkbenchState {
     return this.safe(await buildSessionNetDiff(session, this.redact));
   }
 
+  async getWorkspaceGitDiff(
+    options: { scope?: import("@thought-tour/shared").WorkspaceGitDiffScope; ref?: string } = {}
+  ): Promise<import("@thought-tour/shared").WorkspaceGitDiffResponse> {
+    const repoRoot = this.graph?.repoRoot ?? this.session?.repoRoot;
+    if (!repoRoot) throw new InputError("Select a workspace first", 409);
+    return this.safe(await buildWorkspaceGitDiff(repoRoot, options, this.redact));
+  }
+
   private backfillStepChanges(session: TourSession): boolean {
     const root = session.repoRoot;
     const normalizePath = (path: string) => normalizeCandidateRepoPath(path, root);
@@ -785,11 +795,26 @@ export class WorkbenchState {
           step.editDiff = diff;
           changed = true;
         }
-      } else if (step.actionKind === "bash" && !step.commandVerification) {
-        const verification = filterCommandFailureLocations(root, resolveStepCommandVerification(this.safe(step), normalizePath));
-        if (verification) {
-          step.commandVerification = verification;
-          changed = true;
+      } else if (step.actionKind === "bash") {
+        if (!step.commandVerification) {
+          const verification = filterCommandFailureLocations(root, resolveStepCommandVerification(this.safe(step), normalizePath));
+          if (verification) {
+            step.commandVerification = verification;
+            changed = true;
+          }
+        }
+        if (!step.editDiff) {
+          const diff = filterRepositoryEditDiff(root, extractStepEditDiff(this.safe(step), { normalizePath }));
+          if (diff) {
+            step.editDiff = diff;
+            if (!step.primaryFile && diff.files[0]?.filePath) {
+              step.primaryFile = diff.files[0].filePath;
+            }
+            if (step.targetFiles.length === 0 && diff.files.length > 0) {
+              step.targetFiles = diff.files.map((f) => f.filePath);
+            }
+            changed = true;
+          }
         }
       }
     }
@@ -999,6 +1024,7 @@ export class WorkbenchState {
       dshLogPath?: string;
       forkOrigin?: SessionForkOrigin;
       turns?: ConversationTurnSummary[];
+      subagentRuns?: SubagentRunSummary[];
       seenRawStepIds?: string[];
       filteredNoiseCount?: number;
       filteredNoiseBreakdown?: Partial<Record<StepNoiseReason, number>>;
@@ -1016,7 +1042,7 @@ export class WorkbenchState {
   private createSession(
     options: Pick<
       TourSession,
-      "title" | "task" | "repoRoot" | "sourceKind" | "agentSource" | "status" | "actorModel" | "dshLogPath" | "forkOrigin" | "turns" | "seenRawStepIds" | "filteredNoiseCount" | "filteredNoiseBreakdown" | "filteredNoiseSteps"
+      "title" | "task" | "repoRoot" | "sourceKind" | "agentSource" | "status" | "actorModel" | "dshLogPath" | "forkOrigin" | "turns" | "subagentRuns" | "seenRawStepIds" | "filteredNoiseCount" | "filteredNoiseBreakdown" | "filteredNoiseSteps"
     >,
     steps: TourStep[] = [],
     importedPrompts: string[] = []
@@ -1025,8 +1051,9 @@ export class WorkbenchState {
     this.sessionActorOverride = undefined;
     const acpNarrator = this.config.narrator.enabled ? this.resolveAcpEndpoint("narrator") : null;
     const now = new Date().toISOString();
+    const { subagentRuns, ...sessionOptions } = options;
     const session: TourSession = {
-      ...options,
+      ...sessionOptions,
       id: randomUUID(),
       steps: [],
       activeStepIndex: options.forkOrigin ? (steps.length ? steps.length - 1 : -1) : steps.length ? 0 : -1,
@@ -1047,6 +1074,7 @@ export class WorkbenchState {
     this.lastDossierStepCount = 0;
     this.importedPrompts = importedPrompts;
     for (const step of steps) this.addStep(session, step, false);
+    this.syncSubagentRuns(session, subagentRuns);
     this.syncSessionTurns(session, options.turns);
     if (options.forkOrigin) {
       this.pendingTurnAnchor = steps.length > 0;
@@ -1562,6 +1590,31 @@ export class WorkbenchState {
     }
   }
 
+  private syncSubagentRuns(session: TourSession, runs?: SubagentRunSummary[]): boolean {
+    const compact = compactSubagentRuns(runs);
+    if (!compact?.length) return false;
+    const parentIndices = new Map(session.steps.map((step) => [step.id, step.index]));
+    const next = compact.map((run) => {
+      const index = run.depth === 1 && run.parentStepId ? parentIndices.get(run.parentStepId) : undefined;
+      return index === undefined ? run : { ...run, parentStepIndex: index };
+    });
+    if (JSON.stringify(session.subagentRuns) === JSON.stringify(next)) return false;
+    session.subagentRuns = next;
+    const byId = new Map(next.map((run) => [run.id, run]));
+    for (const step of session.steps) {
+      const run = step.delegation && byId.get(step.delegation.runId);
+      if (!run) continue;
+      step.delegation = {
+        runId: run.id, label: run.label, agentType: run.agentType, agentModel: run.agentModel,
+        status: run.status, childStepCount: run.stepCount, editedFiles: run.editedFiles
+      };
+    }
+    session.updatedAt = new Date().toISOString();
+    this.scheduleSessionSave();
+    this.broadcast(this.sessionEvent());
+    return true;
+  }
+
   attachExternalWatcher(
     session: TourSession,
     logPath: string,
@@ -1602,6 +1655,7 @@ export class WorkbenchState {
             this.syncSessionTurns(session, meta?.turns);
             this.syncExternalActorMessages(session, cleanAdded, meta?.turns);
           }
+          this.syncSubagentRuns(session, meta?.subagentRuns);
         }).catch(() => undefined);
       }
     });
@@ -1631,21 +1685,36 @@ export class WorkbenchState {
       return { syncedCount: 0, filteredCount: 0, watching: Boolean(this.watcher) };
     }
 
-    // Backfill turn metadata on existing saved steps created prior to turn tracking.
+    // Refresh imported metadata on steps already saved before turn or subagent tracking.
     const parsedById = new Map(parsed.steps.map((s) => [s.id, s]));
     let metadataChanged = false;
     for (const existing of session.steps) {
       const match = parsedById.get(existing.id);
       if (match) {
-        if (!existing.turnIndex && match.turnIndex) {
+        if (match.turnIndex && (!existing.turnIndex || (agent === "dsh" && match.turnIndex !== existing.turnIndex))) {
           existing.turnIndex = match.turnIndex;
+          if (agent === "dsh") existing.turnPrompt = match.turnPrompt;
           metadataChanged = true;
         }
         if (!existing.turnPrompt && match.turnPrompt) {
           existing.turnPrompt = match.turnPrompt;
           metadataChanged = true;
         }
+        if (match.actionKind === "delegate" && (existing.actionKind !== "delegate" || JSON.stringify(existing.delegation) !== JSON.stringify(match.delegation))) {
+          existing.phase = match.phase;
+          existing.actionKind = match.actionKind;
+          existing.delegation = match.delegation;
+          metadataChanged = true;
+        }
       }
+    }
+    const externalTurns = parsed.turns;
+    if (agent === "dsh" && externalTurns?.length && session.turns?.some((turn) => turn.prompt && isInjectedUserPrompt(turn.prompt))) {
+      const prompts = new Set(externalTurns.map((turn) => turn.prompt));
+      session.turns = session.turns.filter((turn) =>
+        turn.turnIndex > externalTurns.length && !isInjectedUserPrompt(turn.prompt) && !prompts.has(turn.prompt))
+        .map(({ turnIndex, prompt, startedAt }) => ({ turnIndex, prompt, startedAt }));
+      metadataChanged = true;
     }
     if (parsed.userPrompts.length) {
       this.importedPrompts = [...new Set([...this.importedPrompts, ...parsed.userPrompts])].slice(-20);
@@ -1681,6 +1750,7 @@ export class WorkbenchState {
       this.scheduleSessionSave();
       this.broadcast(this.sessionEvent());
     }
+    this.syncSubagentRuns(session, parsed.subagentRuns);
 
     if (options.startWatch !== false && !this.closing) {
       this.attachExternalWatcher(session, resolved.canonical, agent, this.graph, parsed.steps);

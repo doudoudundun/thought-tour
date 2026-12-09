@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { constants, type Dirent } from "node:fs";
 import { lstat, mkdir, open, readdir, realpath, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { SavedSessionSummary, TourSession } from "@thought-tour/shared";
+import type { SavedSessionSummary, SubagentRunSummary, TourSession } from "@thought-tour/shared";
 
 export const SESSION_ID = /^[a-zA-Z0-9_-]{8,80}$/;
 const MAX_SESSIONS = 30;
@@ -33,14 +33,25 @@ function compactMessagesForDisk(messages: TourSession["actorMessages"]): TourSes
 export function compactSessionForDisk(session: TourSession): TourSession {
   const actorMessages = compactMessagesForDisk(session.actorMessages);
   const narratorMessages = compactMessagesForDisk(session.narratorMessages);
-  if (actorMessages === session.actorMessages && narratorMessages === session.narratorMessages) {
+  const subagentRuns = compactSubagentRuns(session.subagentRuns);
+  if (actorMessages === session.actorMessages && narratorMessages === session.narratorMessages && subagentRuns === session.subagentRuns) {
     return session;
   }
   return {
     ...session,
     ...(actorMessages !== undefined ? { actorMessages } : {}),
-    ...(narratorMessages !== undefined ? { narratorMessages } : {})
+    ...(narratorMessages !== undefined ? { narratorMessages } : {}),
+    ...(session.subagentRuns !== undefined ? { subagentRuns } : {})
   };
+}
+
+export function compactSubagentRuns(runs: SubagentRunSummary[] | undefined): SubagentRunSummary[] | undefined {
+  if (!Array.isArray(runs)) return undefined;
+  if (runs.every((run) => run && typeof run.id === "string" && run.loaded === false && !("steps" in run))) return runs;
+  return runs.filter((run) => run && typeof run.id === "string").map((run) => {
+    const { steps: _steps, ...summary } = run as SubagentRunSummary & { steps?: unknown };
+    return { ...summary, loaded: false };
+  });
 }
 
 interface SessionIndexEntry {
@@ -79,6 +90,7 @@ function summarizeSession(session: TourSession): SavedSessionSummary {
     updatedAt,
     ...(dshLogPath ? { dshLogPath } : {}),
     ...(turnCount > 0 ? { turnCount } : {}),
+    ...(session.subagentRuns?.length ? { subagentCount: session.subagentRuns.length } : {}),
     ...(forkOrigin ? { forkOrigin } : {})
   };
 }
@@ -109,7 +121,7 @@ function isValidIndexSummary(value: unknown): value is SavedSessionSummary {
 }
 
 export function hasSessionContent(session: TourSession): boolean {
-  return Boolean(session.steps.length || session.actorMessages?.length || session.narratorMessages?.length);
+  return Boolean(session.steps.length || session.actorMessages?.length || session.narratorMessages?.length || session.subagentRuns?.length);
 }
 
 export class SessionHistory {
@@ -221,7 +233,7 @@ export class SessionHistory {
           || !Array.isArray(value.steps) || !value.steps.every((step) => step?.narrator && typeof step.toolSummary === "string")
           || (value.actorMessages !== undefined && (!Array.isArray(value.actorMessages) || value.actorMessages.some((entry) => !entry)))
           || (value.narratorMessages !== undefined && (!Array.isArray(value.narratorMessages) || value.narratorMessages.some((entry) => !entry)))) return;
-        return { ...value, id };
+        return { ...value, id, ...(value.subagentRuns !== undefined ? { subagentRuns: compactSubagentRuns(value.subagentRuns) } : {}) };
       } catch {
         return undefined;
       }

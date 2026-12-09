@@ -462,12 +462,13 @@ export function buildNarratorInput({
   }
 
   const relatedSymbolDefs = extractRelatedSymbolDefs(step, graph);
-  const { editDiff, commandVerification, ...stepDetails } = step;
+  const { editDiff, commandVerification, delegation, ...stepDetails } = step;
 
   return {
     ...stepDetails,
     ...(editDiff ? { editDiff } : {}),
     ...(commandVerification ? { commandVerification } : {}),
+    ...(delegation ? { delegation } : {}),
     task: step.turnPrompt || session.task,
     stepIndex: step.index,
     ...(step.turnIndex ? { turnIndex: step.turnIndex } : {}),

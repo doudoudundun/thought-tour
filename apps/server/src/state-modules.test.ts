@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -19,9 +19,11 @@ import {
   type DualModelConfigSummary,
   type RemoteModelListResponse,
   type ServerWsEvent,
+  type SubagentTrajectoryResponse,
   type TourSession,
   type TourStep,
-  type WorkbenchStateResponse
+  type WorkbenchStateResponse,
+  type WorkspaceGitDiffResponse
 } from "@thought-tour/shared";
 import { ChatStreamBuffer } from "./chat-stream.js";
 import { parseCli } from "./cli-options.js";
@@ -65,6 +67,92 @@ describe("Server decomposed service modules", () => {
     vi.useRealTimers();
     vi.unstubAllEnvs();
     await Promise.all(tempRoots.splice(0).map((dir) => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })));
+  });
+
+  it("lazily loads and redacts registered subagent logs and persists only summaries", async () => {
+    const root = await mkdtemp(join(tmpdir(), "thought-tour-subagent-"));
+    tempRoots.push(root);
+    const repo = join(root, "repo");
+    const dshHome = join(root, "dsh");
+    const sessionsDir = join(root, "saved");
+    const parentId = "11111111-1111-1111-1111-111111111111";
+    const childId = "22222222-2222-2222-2222-222222222222";
+    const parentDir = join(dshHome, "sessions", "work", parentId);
+    const childDir = join(dshHome, "sessions", "work", childId);
+    const secret = "sk-child-fixture-secret";
+    vi.stubEnv("OPENAI_API_KEY", secret);
+    await Promise.all([mkdir(repo), mkdir(parentDir, { recursive: true }), mkdir(childDir, { recursive: true })]);
+    const source = join(parentDir, "session.jsonl");
+    const child = join(childDir, "session.jsonl");
+    const jsonl = (...rows: unknown[]) => rows.map((row) => JSON.stringify(row)).join("\n") + "\n";
+    await writeFile(source, jsonl(
+      { type: "session", id: parentId, cwd: repo },
+      { type: "user/message", content: "检查子任务日志" },
+      { type: "tool/call", toolCallId: "spawn", toolName: "subagent", args: { label: "核对实现" } },
+      { type: "tool/result", toolCallId: "spawn", output: `started subagent ${childId}` },
+      { type: "tool/call", toolCallId: "check-env", toolName: "bash", args: { command: "pnpm --version" } },
+      { type: "tool/result", toolCallId: "check-env", output: "10.0.0" },
+      { type: "assistant/message", content: "已确认 pnpm 版本为 10.0.0。子任务负责核对实现。" }
+    ));
+    await writeFile(child, jsonl(
+      { type: "session", id: childId, cwd: repo, origin: "subagent", parentSession: `session-${parentId}` },
+      { type: "user/message", content: "核对实现" },
+      { type: "tool/call", toolCallId: "child-only", toolName: "read", args: { path: "src/main.ts", extra: { token: secret } } },
+      { type: "tool/result", toolCallId: "child-only", output: `1: ${secret}` }
+    ));
+    const srv = await startServer({ port: 0, dshHome, sessionsDir, configPath: join(root, "config.json") });
+    try {
+      const endpoint = srv.url + "/api/session/subagent/";
+      expect((await fetch(endpoint + childId)).status).toBe(404);
+      const response = await fetch(srv.url + "/api/agent/import", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ logPath: source })
+      });
+      expect(response.status).toBe(200);
+      const { session } = (await response.json()) as { session: TourSession };
+      expect(session.subagentRuns).toMatchObject([{ id: childId, loaded: false, status: "running" }]);
+      expect(session.steps).toHaveLength(3);
+      expect(session.steps[0]).toMatchObject({ actionKind: "delegate", delegation: { runId: childId } });
+
+      const lazy = await fetch(endpoint + childId);
+      expect(lazy.status).toBe(200);
+      const result = (await lazy.json()) as SubagentTrajectoryResponse;
+      expect(result).toMatchObject({
+        run: { id: childId, loaded: true, stepCount: 1 },
+        steps: [{ id: "tool:child-only", toolArgs: { extra: { token: "[redacted]" } }, toolOutputPreview: "1: [redacted]" }],
+        truncated: false
+      });
+      expect(JSON.stringify(result)).not.toContain(secret);
+      expect((await fetch(endpoint + encodeURIComponent(child))).status).toBe(404);
+      expect((await fetch(endpoint + "unknown")).status).toBe(404);
+
+      const escaped = join(root, "outside", "session.jsonl");
+      await mkdir(join(root, "outside"));
+      await writeFile(escaped, await readFile(child));
+      const active = srv.state.session!;
+      active.subagentRuns!.push({ ...active.subagentRuns![0], id: "outside", logPath: escaped });
+      expect((await fetch(endpoint + "outside")).status).toBe(403);
+      active.subagentRuns!.pop();
+
+      await appendFile(source, jsonl({ type: "user/message", content: `subagent ${childId} reported: 已核对。` }));
+      await expect.poll(() => srv.state.session?.subagentRuns?.[0]?.status, { timeout: 3500 }).toBe("completed");
+      expect(srv.state.session?.steps[0].delegation?.status).toBe("completed");
+      expect(srv.state.session?.turns).toHaveLength(1);
+      expect(srv.state.session?.subagentRuns?.[0].loaded).toBe(false);
+      const sessionFile = join(sessionsDir, `${session.id}.json`);
+      await expect.poll(async () => await readFile(sessionFile, "utf8").catch(() => ""), { timeout: 3500 }).toContain("已核对。");
+      const raw = await readFile(sessionFile, "utf8");
+      expect(raw).not.toContain("tool:child-only");
+      expect(JSON.parse(raw).subagentRuns[0]).toMatchObject({ loaded: false, status: "completed" });
+      expect(JSON.parse(raw).subagentRuns[0]).not.toHaveProperty("steps");
+      expect(await srv.state.listSavedSessions()).toMatchObject([{ id: session.id, subagentCount: 1 }]);
+      const reloaded = await srv.state.loadSavedSession(session.id, { sync: false });
+      expect(reloaded.session.subagentRuns).toMatchObject([{ id: childId, loaded: false, status: "completed" }]);
+      const audit = await fetch(srv.url + "/api/session/audit");
+      expect(audit.status).toBe(200);
+      expect(await audit.json()).toMatchObject({ stepCount: 3, audit: { passed: true, highCount: 0 } });
+    } finally {
+      await srv.close();
+    }
   });
 
   it("SecretVault redacts nested object keys/values and holds split stream secret prefixes", () => {
@@ -1977,4 +2065,93 @@ rl.on("close", () => process.exit(0));
       }
     }
   });
+
+  it("serves GET /api/workspace/git-diff across scopes without an active session while blocking secrets and unsafe refs", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "thought-tour-ws-git-diff-"));
+    const repo = join(dir, "repo");
+    await mkdir(join(repo, "src"), { recursive: true });
+    const runGit = promisify(execFile);
+    const git = (...args: string[]) =>
+      runGit("git", args, { cwd: repo, windowsHide: true }).then(({ stdout }) => stdout);
+
+    await git("init");
+    await git("config", "user.name", "Test User");
+    await git("config", "user.email", "test@example.com");
+    await writeFile(join(repo, "src/app.ts"), "export const version = 1;\n", "utf8");
+    await git("add", "src/app.ts");
+    await git("commit", "-m", "initial");
+
+    // Second commit so HEAD~1..HEAD has real diff
+    await writeFile(join(repo, "src/app.ts"), "export const version = 2;\n", "utf8");
+    await git("add", "src/app.ts");
+    await git("commit", "-m", "bump version");
+
+    // Staged edit + unstaged edit + untracked text file + secret .env file
+    await writeFile(join(repo, "src/app.ts"), "export const version = 3;\nexport const staged = true;\n", "utf8");
+    await git("add", "src/app.ts");
+    await writeFile(join(repo, "src/app.ts"), "export const version = 3;\nexport const staged = true;\nexport const unstaged = true;\n", "utf8");
+    await writeFile(join(repo, "src/new-feature.ts"), "export const added = 'hello';\n", "utf8");
+    await writeFile(join(repo, ".env"), "API_KEY=sk-super-secret-value\n", "utf8");
+
+    const srv = await startServer({
+      port: 0,
+      repoRoot: repo,
+      configPath: join(dir, "config.json"),
+      dshHome: join(dir, "dsh"),
+      sessionsDir: join(dir, "sessions")
+    });
+    try {
+      // No active session — endpoint still works from workspace repoRoot!
+      expect(srv.state.session).toBeNull();
+
+      // 1. Default worktree scope: includes staged+unstaged + untracked, omits .env
+      const wtRes = await fetch(`${srv.url}/api/workspace/git-diff`);
+      expect(wtRes.status).toBe(200);
+      const wt = (await wtRes.json()) as WorkspaceGitDiffResponse;
+      expect(wt.available).toBe(true);
+      expect(wt.scope).toBe("worktree");
+      expect(wt.omittedSecretCount).toBeGreaterThanOrEqual(1);
+      expect(wt.diff?.files.map((f) => f.filePath).sort()).toEqual(["src/app.ts", "src/new-feature.ts"]);
+      expect(wt.diff?.unifiedDiff).not.toContain("sk-super-secret-value");
+
+      // 2. Staged scope: only staged changes in src/app.ts
+      const stagedRes = await fetch(`${srv.url}/api/workspace/git-diff?scope=staged`);
+      expect(stagedRes.status).toBe(200);
+      const staged = (await stagedRes.json()) as WorkspaceGitDiffResponse;
+      expect(staged.diff?.files.map((f) => f.filePath)).toEqual(["src/app.ts"]);
+      expect(staged.diff?.unifiedDiff).toContain("staged = true");
+      expect(staged.diff?.unifiedDiff).not.toContain("unstaged = true");
+
+      // 3. Unstaged scope: unstaged hunk + untracked new file
+      const unstagedRes = await fetch(`${srv.url}/api/workspace/git-diff?scope=unstaged`);
+      expect(unstagedRes.status).toBe(200);
+      const unstaged = (await unstagedRes.json()) as WorkspaceGitDiffResponse;
+      expect(unstaged.diff?.files.map((f) => f.filePath).sort()).toEqual(["src/app.ts", "src/new-feature.ts"]);
+      expect(unstaged.diff?.unifiedDiff).toContain("unstaged = true");
+
+      // 4. HEAD commit scope: version 1 -> 2
+      const headRes = await fetch(`${srv.url}/api/workspace/git-diff?scope=head`);
+      expect(headRes.status).toBe(200);
+      const head = (await headRes.json()) as WorkspaceGitDiffResponse;
+      expect(head.diff?.files.map((f) => f.filePath)).toEqual(["src/app.ts"]);
+      expect(head.diff?.unifiedDiff).toContain("-export const version = 1;");
+      expect(head.diff?.unifiedDiff).toContain("+export const version = 2;");
+
+      // 5. Custom ref range + option-injection guard
+      const refRes = await fetch(`${srv.url}/api/workspace/git-diff?scope=ref&ref=${encodeURIComponent("HEAD~1..HEAD")}`);
+      expect(refRes.status).toBe(200);
+      const refBody = (await refRes.json()) as WorkspaceGitDiffResponse;
+      expect(refBody.available).toBe(true);
+      expect(refBody.diff?.totalAdditions).toBe(1);
+
+      const badRefRes = await fetch(`${srv.url}/api/workspace/git-diff?scope=ref&ref=${encodeURIComponent("--output=/tmp/evil")}`);
+      expect(badRefRes.status).toBe(400);
+
+      const badScopeRes = await fetch(`${srv.url}/api/workspace/git-diff?scope=bogus`);
+      expect(badScopeRes.status).toBe(400);
+    } finally {
+      await srv.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });
