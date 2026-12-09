@@ -1,0 +1,20 @@
+apps/server/src/session-net-diff.ts
+  s_4f74847f51c137::t_185acc2a32db19 20,120
+  s_4f74847f51c137::t_5d15749b67636b 1-19,21-119,121-161
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.8",
+  "base_commit_sha": "3e94629fd457835270b4ffe318da1d5305866873",
+  "prompts": {},
+  "sessions": {
+    "s_4f74847f51c137": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a259b7-d442-70c1-be48-2a4825cad35c",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "doudoudundun <1103992580@qq.com>"
+    }
+  }
+}
