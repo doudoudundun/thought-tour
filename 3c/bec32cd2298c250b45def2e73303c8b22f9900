@@ -1,0 +1,60 @@
+packages/narrator/src/heuristic.ts
+  s_9b530d3bf39523::t_c4b6218bafe219 1171-1201,1211,1213-1238
+  s_9b530d3bf39523::t_5abd8dad598d41 7,11
+packages/trace-ingest/src/repository-tools.ts
+  s_9b530d3bf39523::t_10d188187093e1 55-64,69,133
+  s_9b530d3bf39523::t_93b61d765b82f4 2,8,15-16,65-68,70,72-132,134-143,289-290,860,866-868,877-878
+  s_9b530d3bf39523::t_187d75adb8d195 71
+packages/trace-ingest/src/agent-sessions.ts
+  s_9b530d3bf39523::t_99a0bd7ede7c0f 148-154,265-266,468,590-591
+packages/trace-ingest/src/agent-sessions.test.ts
+  s_9b530d3bf39523::t_73ddb740f06f2c 180-187,222-253,269,298,302-303,307-320,322-340,367-378,393,401-403
+  s_9b530d3bf39523::t_1a673b7d7d7c0f 321
+packages/trace-ingest/src/index.ts
+  s_9b530d3bf39523::t_20679f77885b84 13-15,17
+packages/narrator/src/edit-narration.test.ts
+  s_9b530d3bf39523::t_7d4ddfb74cbb1f 1-115,117-224,226-370,375-421,423-454
+packages/code-graph/src/analyzer.test.ts
+  s_4f74847f51c137::t_45fc9db54e39fa 44-49
+  s_4f74847f51c137::t_3531805ac87126 4,25-43,50-60
+packages/trace-ingest/src/acp-runner.test.ts
+  s_9b530d3bf39523::t_1cd9e03249a0cf 148-173,324,345-361
+packages/code-graph/src/scanner.ts
+  s_4f74847f51c137::t_ac181d975c1990 83,212
+  s_4f74847f51c137::t_2ffb350e900a2c 1-2,202-206,208,222-223,225-244,298-300,533,604-605,634-635
+  s_4f74847f51c137::t_fbc311c069eb64 81,84,192-201,207,209-211,213-221,224,245-246,295-297,525,535,539,582,633
+packages/code-graph/src/analyzer.ts
+  s_4f74847f51c137::t_85c2bc4fd961f1 494
+  s_4f74847f51c137::t_ac181d975c1990 22,478-493,495-506,513-514,523
+packages/trace-ingest/src/acp-runner.ts
+  s_9b530d3bf39523::t_20b75594105501 299-302,306-307,319
+  s_9b530d3bf39523::t_0ea83d46bac4cb 7,16,27-30,40,136,138,175,185,192-208,340-345,347,356,358,360-379,391-393,1260,1267-1272,1275,1591,1612,1827,1829,1849,1866
+  s_9b530d3bf39523::t_2a2ec4de6513e0 32,159-167,346,348-355,357,359
+packages/trace-ingest/src/session-accumulator.ts
+  s_9b530d3bf39523::t_baca15cadc32a4 4,6,17-18,20-22,149-150,178-180,349-351,374,379-380,382-393,395-396,409-414,429-430
+  s_9b530d3bf39523::t_78f7a7a56e6721 105,360,381,394
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.8",
+  "base_commit_sha": "3cbec32cd2298c250b45def2e73303c8b22f9900",
+  "prompts": {},
+  "sessions": {
+    "s_4f74847f51c137": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a259b7-d442-70c1-be48-2a4825cad35c",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "doudoudundun <1103992580@qq.com>"
+    },
+    "s_9b530d3bf39523": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25992-7707-7360-83d3-03316fe0d751",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "doudoudundun <1103992580@qq.com>"
+    }
+  }
+}
