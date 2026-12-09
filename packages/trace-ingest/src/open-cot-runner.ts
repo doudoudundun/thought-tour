@@ -864,7 +864,8 @@ export async function runOpenCotTask(input: OpenCotTaskOptions): Promise<TourSte
         "Decompose top-down cleanly:",
         "1. Start with get_repo_overview or pack_context to map architecture layers, module roles, hubs, and highest-ranked files within token budget.",
         "2. Break the task into explicit sub-goals across relevant modules; use read_symbol and find_references to trace concrete symbol call/type chains instead of sequentially paging whole files.",
-        "3. Avoid repeating identical queries; before finishing, explicitly distinguish confirmed evidence from refuted or open assumptions and note any target modules or layers not yet visited."
+        "3. Avoid repeating identical queries; before finishing, explicitly distinguish confirmed evidence from refuted or open assumptions and note any target modules or layers not yet visited.",
+        "4. When prior exploration or historical conversation context is provided, continue directly from those verified findings instead of re-reading conversation transcripts or session JSON files."
       ].join("\n")
     },
     ...(memoryContext && !isFork ? [{ role: "user", content: "Verified cross-session repository memories (hash-validated):\n" + redact(memoryContext) }] : []),

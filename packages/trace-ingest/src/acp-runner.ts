@@ -55,9 +55,17 @@ export interface AcpTextPromptOptions {
   args?: string[];
   transport?: AcpTransportKind;
   model?: string;
+  reasoningEffort?: ReasoningEffort;
+  /**
+   * Optional pool namespace (e.g. "narrator-step", "narrator-chat").
+   * When provided for standard JSON-RPC ACP agents, workers reuse warm child processes
+   * and (unless `freshSession: true`) reuse sessions for up to 5 turns for prompt-cache hits.
+   */
+  poolKey?: string;
+  /** Force a fresh ACP session/new even when reusing a warm pooled child process. */
+  freshSession?: boolean;
   cwd: string;
   permissionMode?: AcpPermissionMode;
-  reasoningEffort?: ReasoningEffort;
   messages: ReadonlyArray<{ role: "system" | "user" | "assistant"; content: string | ReadonlyArray<Record<string, unknown>> }>;
   timeoutMs?: number;
   signal?: AbortSignal;
@@ -324,6 +332,13 @@ function buildActorPrompt(input: TaskBase): string {
 
   if (input.repoMemoryContext?.trim()) {
     lines.push("", "## Repository Architecture Memory", input.repoMemoryContext.trim().slice(0, 6_000));
+  }
+  if (input.priorExploredSummary?.trim() || input.priorMessages?.length) {
+    lines.push(
+      "",
+      "## Continuation Requirement",
+      "You are continuing directly from an existing historical conversation/session below. Build directly on those verified files and conclusions to advance the new task—do not waste steps re-reading external session logs, transcripts, or conversation JSON files unless explicitly asked."
+    );
   }
   if (input.priorExploredSummary?.trim()) {
     lines.push("", "## Already Explored Context", input.priorExploredSummary.trim().slice(0, 4_000));
@@ -933,36 +948,63 @@ async function handleAcpClientRequest(
   throw new Error(`Unsupported ACP client request method: ${method}`);
 }
 
-async function initializeAcpSession(
-  client: AcpJsonRpcClient,
-  realRepoRoot: string,
-  model: string | undefined,
-  timeoutMs: number,
-  signal?: AbortSignal,
-  permissionMode: AcpPermissionMode = "read-only"
-): Promise<{ sessionId: string; sessionResult: Data }> {
-  await client.request(
-    "initialize",
-    {
-      protocolVersion: 1,
-      clientInfo: { name: "thought-tour", version: "1.0.0" },
-      clientCapabilities: {
-        fs: { readTextFile: true, writeTextFile: permissionMode === "yolo" },
-        terminal: false
+function findReasoningConfigOption(
+  sessionResult: Data,
+  effort: ReasoningEffort
+): { configId: string; value: string } | undefined {
+  const configOptions = Array.isArray(sessionResult.configOptions) ? sessionResult.configOptions : [];
+  const preferenceOrder: Record<ReasoningEffort, string[]> = {
+    off: ["off", "none", "minimal", "low", "fast"],
+    low: ["low", "minimal", "fast", "normal"],
+    medium: ["medium", "normal", "balanced", "default", "standard"],
+    high: ["high", "deep"],
+    xhigh: ["xhigh", "very_high", "max", "high"],
+    max: ["max", "xhigh", "very_high", "high"]
+  };
+  const desired = preferenceOrder[effort] ?? [effort];
+  for (const optRaw of configOptions) {
+    const opt = asObject(optRaw);
+    const id = asString(opt.id);
+    const category = asString(opt.category).toLowerCase();
+    const isEffortOpt =
+      category === "thought_level" ||
+      category === "reasoning" ||
+      /(?:thought|thinking|reasoning|effort)/i.test(id);
+    if (!isEffortOpt || !id) continue;
+    const rawChoices = Array.isArray(opt.options) ? opt.options : [];
+    const values: string[] = [];
+    for (const c of rawChoices) {
+      if (typeof c === "string") {
+        values.push(c);
+      } else {
+        const obj = asObject(c);
+        const val = asString(obj.value) || asString(obj.id);
+        if (val) values.push(val);
       }
-    },
-    timeoutMs,
-    signal
-  );
-
-  const sessionResult = asObject(
-    await client.request("session/new", { cwd: realRepoRoot, mcpServers: [] }, timeoutMs, signal)
-  );
-  const sessionId = asString(sessionResult.sessionId);
-  if (!sessionId) {
-    throw new Error("ACP session/new response did not include sessionId");
+    }
+    const current = asString(opt.currentValue);
+    if (values.length === 0) {
+      return current === effort ? undefined : { configId: id, value: effort };
+    }
+    for (const pref of desired) {
+      const matched = values.find((v) => v.toLowerCase() === pref || v.toLowerCase().includes(pref));
+      if (matched) {
+        return matched === current ? undefined : { configId: id, value: matched };
+      }
+    }
   }
+  return undefined;
+}
 
+async function applyAcpSessionConfig(
+  client: AcpJsonRpcClient,
+  sessionId: string,
+  sessionResult: Data,
+  model: string | undefined,
+  reasoningEffort: ReasoningEffort | undefined,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<void> {
   const trimmedModel = model?.trim();
   const modelsMeta = asObject(sessionResult.models);
   const configOptions = Array.isArray(sessionResult.configOptions) ? sessionResult.configOptions : [];
@@ -981,8 +1023,62 @@ async function initializeAcpSession(
       }
     }
   }
+  if (reasoningEffort) {
+    const effortOpt = findReasoningConfigOption(sessionResult, reasoningEffort);
+    if (effortOpt) {
+      await client.request(
+        "session/set_config_option",
+        { sessionId, configId: effortOpt.configId, value: effortOpt.value },
+        Math.min(timeoutMs, 15_000),
+        signal
+      ).catch(() => {});
+    }
+  }
+}
 
+async function createAcpSessionOnClient(
+  client: AcpJsonRpcClient,
+  realRepoRoot: string,
+  model: string | undefined,
+  reasoningEffort: ReasoningEffort | undefined,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<{ sessionId: string; sessionResult: Data }> {
+  const sessionResult = asObject(
+    await client.request("session/new", { cwd: realRepoRoot, mcpServers: [] }, timeoutMs, signal)
+  );
+  const sessionId = asString(sessionResult.sessionId);
+  if (!sessionId) {
+    throw new Error("ACP session/new response did not include sessionId");
+  }
+  await applyAcpSessionConfig(client, sessionId, sessionResult, model, reasoningEffort, timeoutMs, signal);
   return { sessionId, sessionResult };
+}
+
+async function initializeAcpSession(
+  client: AcpJsonRpcClient,
+  realRepoRoot: string,
+  model: string | undefined,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  permissionMode: AcpPermissionMode = "read-only",
+  reasoningEffort?: ReasoningEffort
+): Promise<{ sessionId: string; sessionResult: Data }> {
+  await client.request(
+    "initialize",
+    {
+      protocolVersion: 1,
+      clientInfo: { name: "thought-tour", version: "1.0.0" },
+      clientCapabilities: {
+        fs: { readTextFile: true, writeTextFile: permissionMode === "yolo" },
+        terminal: false
+      }
+    },
+    timeoutMs,
+    signal
+  );
+
+  return createAcpSessionOnClient(client, realRepoRoot, model, reasoningEffort, timeoutMs, signal);
 }
 
 async function runAcpStdioTask(
@@ -2029,7 +2125,30 @@ export async function runAcpTextPrompt(options: AcpTextPromptOptions): Promise<A
     }
   }
 
-  // Standard ACP JSON-RPC 2.0 text prompt
+  // Standard ACP JSON-RPC 2.0 text prompt (with optional warm process & session pooling)
+  const permissionMode = options.permissionMode ?? "read-only";
+  if (options.poolKey) {
+    return runPooledAcpTextPrompt({
+      poolKey: options.poolKey,
+      command,
+      args,
+      realRepoRoot,
+      model: options.model,
+      reasoningEffort: options.reasoningEffort,
+      permissionMode,
+      freshSession: Boolean(options.freshSession),
+      messages: options.messages,
+      promptText,
+      images,
+      timeoutMs,
+      signal: options.signal,
+      redact: options.redact,
+      env: options.env,
+      onDelta: options.onDelta,
+      startedAt
+    });
+  }
+
   let assistantText = "";
   let thoughtText = "";
   let ttftMs: number | undefined;
@@ -2052,7 +2171,7 @@ export async function runAcpTextPrompt(options: AcpTextPromptOptions): Promise<A
         }
       }
     },
-    (method, params) => handleAcpClientRequest(method, params, realRepoRoot, options.permissionMode ?? "read-only"),
+    (method, params) => handleAcpClientRequest(method, params, realRepoRoot, permissionMode),
     options.redact
   );
 
@@ -2063,7 +2182,15 @@ export async function runAcpTextPrompt(options: AcpTextPromptOptions): Promise<A
   options.signal?.addEventListener("abort", onAbort, { once: true });
 
   try {
-    const { sessionId } = await initializeAcpSession(client, realRepoRoot, options.model, Math.min(timeoutMs, 30_000), options.signal);
+    const { sessionId } = await initializeAcpSession(
+      client,
+      realRepoRoot,
+      options.model,
+      Math.min(timeoutMs, 30_000),
+      options.signal,
+      permissionMode,
+      options.reasoningEffort
+    );
     lastSessionId = sessionId;
     const promptBlocks = buildAcpPromptBlocks(promptText, images);
     let promptResult: Data;
@@ -2093,5 +2220,285 @@ export async function runAcpTextPrompt(options: AcpTextPromptOptions): Promise<A
   } finally {
     options.signal?.removeEventListener("abort", onAbort);
     terminateProcessTree(child);
+  }
+}
+
+interface PooledTextWorker {
+  id: string;
+  poolKey: string;
+  fingerprint: string;
+  child: Awaited<ReturnType<typeof spawnAcpProcess>>;
+  client: AcpJsonRpcClient;
+  sessionId: string;
+  turnsInSession: number;
+  sessionChars: number;
+  lastSystemPrompt?: string;
+  busy: boolean;
+  lastUsedAt: number;
+  idleTimer?: ReturnType<typeof setTimeout>;
+}
+
+const TEXT_POOL_IDLE_MS = 120_000;
+const TEXT_POOL_MAX_GLOBAL_WORKERS = 8;
+const TEXT_POOL_MAX_TURNS_PER_SESSION = 5;
+const TEXT_POOL_MAX_SESSION_CHARS = 110_000;
+const acpTextWorkers = new Set<PooledTextWorker>();
+
+function destroyPooledTextWorker(worker: PooledTextWorker): void {
+  if (worker.idleTimer) {
+    clearTimeout(worker.idleTimer);
+    worker.idleTimer = undefined;
+  }
+  acpTextWorkers.delete(worker);
+  worker.client.setNotificationHandler(() => {});
+  terminateProcessTree(worker.child);
+}
+
+function isPooledTextWorkerAlive(worker: PooledTextWorker): boolean {
+  return (
+    !worker.child.killed &&
+    worker.child.exitCode === null &&
+    worker.child.signalCode === null &&
+    worker.client.isAlive
+  );
+}
+
+function scheduleTextWorkerIdleEviction(worker: PooledTextWorker): void {
+  if (worker.idleTimer) clearTimeout(worker.idleTimer);
+  worker.idleTimer = setTimeout(() => {
+    if (!worker.busy) destroyPooledTextWorker(worker);
+  }, TEXT_POOL_IDLE_MS);
+  worker.idleTimer.unref?.();
+}
+
+function evictOldestIdleTextWorkerIfNeeded(): void {
+  if (acpTextWorkers.size < TEXT_POOL_MAX_GLOBAL_WORKERS) return;
+  let oldest: PooledTextWorker | undefined;
+  for (const w of acpTextWorkers) {
+    if (w.busy) continue;
+    if (!oldest || w.lastUsedAt < oldest.lastUsedAt) oldest = w;
+  }
+  if (oldest) destroyPooledTextWorker(oldest);
+}
+
+/** Dispose warm pooled ACP narrator workers (optionally filtered by poolKey prefix). */
+export function disposeAcpTextPool(poolKeyPrefix?: string): void {
+  for (const worker of [...acpTextWorkers]) {
+    if (poolKeyPrefix && !worker.poolKey.startsWith(poolKeyPrefix)) continue;
+    destroyPooledTextWorker(worker);
+  }
+}
+
+process.once("exit", () => {
+  disposeAcpTextPool();
+});
+
+async function runPooledAcpTextPrompt(params: {
+  poolKey: string;
+  command: string;
+  args: string[];
+  realRepoRoot: string;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  permissionMode: AcpPermissionMode;
+  freshSession: boolean;
+  messages: AcpTextPromptOptions["messages"];
+  promptText: string;
+  images: readonly ParsedAcpImage[];
+  timeoutMs: number;
+  signal?: AbortSignal;
+  redact?: (text: string) => string;
+  env?: NodeJS.ProcessEnv;
+  onDelta?: (textDelta: string) => void;
+  startedAt: number;
+}): Promise<AcpTextPromptResult> {
+  const fingerprint = JSON.stringify([
+    params.poolKey,
+    params.command,
+    params.args,
+    params.realRepoRoot,
+    params.model ?? "",
+    params.reasoningEffort ?? "",
+    params.permissionMode
+  ]);
+
+  let worker: PooledTextWorker | undefined;
+  for (const candidate of [...acpTextWorkers]) {
+    if (!isPooledTextWorkerAlive(candidate)) {
+      destroyPooledTextWorker(candidate);
+      continue;
+    }
+    if (!candidate.busy && candidate.fingerprint === fingerprint) {
+      worker = candidate;
+      break;
+    }
+  }
+
+  let reusedSession = false;
+  if (worker) {
+    worker.busy = true;
+    if (worker.idleTimer) {
+      clearTimeout(worker.idleTimer);
+      worker.idleTimer = undefined;
+    }
+  } else {
+    evictOldestIdleTextWorkerIfNeeded();
+    const child = await spawnAcpProcess(params.command, params.args, { cwd: params.realRepoRoot, env: params.env });
+    const client = new AcpJsonRpcClient(
+      child,
+      () => {},
+      (method, reqParams) => handleAcpClientRequest(method, reqParams, params.realRepoRoot, params.permissionMode),
+      params.redact
+    );
+    try {
+      const { sessionId } = await initializeAcpSession(
+        client,
+        params.realRepoRoot,
+        params.model,
+        Math.min(params.timeoutMs, 30_000),
+        params.signal,
+        params.permissionMode,
+        params.reasoningEffort
+      );
+      worker = {
+        id: randomUUID(),
+        poolKey: params.poolKey,
+        fingerprint,
+        child,
+        client,
+        sessionId,
+        turnsInSession: 0,
+        sessionChars: 0,
+        busy: true,
+        lastUsedAt: Date.now()
+      };
+      acpTextWorkers.add(worker);
+    } catch (error) {
+      terminateProcessTree(child);
+      throw error;
+    }
+  }
+
+  const activeWorker = worker;
+  let assistantText = "";
+  let thoughtText = "";
+  let ttftMs: number | undefined;
+  let healthy = false;
+
+  const onAbort = () => {
+    if (activeWorker.sessionId) {
+      activeWorker.client.sendNotification("session/cancel", { sessionId: activeWorker.sessionId });
+    }
+    destroyPooledTextWorker(activeWorker);
+  };
+  params.signal?.addEventListener("abort", onAbort, { once: true });
+
+  try {
+    const needsRotate =
+      params.freshSession ||
+      activeWorker.turnsInSession >= TEXT_POOL_MAX_TURNS_PER_SESSION ||
+      activeWorker.sessionChars >= TEXT_POOL_MAX_SESSION_CHARS;
+
+    if (needsRotate && activeWorker.turnsInSession > 0) {
+      const nextSession = await createAcpSessionOnClient(
+        activeWorker.client,
+        params.realRepoRoot,
+        params.model,
+        params.reasoningEffort,
+        Math.min(params.timeoutMs, 25_000),
+        params.signal
+      );
+      activeWorker.sessionId = nextSession.sessionId;
+      activeWorker.turnsInSession = 0;
+      activeWorker.sessionChars = 0;
+      activeWorker.lastSystemPrompt = undefined;
+    } else if (activeWorker.turnsInSession > 0) {
+      reusedSession = true;
+    }
+
+    // When reusing a warm session with identical system prompt on a standard 2-message turn,
+    // skip resending the bulky system prompt so the provider maximizes prompt cache reuse.
+    const firstMsg = params.messages[0];
+    const secondMsg = params.messages[1];
+    const sysText = firstMsg?.role === "system" && typeof firstMsg.content === "string" ? firstMsg.content : undefined;
+    const userText = secondMsg?.role === "user" && typeof secondMsg.content === "string" ? secondMsg.content : undefined;
+    const effectivePromptText =
+      reusedSession &&
+      params.messages.length === 2 &&
+      sysText &&
+      userText &&
+      activeWorker.lastSystemPrompt === sysText &&
+      params.images.length === 0
+        ? `Follow the exact same system instructions and JSON output schema from your first turn. Treat this as an independent request (do not reuse previous step content). Output strictly one valid JSON object.\n\n[User]\n${userText}`
+        : params.promptText;
+
+    activeWorker.client.setNotificationHandler((method, notifParams) => {
+      if (method !== "session/update") return;
+      const update = asObject(notifParams.update);
+      if (update.sessionUpdate === "agent_thought_chunk") {
+        thoughtText += extractTextContent(update.content);
+      } else if (update.sessionUpdate === "agent_message_chunk") {
+        const chunk = redactText(params.redact, extractTextContent(update.content));
+        if (chunk) {
+          if (ttftMs === undefined) ttftMs = Math.round(performance.now() - params.startedAt);
+          assistantText += chunk;
+          params.onDelta?.(chunk);
+        }
+      }
+    });
+
+    const promptBlocks = buildAcpPromptBlocks(effectivePromptText, params.images);
+    let promptResult: Data;
+    try {
+      promptResult = asObject(
+        await activeWorker.client.request(
+          "session/prompt",
+          { sessionId: activeWorker.sessionId, prompt: promptBlocks },
+          params.timeoutMs,
+          params.signal
+        )
+      );
+    } catch (error) {
+      if (!params.images.length || params.signal?.aborted) throw error;
+      promptResult = asObject(
+        await activeWorker.client.request(
+          "session/prompt",
+          { sessionId: activeWorker.sessionId, prompt: [{ type: "text", text: effectivePromptText }] },
+          params.timeoutMs,
+          params.signal
+        )
+      );
+    }
+
+    activeWorker.turnsInSession += 1;
+    activeWorker.sessionChars += effectivePromptText.length + assistantText.length;
+    if (sysText && !activeWorker.lastSystemPrompt) {
+      activeWorker.lastSystemPrompt = sysText;
+    }
+    activeWorker.lastUsedAt = Date.now();
+    healthy = isPooledTextWorkerAlive(activeWorker);
+
+    const usageObj = asObject(promptResult.usage);
+    const usage = {
+      promptTokens: asNumber(usageObj.inputTokens ?? usageObj.promptTokens) ?? estimateTokens(effectivePromptText),
+      cachedTokens: asNumber(usageObj.cachedReadTokens ?? usageObj.cachedInputTokens) ?? 0,
+      completionTokens: asNumber(usageObj.outputTokens ?? usageObj.completionTokens) ?? estimateTokens(assistantText),
+      reasoningTokens: asNumber(usageObj.thoughtTokens ?? usageObj.reasoningTokens) ?? estimateTokens(thoughtText)
+    };
+    return {
+      text: assistantText.trim() || undefined,
+      usage,
+      latencyMs: Math.round(performance.now() - params.startedAt),
+      ttftMs
+    };
+  } finally {
+    params.signal?.removeEventListener("abort", onAbort);
+    activeWorker.client.setNotificationHandler(() => {});
+    activeWorker.busy = false;
+    if (healthy && isPooledTextWorkerAlive(activeWorker)) {
+      scheduleTextWorkerIdleEviction(activeWorker);
+    } else {
+      destroyPooledTextWorker(activeWorker);
+    }
   }
 }

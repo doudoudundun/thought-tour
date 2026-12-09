@@ -237,7 +237,7 @@ export function createClaudeSessionFeed(
 
       if (type === "user" || role === "user") {
         if (typeof content === "string") {
-          if (!isClaudeBoilerplate(content)) acc.addUserPrompt(content);
+          if (!isClaudeBoilerplate(content)) acc.addUserPrompt(content, timestamp);
         } else if (Array.isArray(content)) {
           const texts: string[] = [];
           const patchPreview = patchFromClaudeResult(entry.toolUseResult);
@@ -264,7 +264,7 @@ export function createClaudeSessionFeed(
             }
           }
           const prompt = texts.join("\n").trim();
-          if (prompt && !isClaudeBoilerplate(prompt)) acc.addUserPrompt(prompt);
+          if (prompt && !isClaudeBoilerplate(prompt)) acc.addUserPrompt(prompt, timestamp);
         }
         return;
       }
@@ -348,11 +348,11 @@ export function createCodexSessionFeed(
   let lastUserPrompt = "";
   let lastAssistantText = "";
 
-  const pushPrompt = (raw: string) => {
+  const pushPrompt = (raw: string, ts?: string) => {
     const clean = raw.trim();
     if (!clean || isCodexBoilerplate(clean) || clean === lastUserPrompt) return;
     lastUserPrompt = clean;
-    acc.addUserPrompt(clean);
+    acc.addUserPrompt(clean, ts);
   };
 
   return {
@@ -387,7 +387,7 @@ export function createCodexSessionFeed(
       if (type === "event_msg") {
         const evType = first(payload.type);
         if (evType === "user_message") {
-          pushPrompt(first(payload.message, payload.text, extractText(payload.content)));
+          pushPrompt(first(payload.message, payload.text, extractText(payload.content)), timestamp);
         } else if (evType === "agent_reasoning") {
           const piece = first(payload.text, payload.message);
           if (piece) {
@@ -411,7 +411,7 @@ export function createCodexSessionFeed(
         const role = first(payload.role);
         const bodyText = extractText(payload.content).trim();
         if (role === "user") {
-          pushPrompt(bodyText);
+          pushPrompt(bodyText, timestamp);
         } else if (role === "assistant" && bodyText && bodyText !== lastAssistantText) {
           lastAssistantText = bodyText;
           assistant = bodyText.slice(0, 16_000);
@@ -552,7 +552,7 @@ export async function parseGeminiSessionFile(
     meta.model = first(msg.model) || meta.model;
 
     if (type === "user") {
-      acc.addUserPrompt(extractText(msg.content ?? msg.text));
+      acc.addUserPrompt(extractText(msg.content ?? msg.text), msgTs);
       continue;
     }
 

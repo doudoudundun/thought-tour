@@ -325,6 +325,28 @@ function parseFromJsonObject(parsed: unknown): {
     return { title: title || (typeof obj.task === "string" ? obj.task : undefined), messages };
   }
 
+  // Fallback for ThoughtTour saved session JSON that has `steps`/`task`/`dossier` without `actorMessages`.
+  if (Array.isArray(obj.steps) && obj.steps.length && typeof obj.task === "string" && obj.task.trim()) {
+    pushMessage(messages, "user", obj.task.trim(), undefined, typeof obj.createdAt === "string" ? obj.createdAt : undefined);
+    const dossierObj = asObject(obj.dossier);
+    const summaryParts: string[] = [];
+    if (typeof dossierObj.summary === "string" && dossierObj.summary.trim()) {
+      summaryParts.push(dossierObj.summary.trim());
+    }
+    for (const rawStep of obj.steps.slice(-12)) {
+      const st = asObject(rawStep);
+      const narr = asObject(st.narrator);
+      const found = typeof narr.whatFound === "string" ? narr.whatFound.trim() : "";
+      const file = typeof st.primaryFile === "string" ? st.primaryFile : "";
+      const line = [file, found || (typeof st.toolSummary === "string" ? st.toolSummary : "")].filter(Boolean).join(": ");
+      if (line) summaryParts.push(`- ${line.slice(0, 220)}`);
+    }
+    if (summaryParts.length) {
+      pushMessage(messages, "assistant", summaryParts.join("\n"), undefined, typeof obj.updatedAt === "string" ? obj.updatedAt : undefined);
+    }
+    return { title: title || obj.task.trim().slice(0, 120), messages };
+  }
+
   const list = Array.isArray(obj.messages)
     ? obj.messages
     : Array.isArray(obj.history)
@@ -336,12 +358,21 @@ function parseFromJsonObject(parsed: unknown): {
     const m = asObject(entry);
     const role = normalizeRole(m.role ?? m.sender ?? m.author ?? m.type);
     const { text, reasoning } = flattenContent(m.content ?? m.text ?? m.parts ?? m.message);
-    if (role && text) {
+    const extraThoughts = typeof m.thoughts === "string"
+      ? m.thoughts
+      : Array.isArray(m.thoughts)
+        ? m.thoughts.map((t) => {
+            if (typeof t === "string") return t;
+            const rec = asObject(t);
+            return [rec.subject, rec.description, rec.text, rec.thought].filter((v): v is string => typeof v === "string" && v.trim().length > 0).join(": ");
+          }).filter(Boolean).join("\n")
+        : undefined;
+    if (role && (text || extraThoughts)) {
       pushMessage(
         messages,
         role,
         text,
-        typeof m.reasoning === "string" ? m.reasoning : reasoning,
+        typeof m.reasoning === "string" ? m.reasoning : (extraThoughts || reasoning),
         typeof m.timestamp === "string" ? m.timestamp : undefined
       );
     }

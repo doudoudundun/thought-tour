@@ -1,13 +1,20 @@
 import { computeBlastRadius } from "@thought-tour/code-graph";
-import type {
-  CodeGraph,
-  DiscoveredFileSignal,
-  FocusRange,
-  NarratorNote,
-  SearchHit,
-  StepActionKind,
-  StepPhase,
-  SymbolKind
+import {
+  ENGLISH_COT_LEAK_RE,
+  META_REASONING_RE,
+  NARRATOR_RULE_VERSION,
+  RAW_MARKDOWN_DUMP_RE,
+  hasChineseText,
+  isInvalidDiscardedHypothesis,
+  isNoisePath,
+  type CodeGraph,
+  type DiscoveredFileSignal,
+  type FocusRange,
+  type NarratorNote,
+  type SearchHit,
+  type StepActionKind,
+  type StepPhase,
+  type SymbolKind
 } from "@thought-tour/shared";
 
 export interface NarratorSymbolRef {
@@ -39,6 +46,9 @@ export interface NarratorPriorStepContext {
   whatFound?: string;
   discardedHypothesis?: string;
   isParallelWithCurrent?: boolean;
+  /** True when the previous step belonged to an earlier conversation turn. */
+  isFromPreviousTurn?: boolean;
+  turnIndex?: number;
 }
 
 export interface NarratorNextStepContext {
@@ -54,6 +64,10 @@ export interface NarratorNextStepContext {
   symbolCallEdges?: string[];
   bridgeClues?: string[];
   isParallelWithCurrent?: boolean;
+  /** True when the next step starts a brand-new conversation turn. */
+  isNewTurnStart?: boolean;
+  nextTurnIndex?: number;
+  nextTurnPrompt?: string;
   nextReasoningHint?: string;
   targetFileLineCount?: number;
   previewExcerpt?: string;
@@ -101,20 +115,17 @@ export interface NarratorInput {
   relatedSymbolDefs?: NarratorRelatedSymbolDef[];
   nextStepContext?: NarratorNextStepContext;
   repoMemories?: string[];
+  /** 1-based conversation turn number this step belongs to. */
+  turnIndex?: number;
+  /** Concise prompt for this conversation turn. */
+  turnPrompt?: string;
+  /** True when this step is the first step of a new conversation turn (> 1). */
+  isNewTurnStart?: boolean;
 }
 
 const LOOP_GUARD_RE = /\[Loop Guard:[^\]]*\]\s*/g;
 const CHECKPOINT_RE = /\[Working Memory Checkpoint[^\]]*\]\s*/g;
 const BUDGET_NOTICE_RE = /\[Budget Notice:[^\]]*\]\s*/g;
-
-const META_REASONING_RE =
-  /(?:working memory checkpoint|the task is vague|system-style instruction|user'?s message is|user'?s prompt is|do not repeat this exact query|loop guard|read-only tools|cached identical|avoid repeating errors|folded \d+ earlier items|no explicit user question|produce a summary of architecture)/i;
-
-const META_DISCARDED_ONLY_RE =
-  /(?:只读探索|只读梳理|代码修复|改动方案|提交代码|不转向代码改动|无明确用户问题|working memory checkpoint|the task is vague|read-only tools|system-style instruction)/i;
-
-const REAL_CODE_EVIDENCE_RE =
-  /(?:[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,6}\b|(?:tests?|runs|scripts|fixtures|examples|artifacts|tmp|mocks?)\/|\b[A-Z][a-z]+[A-Z][A-Za-z0-9_]*\b|\b_[A-Za-z][A-Za-z0-9_]{2,}\b|\b[a-z]+_[a-z][a-z0-9_]*\b)/;
 
 /** Strip meta-checkpoint / tool-notice chatter and keep concrete technical reasoning lines. */
 export function cleanReasoningText(raw?: string, maxLen = 400): string | undefined {
@@ -126,19 +137,16 @@ export function cleanReasoningText(raw?: string, maxLen = 400): string | undefin
   return clip(kept.join(" "), maxLen);
 }
 
-/** Detect non-technical meta-prompt boilerplate masquerading as a discarded code hypothesis. */
-export function isMetaOnlyDiscardedHypothesis(text?: string): boolean {
-  const clean = text?.trim();
-  if (!clean) return true;
-  if (!META_DISCARDED_ONLY_RE.test(clean)) return false;
-  return !REAL_CODE_EVIDENCE_RE.test(clean);
+/** Detect non-technical meta-prompt boilerplate or raw English CoT masquerading as a discarded code hypothesis. */
+export function isMetaOnlyDiscardedHypothesis(
+  text?: string,
+  language: "zh" | "en" = "zh"
+): boolean {
+  return isInvalidDiscardedHypothesis(text, language);
 }
 
 const GENERIC_EN_FILLER_RE =
   /^(?:let me|let's|i'?ll|first,?\s*let me|now let'?s|next,?\s*let me)\s+(?:look at|check|see|inspect|read|explore|understand|get|list)\s+(?:the\s+)?(?:repo(?:sitory)?\s+overview|core\s+modules?\s+list|modules?|files?|code|structure|directory|this|it)\b[^a-z0-9_/.-]*$/i;
-
-const NOISE_PATH_RE =
-  /(?:^|\/)(?:tests?|__tests__|spec|specs|runs|scripts|fixtures|examples|artifacts|mocks?|bench|benchmarks|tmp|temp|build|dist|out|cache)\/|^(?:tests?|runs|tmp|temp)\/|(?:^|\/)(?:test_[^/]+|[^/]+(?:_test|\.test|\.spec)\.[^/]+)$/i;
 
 const CODE_CALL_STOPWORDS = new Set([
   "if", "else", "elif", "for", "while", "return", "def", "class", "import", "from", "as",
@@ -182,14 +190,6 @@ function stringArg(args: Record<string, unknown> | undefined, ...keys: string[])
   return undefined;
 }
 
-function isNoisePath(path: string): boolean {
-  return NOISE_PATH_RE.test(path.replace(/\\/g, "/"));
-}
-
-function hasChineseText(text: string): boolean {
-  return /[\u4e00-\u9fff].*[\u4e00-\u9fff]/.test(text);
-}
-
 function clip(text: string, maxLen: number): string {
   const clean = text.replace(/\s+/g, " ").trim();
   if (clean.length <= maxLen) return clean;
@@ -220,13 +220,19 @@ function extractIntentSnippet(rawReasoning: string, language?: "zh" | "en"): str
   return chosen.length > 160 ? `${chosen.slice(0, 157)}...` : chosen;
 }
 
-export function extractPivotOrDiscarded(rawReasoning: string): string | undefined {
+export function extractPivotOrDiscarded(
+  rawReasoning: string,
+  language: "zh" | "en" = "zh"
+): string | undefined {
   const sentences = splitSentences(rawReasoning).filter(
-    (s) => !META_REASONING_RE.test(s) && !GENERIC_EN_FILLER_RE.test(s)
+    (s) => !META_REASONING_RE.test(s) && !GENERIC_EN_FILLER_RE.test(s) && !ENGLISH_COT_LEAK_RE.test(s)
   );
+  const candidates = language === "en" ? sentences : sentences.filter((s) => hasChineseText(s));
   const pivotCue =
     /(?:但是|不过|换个思路|排除|不是这里|不对|其实|实际上|wait|actually|instead|however|not here|wrong|pivot|rather than)/i;
-  const hit = sentences.find((s) => pivotCue.test(s));
+  const hit = candidates.find(
+    (s) => pivotCue.test(s) && !isInvalidDiscardedHypothesis(s, language)
+  );
   if (!hit) return undefined;
   return hit.length > 150 ? `${hit.slice(0, 147)}...` : hit;
 }
@@ -444,14 +450,22 @@ function summarizePackContext(
   const rankedFiles: string[] = [];
   const rankedSymbols: string[] = [];
 
-  for (const m of cleanPreview.matchAll(/^##\s+([^\s[]+)\s*(?:\[[^\]]+\])?\s*\(([^)]*)\)/gm)) {
-    const file = m[1].trim();
-    if (file && !rankedFiles.includes(file)) rankedFiles.push(file);
-  }
-  for (const m of cleanPreview.matchAll(/^\s*-\s+L\d+(?:-\d+)?\s+\[(?:class|function|method|interface|type)\]\s+(?:export\s+)?(?:class|def|function|interface)?\s*([A-Za-z_][A-Za-z0-9_.]*)/gm)) {
-    const sym = m[1].trim();
-    if (sym && sym !== "export" && !rankedSymbols.includes(sym) && rankedSymbols.length < 4) {
-      rankedSymbols.push(sym);
+  let currentSectionIsNoise = false;
+  for (const line of cleanPreview.split(/\r?\n/)) {
+    const header = /^##\s+([^\s[]+)\s*(?:\[[^\]]+\])?\s*\(([^)]*)\)/.exec(line);
+    if (header) {
+      const file = header[1].trim();
+      currentSectionIsNoise = isNoisePath(file);
+      if (file && !rankedFiles.includes(file)) rankedFiles.push(file);
+      continue;
+    }
+    if (currentSectionIsNoise) continue;
+    const symMatch = /^\s*-\s+L\d+(?:-\d+)?\s+\[(?:class|function|method|interface|type)\]\s+(?:export\s+)?(?:class|def|function|interface)?\s*([A-Za-z_][A-Za-z0-9_.]*)/.exec(line);
+    if (symMatch) {
+      const sym = symMatch[1].trim();
+      if (sym && sym !== "export" && !/^(?:_?Fake|Test)[A-Z]/.test(sym) && !rankedSymbols.includes(sym) && rankedSymbols.length < 4) {
+        rankedSymbols.push(sym);
+      }
     }
   }
   if (rankedFiles.length === 0 && searchHits?.length) {
@@ -569,7 +583,7 @@ function extractCodeExcerptInsights(
   definedSymbols: readonly NarratorSymbolRef[] | undefined,
   graph: CodeGraph | null | undefined
 ): {
-  symbols: Array<{ name: string; kind?: SymbolKind; line?: number }>;
+  symbols: Array<{ name: string; kind?: SymbolKind; line?: number; nested?: boolean; calls?: string[] }>;
   docstring?: string;
   keyCalls: string[];
   meaningfulLine?: string;
@@ -587,23 +601,24 @@ function extractCodeExcerptInsights(
     }
   }
 
-  const symbols: Array<{ name: string; kind?: SymbolKind; line?: number }> = [];
+  const symbols: Array<{ name: string; kind?: SymbolKind; line?: number; nested?: boolean; calls?: string[] }> = [];
   const seenSyms = new Set<string>();
-  const addSym = (name: string, kind?: SymbolKind, line?: number) => {
+  const addSym = (name: string, kind?: SymbolKind, line?: number, nested?: boolean) => {
     if (!name || seenSyms.has(name)) return;
     seenSyms.add(name);
-    symbols.push({ name, kind, line });
+    symbols.push({ name, kind, line, nested });
   };
 
   for (const sym of definedSymbols ?? []) {
-    addSym(sym.name, sym.kind, sym.startLine);
+    addSym(sym.name, sym.kind, sym.startLine, false);
   }
 
   if (symbols.length < 4) {
     const declRe =
       /^(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:(class|interface|type|enum|function|def|func|struct)\s+)([A-Za-z_][A-Za-z0-9_]*)/;
     for (const item of strippedLines) {
-      const m = declRe.exec(item.text.trim());
+      const indent = item.text.length - item.text.trimStart().length;
+      const m = declRe.exec(item.text.trimStart());
       if (!m) continue;
       const kw = m[1];
       const name = m[2];
@@ -618,8 +633,10 @@ function extractCodeExcerptInsights(
               : kw === "def" || kw === "function" || kw === "func"
                   ? "function"
                   : undefined;
-      addSym(name, kind, item.lineNo);
-      if (symbols.length >= 5) break;
+      // Treat deeply indented Python/JS inner helpers (e.g. `def metric()` inside `def compare()`) as nested.
+      const isNested = indent >= 4 && kw === "def";
+      addSym(name, kind, item.lineNo, isNested);
+      if (symbols.length >= 6) break;
     }
   }
 
@@ -653,25 +670,44 @@ function extractCodeExcerptInsights(
     }
   }
 
-  const keyCalls: string[] = [];
-  const seenCalls = new Set<string>(seenSyms);
   const callRe = /\b([A-Za-z_][A-Za-z0-9_]{2,40})\s*\(/g;
-  for (const item of strippedLines) {
-    const line = item.text.trim();
-    if (!line || line.startsWith("#") || line.startsWith("//") || line.startsWith("*")) continue;
-    for (const m of line.matchAll(callRe)) {
-      const ident = m[1];
-      if (CODE_CALL_STOPWORDS.has(ident) || seenCalls.has(ident)) continue;
-      const isStrong =
-        knownGraphSymbols.has(ident) ||
-        /^[A-Z][A-Za-z0-9_]{2,}$/.test(ident) ||
-        /^[a-z]+_[a-z][a-z0-9_]*$/.test(ident);
-      if (!isStrong) continue;
-      seenCalls.add(ident);
-      keyCalls.push(ident);
-      if (keyCalls.length >= 4) break;
+  const extractCallsFromLines = (lines: Array<{ lineNo?: number; text: string }>, excludeNames: Set<string>, limit = 4): string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>(excludeNames);
+    for (const item of lines) {
+      const line = item.text.trim();
+      if (!line || line.startsWith("#") || line.startsWith("//") || line.startsWith("*")) continue;
+      for (const m of line.matchAll(callRe)) {
+        const ident = m[1];
+        if (CODE_CALL_STOPWORDS.has(ident) || seen.has(ident)) continue;
+        const isStrong =
+          knownGraphSymbols.has(ident) ||
+          /^[A-Z][A-Za-z0-9_]{2,}$/.test(ident) ||
+          /^[a-z]+_[a-z][a-z0-9_]*$/.test(ident);
+        if (!isStrong) continue;
+        seen.add(ident);
+        out.push(ident);
+        if (out.length >= limit) return out;
+      }
     }
-    if (keyCalls.length >= 4) break;
+    return out;
+  };
+
+  const keyCalls = extractCallsFromLines(strippedLines, seenSyms, 4);
+
+  // Attach per-symbol body calls so heuristic codeExplanation reflects what each block actually does.
+  for (let idx = 0; idx < symbols.length; idx++) {
+    const sym = symbols[idx];
+    const startIdx = sym.line !== undefined
+      ? strippedLines.findIndex((l) => l.lineNo !== undefined && l.lineNo >= sym.line!)
+      : -1;
+    if (startIdx < 0) continue;
+    const nextLine = symbols[idx + 1]?.line;
+    const endIdx = nextLine !== undefined
+      ? strippedLines.findIndex((l, i) => i > startIdx && l.lineNo !== undefined && l.lineNo >= nextLine)
+      : -1;
+    const slice = strippedLines.slice(startIdx + 1, endIdx > startIdx ? endIdx : startIdx + 28);
+    sym.calls = extractCallsFromLines(slice, new Set([sym.name]), 3);
   }
 
   // Fallback meaningful non-boilerplate line (skip shebang, encoding, pure imports, CLI usage banners)
@@ -689,19 +725,43 @@ function extractCodeExcerptInsights(
   return { symbols, docstring, keyCalls, meaningfulLine };
 }
 
+function describeGlobNextStep(next: NarratorNextStepContext): string {
+  const nextNo = next.stepIndex + 1;
+  const mod = stringArg(next.toolArgs, "module");
+  const dir = stringArg(next.toolArgs, "path");
+  if (next.toolName === "get_repo_overview") {
+    return mod
+      ? `随后在 #${nextNo} 回看模块「${mod}」的整体文件与接口分布`
+      : `随后在 #${nextNo} 对照项目模块全景核实边界`;
+  }
+  return dir
+    ? `随后在 #${nextNo} 展开「${dir}/」目录核对内部文件清单`
+    : `随后在 #${nextNo} 扫描目录结构定位下一步入口`;
+}
+
 function summarizeReadCode(
   primaryFile: string | undefined,
   focusRange: FocusRange | undefined,
   definedSymbols: readonly NarratorSymbolRef[] | undefined,
   cleanPreview: string,
   graph: CodeGraph | null | undefined,
-  nextStepContext?: NarratorNextStepContext
+  nextStepContext?: NarratorNextStepContext,
+  language: "zh" | "en" = "zh"
 ): { titleSuffix: string; whatFound: string; codeExplanation?: string[] } {
   const fileLabel = primaryFile ? basename(primaryFile) : "目标文件";
   const rangeText = focusRange ? `L${focusRange.startLine}–${focusRange.endLine}` : "当前片段";
   const insights = extractCodeExcerptInsights(cleanPreview, definedSymbols, graph);
-  const topSym = focusRange?.symbolName || insights.symbols[0]?.name;
-  const topSymKind = insights.symbols.find((s) => s.name === topSym)?.kind ?? insights.symbols[0]?.kind;
+  const topLevelSyms = insights.symbols.filter((s) => !s.nested);
+  const primarySyms = topLevelSyms.length > 0 ? topLevelSyms : insights.symbols;
+  const topSym = focusRange?.symbolName || primarySyms[0]?.name;
+  const topSymKind = primarySyms.find((s) => s.name === topSym)?.kind ?? primarySyms[0]?.kind;
+
+  // In Chinese mode, only inline a docstring when it contains Chinese or is a short clear phrase (never raw truncated English sentences).
+  const safeDocstring =
+    insights.docstring &&
+    (language === "en" || hasChineseText(insights.docstring) || insights.docstring.length <= 28)
+      ? insights.docstring
+      : undefined;
 
   const titleSuffix = topSym
     ? `读 ${fileLabel}：核对 ${topSym} 实现（${rangeText}）`
@@ -710,29 +770,31 @@ function summarizeReadCode(
       : "精读局部源码实现";
 
   const points: string[] = [];
-  if (insights.symbols.length > 0) {
-    const symList = insights.symbols
+  if (primarySyms.length > 0) {
+    const symList = primarySyms
       .slice(0, 4)
       .map((s) => `${s.name}${s.line ? ` (L${s.line})` : ""}`)
       .join("、");
-    points.push(`在 ${fileLabel}（${rangeText}）定位到核心${symbolKindLabel(topSymKind)} ${symList}`);
+    points.push(`在 ${fileLabel}（${rangeText}）定位到${symbolKindLabel(topSymKind)} ${symList}`);
   } else if (focusRange?.symbolName) {
     points.push(`聚焦 ${fileLabel} 的 ${focusRange.symbolName}（${rangeText}）局部实现`);
   } else {
     points.push(`读入 ${fileLabel}（${rangeText}）局部实现`);
   }
 
-  if (insights.docstring) {
-    points.push(`核心职责：${insights.docstring}`);
+  if (safeDocstring) {
+    points.push(`模块/函数说明：${safeDocstring}`);
   }
   if (insights.keyCalls.length > 0) {
-    points.push(`内部关键调用/协作对象包括 ${insights.keyCalls.join("、")}`);
-  } else if (!insights.docstring && insights.meaningfulLine) {
+    points.push(`内部主要调用了 ${insights.keyCalls.join("、")} 协作处理`);
+  } else if (!safeDocstring && insights.meaningfulLine) {
     points.push(`关键实现逻辑：${clip(insights.meaningfulLine, 88)}`);
   }
 
   if (nextStepContext?.bridgeClues?.length) {
     points.push(`关键接线：${clip(nextStepContext.bridgeClues[0], 110)}`);
+  } else if (nextStepContext?.actionKind === "glob") {
+    points.push(describeGlobNextStep(nextStepContext));
   } else if (nextStepContext?.primaryFile && nextStepContext.primaryFile !== primaryFile) {
     const used = nextStepContext.usedSymbolsFromCurrentRange.slice(0, 2).map((s) => s.name).join("、");
     points.push(
@@ -743,18 +805,39 @@ function summarizeReadCode(
   }
 
   const codeExplanation: string[] = [];
-  if (insights.symbols.length > 0) {
-    for (const sym of insights.symbols.slice(0, 3)) {
-      const loc = sym.line ? `L${sym.line}` : rangeText;
+  for (const sym of primarySyms.slice(0, 3)) {
+    const isContinued = Boolean(focusRange && sym.line !== undefined && sym.line < focusRange.startLine);
+    const loc = isContinued
+      ? `${rangeText}（续读 ${symbolKindLabel(sym.kind)} ${sym.name}，定义始于 L${sym.line}）`
+      : `${sym.line ? `L${sym.line}` : rangeText}（${symbolKindLabel(sym.kind)} ${sym.name}）`;
+    const bodyCalls = sym.calls?.length ? sym.calls : (sym.name === topSym ? insights.keyCalls.slice(0, 3) : []);
+    const docPart = safeDocstring && sym.name === topSym ? `说明为「${safeDocstring}」；` : "";
+    if (bodyCalls.length > 0) {
       codeExplanation.push(
-        `${loc} 定义了${symbolKindLabel(sym.kind)} ${sym.name}${insights.docstring && sym.name === topSym ? `（${insights.docstring}）` : ""}，是当前片段的核心逻辑入口。`
+        `${loc}：${docPart}内部调用 ${bodyCalls.join("、")} 完成本段处理逻辑（点「AI 精讲」可展开逐段业务拆解）。`
+      );
+    } else if (docPart) {
+      codeExplanation.push(`${loc}：${docPart.replace(/；$/, "")}。`);
+    } else {
+      codeExplanation.push(
+        `${loc}：承接当前文件这一区间的局部实现（点击行内符号或使用「AI 精讲」查看详细流程拆解）。`
       );
     }
   }
-  if (insights.keyCalls.length > 0) {
+  const nestedSyms = insights.symbols.filter((s) => s.nested);
+  if (nestedSyms.length > 0 && codeExplanation.length < 3) {
     codeExplanation.push(
-      `这段代码执行时主要调用了 ${insights.keyCalls.join("、")} 来完成具体处理（点击行内名称可查看定义位置）。`
+      `片段内还包含内部辅助函数 ${nestedSyms.slice(0, 3).map((s) => `${s.name}${s.line ? ` (L${s.line})` : ""}`).join("、")}，用于拆解外层函数的局部子步骤。`
     );
+  }
+  if (codeExplanation.length === 0) {
+    if (insights.keyCalls.length > 0) {
+      codeExplanation.push(
+        `${rangeText} 主要通过调用 ${insights.keyCalls.join("、")} 完成局部协作（点击行内名称可定位定义）。`
+      );
+    } else if (insights.meaningfulLine) {
+      codeExplanation.push(`${rangeText} 核心语句集中在 ${clip(insights.meaningfulLine, 80)} 一带。`);
+    }
   }
 
   return {
@@ -762,6 +845,47 @@ function summarizeReadCode(
     whatFound: points.join("；"),
     ...(codeExplanation.length ? { codeExplanation: codeExplanation.slice(0, 3) } : {})
   };
+}
+
+function summarizeFinalSummaryStep(
+  summaryText: string,
+  targetFiles: readonly string[],
+  priorStepSummaries: readonly string[] | undefined,
+  language: "zh" | "en" = "zh"
+): string {
+  const clean = stripInternalToolNotices(summaryText);
+  const coreFiles = [...new Set(targetFiles.filter((f) => f && !isNoisePath(f)).map((f) => basename(f)))].slice(0, 5);
+  const isRawMdOrForeign =
+    !clean ||
+    RAW_MARKDOWN_DUMP_RE.test(clean) ||
+    (language !== "en" && !hasChineseText(clean.slice(0, 200)));
+
+  if (!isRawMdOrForeign) {
+    return clip(clean, 180);
+  }
+
+  // Extract structured section titles if present, without dumping raw Markdown syntax.
+  const headings = clean
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .map((l) => /^#{1,4}\s+(.+)$/.exec(l)?.[1]?.trim())
+    .filter((h): h is string => typeof h === "string" && h.length > 0 && !/repository exploration summary/i.test(h))
+    .slice(0, 3);
+
+  const parts: string[] = [];
+  if (coreFiles.length > 0) {
+    parts.push(`已完成核心源码串联（涵盖 ${coreFiles.join("、")} 等关键文件），收束出端到端架构与调用链路`);
+  } else {
+    parts.push("已完成前面各阶段的源码核对，收束出整体架构分层与核心执行链路");
+  }
+  if (headings.length > 0 && language === "en") {
+    parts.push(`Covers ${headings.join(", ")}`);
+  } else if (priorStepSummaries?.length) {
+    parts.push("完整分层表与模块职责可在下方展开「架构与探索总结」查看");
+  } else {
+    parts.push("完整总结与分层对照表可在下方展开查看");
+  }
+  return parts.join("；");
 }
 
 export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNote {
@@ -785,11 +909,14 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
 
   const cleanPreview = stripInternalToolNotices(toolOutputPreview);
   const intentFromCot = extractIntentSnippet(rawReasoning, language);
-  const discardedHypothesis = extractPivotOrDiscarded(rawReasoning);
+  const discardedHypothesis = extractPivotOrDiscarded(rawReasoning, language);
   const fileCtx = summarizeFileContext(graph, primaryFile);
-  const priorLead = describePriorLead(priorStep);
+  const isNewTurnStart = Boolean(input.isNewTurnStart || priorStep?.isFromPreviousTurn);
+  const priorLead = isNewTurnStart ? undefined : describePriorLead(priorStep);
   const stepNo = stepIndex + 1;
-  const isContinuation = stepIndex > 0;
+  const isContinuation = stepIndex > 0 && !isNewTurnStart;
+  const turnNo = input.turnIndex ?? 1;
+  const turnPromptLead = input.turnPrompt ? clip(input.turnPrompt, 54) : undefined;
 
   let title = `步骤 ${stepNo}：${toolSummary}`;
   let why = "";
@@ -886,7 +1013,8 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
         definedSymbols,
         cleanPreview,
         graph,
-        nextStepContext
+        nextStepContext,
+        language
       );
       title = `步骤 ${stepNo}：${readSummary.titleSuffix}`;
       why =
@@ -976,7 +1104,10 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
             ? `基于上一步拿到的结果${priorLead ? `（${priorLead}）` : ""}收敛判断，决定下一步深入哪个局部。`
             : "模型正在整合前面收集的证据，决定下一步该沿着哪条依赖边继续深入或收敛结论。");
       const summaryText = stripInternalToolNotices(input.assistantText || cleanPreview);
-      whatFound = clip(summaryText, 180) || toolSummary;
+      whatFound =
+        actionKind === "summary"
+          ? summarizeFinalSummaryStep(summaryText, input.targetFiles, input.priorStepSummaries, language)
+          : clip(summaryText, 180) || toolSummary;
       focusHint = primaryFile
         ? `在左侧代码视图查看 ${primaryFile}，对照右侧探索图回顾之前的线索。`
         : "在右侧探索图回顾已经发现的线索，对照最终结论核对关键入口文件。";
@@ -986,13 +1117,27 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
     }
   }
 
+  if (isNewTurnStart && turnNo > 1) {
+    const turnPrefix = turnPromptLead
+      ? `第 ${turnNo} 轮新对话围绕「${turnPromptLead}」展开：`
+      : `开启第 ${turnNo} 轮新对话：`;
+    if (!why.startsWith(`第 ${turnNo} 轮`) && !why.startsWith("开启第")) {
+      why = `${turnPrefix}${why}`;
+    }
+  }
+
   const pitfalls: string[] = [];
   let nextStepUsage: string | undefined;
   const next = input.nextStepContext;
   if (next) {
+    const nextNo = next.stepIndex + 1;
+    if (next.isNewTurnStart) {
+      const nextTurnNo = next.nextTurnIndex ?? turnNo + 1;
+      const nextPromptHint = next.nextTurnPrompt ? `「${clip(next.nextTurnPrompt, 48)}」` : "";
+      nextStepUsage = `本轮探索至此收束；下一步 #${nextNo} 将开启第 ${nextTurnNo} 轮新对话${nextPromptHint ? `（${nextPromptHint}）` : ""}。`;
+    } else {
     const formatSymbols = (symbols: NarratorSymbolRef[], limit: number) =>
       symbols.slice(0, limit).map((symbol) => `${symbol.name} (L${symbol.startLine})`).join("、");
-    const nextNo = next.stepIndex + 1;
     const nextTarget = next.primaryFile || next.toolSummary;
     const nextLabel = `#${nextNo}（${nextTarget}）`;
     const nextQuery = stringArg(next.toolArgs, "name", "symbol", "pattern", "query");
@@ -1017,6 +1162,9 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
           : "因此下一步先";
       const parallelNote = next.isParallelWithCurrent ? `与 #${nextNo} 同轮并行发起：` : "";
       parts.push(`${parallelNote}${sizeReason}在 #${nextNo} 调用 find_symbol「${nextQuery}」定位类/函数定义行号区间`);
+    } else if (next.actionKind === "glob") {
+      const parallelNote = next.isParallelWithCurrent ? `与 #${nextNo} 同轮并行，` : "";
+      parts.push(`${parallelNote}${describeGlobNextStep(next)}`);
     } else if (next.primaryFile) {
       const parallelNote = next.isParallelWithCurrent ? `与 #${nextNo} 同轮并行核对，` : "";
       parts.push(`${parallelNote}顺着本步线索，#${nextNo} 转到 ${next.primaryFile}（${next.toolName || next.actionKind}）继续核对局部实现`);
@@ -1032,6 +1180,7 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
         `本步只查看了 L${focusRange.startLine}–${focusRange.endLine}，#${nextNo} 已引用同一文件尚未读到的 ${formatSymbols(next.referencedSymbolsOutsideRange, 4)}。`
       );
     }
+    }
   }
 
   // Only emit downstream blast-radius pitfalls on actual edit/write/propose_edit steps, never as generic noise on scans/reads.
@@ -1046,6 +1195,7 @@ export function generateHeuristicNarratorNote(input: NarratorInput): NarratorNot
   return {
     source: "heuristic",
     status: "ready",
+    ruleVersion: NARRATOR_RULE_VERSION,
     title,
     transitionLabel,
     why,

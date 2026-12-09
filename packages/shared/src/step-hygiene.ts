@@ -1,4 +1,5 @@
 import type { FilteredNoiseStepRecord, StepNoiseReason, TourStep } from "./types.js";
+import { isHistoryConversationStep } from "./hygiene-rules.js";
 
 export interface StepNoiseClassification {
   reason: StepNoiseReason;
@@ -32,6 +33,7 @@ export function toFilteredNoiseRecord(
     .trim();
   return {
     originalIndex,
+    ...(step.id ? { originalStepId: step.id } : {}),
     reason: noise.reason,
     detail: noise.detail,
     actionKind: step.actionKind,
@@ -155,6 +157,7 @@ class StepHygieneTracker {
   private readonly seenToolCalls = new Set<string>();
   private readonly readCoverage = new Map<string, LineInterval[]>();
   private lastThoughtSignature = "";
+  private lastTurnIndex?: number;
 
   resetReadHistory(): void {
     this.seenToolCalls.clear();
@@ -166,7 +169,23 @@ class StepHygieneTracker {
     this.lastThoughtSignature = "";
   }
 
+  private syncTurnBoundary(turnIndex?: number): void {
+    if (
+      typeof turnIndex === "number" &&
+      turnIndex > 0 &&
+      this.lastTurnIndex !== undefined &&
+      turnIndex !== this.lastTurnIndex
+    ) {
+      // A new user conversation turn legitimately re-inspects files from earlier turns.
+      this.resetTurnHistory();
+    }
+    if (typeof turnIndex === "number" && turnIndex > 0) {
+      this.lastTurnIndex = turnIndex;
+    }
+  }
+
   observeKept(step: TourStep): void {
+    this.syncTurnBoundary(step.turnIndex);
     if (isMutationStep(step)) {
       this.resetReadHistory();
       this.lastThoughtSignature = "";
@@ -201,10 +220,26 @@ class StepHygieneTracker {
   }
 
   classify(step: TourStep): StepNoiseClassification | null {
+    // Filter Actor reads of historical conversations / session JSONs even for read-only bash commands.
+    const historyCheck = isHistoryConversationStep(step);
+    if (historyCheck.matched) {
+      return {
+        reason: "history-context",
+        detail: historyCheck.detail
+      };
+    }
+
     // Never remove mutations, verifications, or final summaries.
     if (isMutationStep(step) || step.actionKind === "summary") {
       return null;
     }
+
+    // Do not penalize fresh reads after entering a new conversation turn.
+    const isNewTurn =
+      typeof step.turnIndex === "number" &&
+      step.turnIndex > 0 &&
+      this.lastTurnIndex !== undefined &&
+      step.turnIndex !== this.lastTurnIndex;
 
     const rawPreview = step.toolOutputPreview ?? "";
     const tool = step.toolName;
@@ -234,8 +269,8 @@ class StepHygieneTracker {
       }
     }
 
-    // 3. Exact duplicate read-only tool call with identical args (no intervening edits).
-    if (tool && READ_ONLY_TOOLS.has(tool)) {
+    // 3. Exact duplicate read-only tool call with identical args (no intervening edits or new turn).
+    if (!isNewTurn && tool && READ_ONLY_TOOLS.has(tool)) {
       const key = `${tool}::${canonicalizeArgs(step.toolArgs)}`;
       if (this.seenToolCalls.has(key)) {
         return {
@@ -245,8 +280,9 @@ class StepHygieneTracker {
       }
     }
 
-    // 4. Strictly subsumed read_file / read_symbol range already covered earlier (requires concrete tool + output).
+    // 4. Strictly subsumed read_file / read_symbol range already covered earlier in the same turn.
     if (
+      !isNewTurn &&
       (tool === "read_file" || tool === "read_symbol") &&
       step.primaryFile &&
       step.focusRange &&
@@ -264,8 +300,8 @@ class StepHygieneTracker {
       };
     }
 
-    // 5. Redundant find_symbol whose entire returned range(s) were already read in full earlier.
-    if (tool === "find_symbol" && rawPreview.trim()) {
+    // 5. Redundant find_symbol whose entire returned range(s) were already read in full earlier in the same turn.
+    if (!isNewTurn && tool === "find_symbol" && rawPreview.trim()) {
       const hitRanges = parseSymbolHitRanges(step);
       if (
         hitRanges.length > 0 &&
@@ -290,7 +326,7 @@ class StepHygieneTracker {
       if (text.length < 12) {
         return { reason: "empty-spin", detail: "Empty thought step" };
       }
-      if (sig && sig === this.lastThoughtSignature) {
+      if (!isNewTurn && sig && sig === this.lastThoughtSignature) {
         return { reason: "empty-spin", detail: "Repeated identical thought step" };
       }
       if (META_EMPTY_SPIN_RE.test(text) && !/[A-Za-z0-9_/-]+\.[A-Za-z0-9]{1,6}\b/.test(text)) {
@@ -330,7 +366,8 @@ export function pruneNoiseSteps(
   const removedByReason: Record<StepNoiseReason, number> = {
     "loop-repeat": 0,
     hallucination: 0,
-    "empty-spin": 0
+    "empty-spin": 0,
+    "history-context": 0
   };
   const removedSteps: FilteredNoiseStepRecord[] = [];
   const keptOriginalIndices: number[] = [];

@@ -3,8 +3,17 @@ import { constants } from "node:fs";
 import { open, readdir, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import type {
-  ChatAttachment, CodeGraph, DiscoveredFileSignal, FocusRange, SearchHit, StepActionKind, StepPhase, TourStep, WorkspaceFilesResponse
+import {
+  isNoisePath,
+  type ChatAttachment,
+  type CodeGraph,
+  type DiscoveredFileSignal,
+  type FocusRange,
+  type SearchHit,
+  type StepActionKind,
+  type StepPhase,
+  type TourStep,
+  type WorkspaceFilesResponse
 } from "@thought-tour/shared";
 import {
   computeBlastRadius,
@@ -561,8 +570,8 @@ export async function observeTool(
       const searchHits = matches
         .sort((a, b) => {
           if (a.rank !== b.rank) return a.rank - b.rank;
-          const noiseA = NOISE_CANDIDATE_PATH_RE.test(a.hit.file) ? 1 : 0;
-          const noiseB = NOISE_CANDIDATE_PATH_RE.test(b.hit.file) ? 1 : 0;
+          const noiseA = isNoisePath(a.hit.file) ? 1 : 0;
+          const noiseB = isNoisePath(b.hit.file) ? 1 : 0;
           if (noiseA !== noiseB) return noiseA - noiseB;
           return a.hit.file.localeCompare(b.hit.file) || a.hit.line - b.hit.line;
         })
@@ -649,9 +658,6 @@ export async function observeTool(
   }
 }
 
-const NOISE_CANDIDATE_PATH_RE =
-  /(?:^|\/)(?:tests?|__tests__|spec|specs|runs|scripts|fixtures|examples|artifacts|mocks?|bench|benchmarks|tmp|temp|build|dist|out|cache)\/|^(?:tests?|runs|tmp|temp)\/|(?:^|\/)(?:test_[^/]+|[^/]+(?:_test|\.test|\.spec)\.[^/]+)$/i;
-
 function searchCandidates(hits: SearchHit[], toolName?: string): DiscoveredFileSignal[] {
   const matches = new Map<string, { count: number; line?: number; firstIndex: number }>();
   for (let i = 0; i < hits.length; i++) {
@@ -667,8 +673,8 @@ function searchCandidates(hits: SearchHit[], toolName?: string): DiscoveredFileS
   const preserveHitOrder = toolName === "find_symbol" || toolName === "pack_context";
   return [...matches]
     .sort((a, b) => {
-      const noiseA = NOISE_CANDIDATE_PATH_RE.test(a[0]) ? 1 : 0;
-      const noiseB = NOISE_CANDIDATE_PATH_RE.test(b[0]) ? 1 : 0;
+      const noiseA = isNoisePath(a[0]) ? 1 : 0;
+      const noiseB = isNoisePath(b[0]) ? 1 : 0;
       if (noiseA !== noiseB) return noiseA - noiseB;
       if (preserveHitOrder) {
         return a[1].firstIndex - b[1].firstIndex || b[1].count - a[1].count;

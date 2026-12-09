@@ -1,13 +1,15 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { computeBlastRadius } from "@thought-tour/code-graph";
-import type {
-  AgentSessionSummary,
-  CodeGraph,
-  FocusRange,
-  SearchHit,
-  StepActionKind,
-  StepPhase,
-  TourStep
+import {
+  compactTurnPrompt,
+  type AgentSessionSummary,
+  type CodeGraph,
+  type ConversationTurnSummary,
+  type FocusRange,
+  type SearchHit,
+  type StepActionKind,
+  type StepPhase,
+  type TourStep
 } from "@thought-tour/shared";
 import {
   describeExploration,
@@ -124,6 +126,7 @@ export interface ParsedAgentSession {
   meta: AgentSessionSummary;
   steps: TourStep[];
   userPrompts: string[];
+  turns?: ConversationTurnSummary[];
 }
 
 export interface ToolResultRecord {
@@ -141,7 +144,8 @@ export interface ToolResultRecord {
 export interface SessionAccumulator {
   readonly steps: TourStep[];
   readonly userPrompts: string[];
-  addUserPrompt(rawPrompt: string): void;
+  readonly turns: ConversationTurnSummary[];
+  addUserPrompt(rawPrompt: string, timestamp?: string): void;
   setThought(reasoning: string, assistant: string): void;
   trackCall(id: string, name: string, input: JsonRecord, reasoningOverride?: string, assistantOverride?: string): void;
   recordResult(record: ToolResultRecord): void;
@@ -155,6 +159,9 @@ export function createSessionAccumulator(meta: AgentSessionSummary, graph?: Code
   const pending = new Map<string, { name: string; input: JsonRecord; reasoning: string; assistant: string }>();
   const completed = new Set<string>();
   const userPrompts: string[] = [];
+  const turns: ConversationTurnSummary[] = [];
+  let currentTurnIndex = 0;
+  let currentTurnPrompt = "";
   let reasoning = "";
   let assistant = "";
 
@@ -267,10 +274,14 @@ export function createSessionAccumulator(meta: AgentSessionSummary, graph?: Code
     const blast = graph && step.primaryFile && graphIds.has(step.primaryFile)
       ? computeBlastRadius(graph, step.primaryFile).downstream
       : [];
+    const turnIndex = currentTurnIndex > 0 ? currentTurnIndex : 1;
+    const turnPrompt = currentTurnPrompt || undefined;
     steps.push({
       ...step,
       index: steps.length,
       blastRadiusFiles: blast,
+      turnIndex,
+      ...(turnPrompt ? { turnPrompt } : {}),
       narrator: { source: "heuristic", status: "pending", title: step.toolSummary, why: "", whatFound: "" }
     });
   }
@@ -278,12 +289,20 @@ export function createSessionAccumulator(meta: AgentSessionSummary, graph?: Code
   return {
     steps,
     userPrompts,
-    addUserPrompt(rawPrompt: string) {
+    turns,
+    addUserPrompt(rawPrompt: string, timestamp?: string) {
       const prompt = rawPrompt.trim();
       if (!prompt) return;
       // Keep the original goal and the most recent questions for session analysis.
       if (userPrompts.length === 10) userPrompts.splice(1, 1);
       userPrompts.push(prompt.slice(0, 12_000));
+      currentTurnIndex += 1;
+      currentTurnPrompt = compactTurnPrompt(prompt, 240) || prompt.slice(0, 240);
+      turns.push({
+        turnIndex: currentTurnIndex,
+        prompt: currentTurnPrompt,
+        ...(timestamp ? { startedAt: timestamp } : {})
+      });
     },
     setThought(nextReasoning: string, nextAssistant: string) {
       reasoning = nextReasoning;
@@ -393,7 +412,7 @@ export function createSessionAccumulator(meta: AgentSessionSummary, graph?: Code
     finalize() {
       meta.title ||= userPrompts[0]?.split(/\r?\n/, 1)[0].slice(0, 120) || meta.sessionId;
       meta.stepCountHint = steps.length;
-      return { meta, steps, userPrompts };
+      return { meta, steps, userPrompts, turns: turns.map((t) => ({ ...t })) };
     }
   };
 }

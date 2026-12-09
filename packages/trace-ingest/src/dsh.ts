@@ -1,7 +1,7 @@
 import { watch, type FSWatcher } from "node:fs";
 import { lstat, open, readdir } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import type { CodeGraph, DshSessionSummary, TourStep } from "@thought-tour/shared";
+import type { CodeGraph, ConversationTurnSummary, DshSessionSummary, TourStep } from "@thought-tour/shared";
 import { getDshHome } from "./dsh-credentials.js";
 import {
   createSessionAccumulator,
@@ -123,7 +123,7 @@ export function createDshSessionFeed(
       const content = msg.content ?? body.content;
       const role = first(msg.role, body.role);
       if (type === "user/message" || type === "user" || role === "user") {
-        acc.addUserPrompt(first(extractText(content), body.text));
+        acc.addUserPrompt(first(extractText(content), body.text), timestamp);
         return;
       }
       if (type === "assistant/message" || type === "assistant" || role === "assistant") {
@@ -180,10 +180,17 @@ export async function parseDshSessionFile(logPath: string, graph?: CodeGraph | n
   return feed.finalize();
 }
 
+export interface DshSessionWatchUpdateMeta {
+  userPrompts: string[];
+  turns?: ConversationTurnSummary[];
+}
+
 export interface DshSessionWatcherOptions {
   graph?: CodeGraph | null;
-  onSteps: (steps: TourStep[]) => void;
+  onSteps: (steps: TourStep[], meta?: DshSessionWatchUpdateMeta) => void;
   initialSteps?: TourStep[];
+  /** Additional raw step IDs already processed (e.g. previously filtered noise/history steps). */
+  initialSeenIds?: Iterable<string>;
   onError?: () => void;
 }
 
@@ -209,6 +216,11 @@ export class DshSessionWatcher {
 
   constructor(private readonly logPath: string, private readonly options: DshSessionWatcherOptions) {
     this.seen = new Set(options.initialSteps?.map((s) => s.id));
+    if (options.initialSeenIds) {
+      for (const id of options.initialSeenIds) {
+        if (id) this.seen.add(id);
+      }
+    }
     this.nextIndex = options.initialSteps?.length ?? 0;
   }
 
@@ -269,6 +281,7 @@ export class DshSessionWatcher {
       }
 
       let candidateSteps: TourStep[] | undefined;
+      let updateMeta: DshSessionWatchUpdateMeta | undefined;
       if (this.tail) {
         const isIncrementalTick = this.tail.byteOffset > 0;
         const toRead = info.size - this.tail.byteOffset;
@@ -305,11 +318,15 @@ export class DshSessionWatcher {
               this.tail.feed.feedLine(line, idx, updatedAt);
             }
             if (isIncrementalTick) this.incrementalReads += 1;
-            candidateSteps = this.tail.feed.finalize().steps.slice(prevStepCount);
+            const finalized = this.tail.feed.finalize();
+            candidateSteps = finalized.steps.slice(prevStepCount);
+            updateMeta = { userPrompts: finalized.userPrompts, turns: finalized.turns };
           } else if (!isIncrementalTick && info.size > 0) {
             // Initial file may lack a trailing newline; fall back without advancing offset yet.
             this.fullReparses += 1;
-            candidateSteps = (await this.parseFile()).steps;
+            const parsed = await this.parseFile();
+            candidateSteps = parsed.steps;
+            updateMeta = { userPrompts: parsed.userPrompts, turns: parsed.turns };
           } else {
             candidateSteps = [];
           }
@@ -318,7 +335,9 @@ export class DshSessionWatcher {
         }
       } else {
         this.fullReparses += 1;
-        candidateSteps = (await this.parseFile()).steps;
+        const parsed = await this.parseFile();
+        candidateSteps = parsed.steps;
+        updateMeta = { userPrompts: parsed.userPrompts, turns: parsed.turns };
       }
 
       if (this.stopped) return;
@@ -329,7 +348,7 @@ export class DshSessionWatcher {
         return true;
       });
       this.fingerprint = stamp;
-      if (added.length) this.options.onSteps(added);
+      if (added.length) this.options.onSteps(added, updateMeta);
     } catch {
       if (!this.stopped) this.options.onError?.();
     } finally {

@@ -440,7 +440,9 @@ export interface PackedGraphContext {
 
 export interface NarratorNote {
   source: "llm" | "heuristic";
-  status: "pending" | "ready" | "error";
+  status: "ready" | "pending" | "error";
+  /** Monotonic narrative-rule version; bumps automatically invalidate older cached notes. */
+  ruleVersion?: number;
   model?: string;
   title: string;
   transitionLabel?: string;
@@ -487,6 +489,10 @@ export interface TourStep {
   blastRadiusFiles: string[];
   narrator: NarratorNote;
   pinnedNotes?: StepPinnedNote[];
+  /** 1-based conversation turn number separating distinct user prompts/conversations. */
+  turnIndex?: number;
+  /** Concise user prompt that initiated this conversation turn. */
+  turnPrompt?: string;
 }
 
 export type AgentSourceId = "dsh" | "claude-code" | "codex" | "gemini-cli";
@@ -607,11 +613,17 @@ export interface SessionPhase {
   goalId?: string;
   pivotStepIndices?: number[];
   keyTakeaway?: string;
+  /** 1-based conversation turn number this phase belongs to. */
+  turnIndex?: number;
+  /** Concise prompt of the conversation turn this phase belongs to. */
+  turnPrompt?: string;
 }
 
 export interface SessionDossier {
   source: "llm" | "heuristic";
   status: "ready" | "pending" | "error";
+  /** Monotonic dossier-rule version; bumps automatically invalidate older cached dossiers. */
+  ruleVersion?: number;
   model?: string;
   skillId: string;
   generatedAt: string;
@@ -694,10 +706,12 @@ export interface TrajectoryDiffReport {
   summary: string;
 }
 
-export type StepNoiseReason = "loop-repeat" | "hallucination" | "empty-spin";
+export type StepNoiseReason = "loop-repeat" | "hallucination" | "empty-spin" | "history-context";
 
 export interface FilteredNoiseStepRecord {
   originalIndex: number;
+  /** Original raw step id so live-sync / history resume never re-processes already filtered steps. */
+  originalStepId?: string;
   reason: StepNoiseReason;
   detail: string;
   actionKind: StepActionKind;
@@ -706,6 +720,14 @@ export interface FilteredNoiseStepRecord {
   primaryFile?: string;
   timestamp?: string;
   rawReasoningPreview?: string;
+}
+
+export interface ConversationTurnSummary {
+  turnIndex: number;
+  prompt: string;
+  startedAt?: string;
+  startStep?: number;
+  endStep?: number;
 }
 
 export interface TourSession {
@@ -731,6 +753,10 @@ export interface TourSession {
   telemetry?: SessionTelemetrySummary;
   actorMessages?: ChatMessage[];
   narratorMessages?: ChatMessage[];
+  /** Explicit conversation turn summaries so multi-turn updates stay clearly separated. */
+  turns?: ConversationTurnSummary[];
+  /** Bounded list of raw external step IDs already seen (kept or filtered) for idempotent resume sync. */
+  seenRawStepIds?: string[];
   filteredNoiseCount?: number;
   filteredNoiseBreakdown?: Partial<Record<StepNoiseReason, number>>;
   filteredNoiseSteps?: FilteredNoiseStepRecord[];
@@ -748,6 +774,8 @@ export interface SavedSessionSummary {
   stepCount: number;
   createdAt: string;
   updatedAt: string;
+  dshLogPath?: string;
+  turnCount?: number;
   forkOrigin?: SessionForkOrigin;
 }
 
@@ -822,7 +850,12 @@ export interface DualModelConfig {
   narrator: ModelEndpointConfig & {
     enabled: boolean;
     language: "zh" | "en";
+    /** Optional lower/independent reasoning effort for single-step cards (Chat & Dossier still use `reasoningEffort`). */
     stepReasoningEffort?: ReasoningEffort;
+    /** Optional lighter/faster model specifically for step narration cards (leaves Chat & Dossier on `model`). */
+    stepModel?: string;
+    /** Automatically tier reasoning effort by step complexity (low for glob/simple grep, medium+ for dense reads). Default true. */
+    autoEffortByStep?: boolean;
   };
 }
 
@@ -856,7 +889,12 @@ export interface DualModelConfigSummary {
   narrator: ModelEndpointConfigSummary & {
     enabled: boolean;
     language: "zh" | "en";
+    /** Optional lower/independent reasoning effort for single-step cards (Chat & Dossier still use `reasoningEffort`). */
     stepReasoningEffort?: ReasoningEffort;
+    /** Optional lighter/faster model specifically for step narration cards (leaves Chat & Dossier on `model`). */
+    stepModel?: string;
+    /** Automatically tier reasoning effort by step complexity (low for glob/simple grep, medium+ for dense reads). Default true. */
+    autoEffortByStep?: boolean;
   };
 }
 
@@ -935,6 +973,13 @@ export interface WorkspaceBrowseResponse {
   truncated: boolean;
 }
 
+export type NarratorPartialPatch = Partial<
+  Pick<
+    NarratorNote,
+    "title" | "transitionLabel" | "why" | "whatFound" | "codeExplanation" | "nextStepUsage"
+  >
+>;
+
 export type ServerWsEvent =
   | {
       type: "session.state";
@@ -965,6 +1010,11 @@ export type ServerWsEvent =
       type: "step.narration_status";
       stepIndex: number;
       status: NarratorNote["status"];
+    }
+  | {
+      type: "step.narration_partial";
+      stepIndex: number;
+      patch: NarratorPartialPatch;
     }
   | {
       type: "step.notes";

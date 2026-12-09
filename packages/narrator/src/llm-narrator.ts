@@ -1,6 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { computeBlastRadius } from "@thought-tour/code-graph";
-import type { GroundingReport, NarratorNote, SessionDossier } from "@thought-tour/shared";
+import {
+  NARRATOR_RULE_VERSION,
+  auditNarratorNote,
+  extractPartialNarratorFields,
+  formatQualityRepairFeedback,
+  sanitizeNarratorNoteDeterministic,
+  type GroundingReport,
+  type NarratorNote,
+  type NarratorPartialPatch,
+  type QualityAuditIssue,
+  type SessionDossier
+} from "@thought-tour/shared";
 import {
   cleanReasoningText,
   generateHeuristicNarratorNote,
@@ -16,16 +27,11 @@ import { formatRepairFeedback, verifyNarratorNote, type VerifyNoteContext } from
 
 export type { NarratorLlmConfig } from "./model.js";
 
-export function parseNarratorJson(
-  rawText: string,
+function parseNarratorObject(
+  obj: Record<string, unknown>,
   fallback: NarratorNote,
   model?: string
 ): NarratorNote {
-  const obj = extractJsonObject(rawText);
-  if (!obj) {
-    return fallback;
-  }
-
   const pick = (key: string): string | undefined => {
     const val = obj[key];
     return typeof val === "string" && val.trim().length > 0 ? val.trim() : undefined;
@@ -66,6 +72,7 @@ export function parseNarratorJson(
   return {
     source: "llm",
     status: "ready",
+    ruleVersion: NARRATOR_RULE_VERSION,
     model: model || fallback.model,
     title: pick("title") ?? fallback.title,
     transitionLabel: transitionLabel ?? fallback.transitionLabel,
@@ -86,103 +93,20 @@ export function parseNarratorJson(
   };
 }
 
-export async function generateLlmNarratorNote(
-  input: NarratorInput,
-  config: NarratorLlmConfig,
-  signal?: AbortSignal
-): Promise<NarratorNote> {
-  const fallback = generateHeuristicNarratorNote(input);
-  if (!config.enabled || (!config.customTransport && (!config.baseUrl.trim() || !config.model.trim()))) {
+export function parseNarratorJson(
+  rawText: string,
+  fallback: NarratorNote,
+  model?: string
+): NarratorNote {
+  const obj = extractJsonObject(rawText);
+  if (!obj) {
     return fallback;
   }
+  return parseNarratorObject(obj, fallback, model);
+}
 
-  const blast =
-    input.graph && input.primaryFile
-      ? computeBlastRadius(input.graph, input.primaryFile, 2)
-      : null;
-
-  const langLabel = config.language === "en" ? "English" : "简体中文";
-  const nextStepNo = input.nextStepContext ? input.nextStepContext.stepIndex + 1 : undefined;
-  const systemPrompt = [
-    "你是 ThoughtTour 的「插件解说模型（Narrator Plugin）」，目标是用**大白话、少黑话**把「前期怎么收敛到这里 + 模型读到的代码到底在干什么 + 凭什么线索指引到下一步」讲透，让没看过这个仓库的开发者不用追问就能看懂左侧代码。",
-    "在 v3 工作台中，左侧代码视图展示当前文件与行号，右侧探索图展示已发现文件；下方导览卡片同屏展示「做了 → 为何 → 得到 → 代码释义（读代码步） → 排除（如有） → 承接（指引下步） → 易踩坑（如有）」。",
-    "写作硬约束：",
-    "1. 严禁把 rawReasoning 中的元提示吐槽（如 The task is vague、working memory checkpoint、system-style instruction、只读探索边界/不改代码假设）、工具内部诊断（如 [Loop Guard: ...]）或文件头注释（如 #!/usr/bin/env python3、coding: utf-8）搬进解说；必须结合真实代码片段、工具参数、bridgeClues 与前后步排噪线索提炼对理解项目真正有用的因果。",
-    "2. 重点前置，禁止流水账：阅读类（read_file / read_symbol / inspect_dependencies）第 1 条要点必须先给出一句话「核心结论」（文件定位 + 决定后续流向的核心入口/委派/实现，带行号），再展开关键流程；搜索/扫描类（search_code / find_symbol / find_references / pack_context / list_files / get_repo_overview）第 1 条要点先给出「锁定了哪个主干目标」，再列出「保留 vs 排除」明细（明确区分主干源码与 tests/runs/单场景脚本）。",
-    "3. 承接必须讲透「怎么指引到下一步」：若存在 nextStepContext，务必严格使用 nextStepContext.stepNumber（即 #" + (nextStepNo ?? "N") + "，禁止错算步号！）来指代下一步；必须直接引用本步的具体代码证据/导入语句/筛选结论（优先参考 nextStepContext.bridgeClues），并解释下一步为何采取该动作（例如：目标文件超过数百/上千行所以先 find_symbol 定行号再精读；或 isParallelWithCurrent=true 说明与该步同轮并行发起以互证入口与类定义）。禁止硬凑无关契约（如无根据的「下游延续某契约」或片段外通用方法名）。",
-    "4. 首次出现的项目专有类/组件/业务概念必须当场翻成大白话：凡是前序步骤（priorSteps）尚未解释过的自定义类、函数、字段或业务术语（如 EventBus、AdbRunner、DeviceAdapter、variant/变体、protocol、scenarioValidation、_rollup_attribution、_prepare_baseline_reuse、shared_element 等），严禁只甩英文名或一句「末段涵盖 XXX」敷衍过去！必须结合 relatedSymbolDefs 与当前代码，在首次提及时用括号或简短白话说明它在业务/代码里具体干什么用（例如 `EventBus（事件广播总线，用于向日志/界面推送进度）`、`variant（待对比的两个版本，如 View 版与 Compose 版或改动前后构建）`）。",
-    "5. 严禁电报式缩写和生造黑话：禁止写「算主 Δ」「主▲」「串联落盘」「按需挂载」「透传」「抓手」「闭环」等让人云里雾里的缩写黑话！遇到 `Δ`/delta 必须写成「两个版本之间的性能差值」；遇到文件写入直接写「保存/写入某文件」；宁可多写几个通俗字让人一眼读懂，绝不为了省字数写成文言电报。",
-    input.skillInstructions?.slice(0, 8_000),
-    `请用${langLabel}输出严格的 JSON 对象（不要输出额外 Markdown 或解释），字段如下：`,
-    "- title: 12~28字，调用完成视角，用通俗中文点名具体文件/符号与最核心结论（禁止「扫描目录定位入口结构」这类空泛模板）",
-    "- transitionLabel: 可选，2~6字，概括因果转向意图，例如「锁定入口」「核对接线」「定类区间」「排噪定干」「剖析实现」「核对契约」",
-    "- why: 前期收敛动因（1~2句，约 30~95 字）。不要机械复述上步工具名！要串联 priorSteps 中最近 1~2 步已排除的噪音/锁定的线索，说明「前面怎么一步步收敛到这里 → 本步要核实哪个关键问题」；若 priorStep.isParallelWithCurrent 为 true，明确说明「与 #N 同轮并行发起，互证哪两头线索」",
-    "- whatFound: 核心结论摘要（调用后视角）：用 `；` 分隔为 2~3 条通俗易懂的要点（总计 <= 280 字）。第 1 条直接用大白话亮明本步最核心的结论（文件/函数定位 + 决定后续走向的发现）；后续 1~2 条概括关键产出或「保留主干 vs 排除噪音」结果。具体逐段代码细节留给 codeExplanation 讲清楚，避免把 whatFound 挤成缩写黑话",
-    "- codeExplanation: 字符串数组（仅针对 read_file / read_symbol / edit / write / inspect_dependencies 等读/改代码步输出 2~4 条，每条 35~120 字；纯 list_files / get_repo_overview / find_symbol 等目录或符号搜索步直接返回空数组 []）。按行号区间逐段用大白话解读「模型这一步实际读到的代码在干什么」，格式如 `L261–294（计算两个版本的性能差值）：取出前两个待对比版本（代码称 variant，如 View 与 Compose 或改动前后两个构建），先汇总卡顿成因再算出两者帧耗时差值……`。要求：每读到一个新函数或关键配置字段，都要讲清它是干嘛用的，禁止只报函数名说「涵盖 XXX」",
-    "- nextStepUsage: 怎么指引到下一步（1~2 条要点，用 `；` 分隔，总计 <= 210 字）。若存在 nextStepContext：① 先亮明本步哪行具体代码/导入/委派或排噪结果锁定了下一步目标（优先引用 nextStepContext.bridgeClues）；② 再解释为何下一步 #" + (nextStepNo ?? "N") + " 选了该工具/目标（如文件行数大先搜符号定行号、同轮并行互证、或排掉 tests/ 后直奔核心类定义）；仅当下一步代码真实消费了本步某符号或遗漏片段外关键符号时才顺带点名。若暂无下一步，指出顺着当前代码最值得追的 1~2 个下游符号。禁止输出 usedSymbolsFromCurrentRange、bridgeClues 等内部字段名",
-    "- discardedHypothesis: 仅记录真实的代码/文件/目录排噪或被证伪的技术假设（如排除了 runs/ 历史产物 capture_entry.py、tests/ 下 7 个 Test*/_Fake* 替身、case12.py 单场景脚本等），写清「排除了什么 + 为什么排除」（30~110字）；若本步无真实技术排除，直接返回空字符串 \"\"。严禁写「排除了需提交代码修复/保持只读边界」等任务元提示",
-    "- pitfalls: 字符串数组（0~3 条，每条 18~65 字），宁缺毋滥！仅当当前局部代码确实存在影响理解或改动的具体风险（如字段可选/空值语义、读取截断未覆盖关键分支、隐式默认值、状态冲突、破坏性接口变更）时才写；纯目录扫描/全景概览/简单符号搜索若无真实代码坑，直接返回空数组 []。严禁写「依赖图已截断」或空泛告警",
-    "- focusHint: 指明左侧代码视图或 VS Code 中值得查看的具体函数/代码行，并结合实际发现提示右侧探索图线索",
-    "- architectureNote: 结合静态依赖与局部职责说明当前文件在主调用链中的角色（若为搜索步，请以主干核心文件而非测试文件为主语）",
-    "- 若 userPayload.dossier 包含 currentPhase / subGoals / openHypotheses / coverageGaps，请让 why 与 whatFound 主动呼应当前阶段目标与待验证/已排除的假设",
-    "- socraticQuestion: 抛给开发者1个贴近当前局部代码的因果/实现思考题",
-    "- socraticHint: 该思考题的提示答案"
-  ].filter(Boolean).join("\n");
-
-  const cleanedToolOutput = input.toolOutputPreview
-    ? stripInternalToolNotices(input.toolOutputPreview)
-    : undefined;
-  const cleanedReasoning =
-    cleanReasoningText(input.rawReasoning, 1600) ??
-    stripInternalToolNotices(input.rawReasoning).slice(0, 1200);
-
-  const userPayload = {
-    task: input.task,
-    dossier: input.dossier,
-    stepNumber: input.stepIndex + 1,
-    stepIndex: input.stepIndex + 1,
-    phase: input.phase,
-    actionKind: input.actionKind,
-    toolName: input.toolName,
-    toolArgs: input.toolArgs,
-    toolSummary: input.toolSummary,
-    primaryFile: input.primaryFile,
-    ...(input.primaryFileLineCount ? { primaryFileLineCount: input.primaryFileLineCount } : {}),
-    focusRange: input.focusRange,
-    targetFiles: input.targetFiles.slice(0, 6),
-    discoveredFiles: input.discoveredFiles?.slice(0, 7),
-    transitionLabel: input.transitionLabel,
-    ...(input.priorStep
-      ? {
-          priorStep: {
-            ...input.priorStep,
-            stepNumber: input.priorStep.stepIndex + 1
-          }
-        }
-      : {}),
-    priorSteps: (input.priorStepSummaries ?? []).slice(-4),
-    rawReasoning: cleanedReasoning,
-    assistantText: input.assistantText?.slice(0, 800),
-    toolOutputPreview: cleanedToolOutput?.slice(0, 3600),
-    definedSymbols: input.definedSymbols?.slice(0, 25),
-    ...(input.relatedSymbolDefs?.length ? { relatedSymbolDefs: input.relatedSymbolDefs.slice(0, 12) } : {}),
-    nextStepContext: input.nextStepContext
-      ? {
-          ...input.nextStepContext,
-          stepNumber: input.nextStepContext.stepIndex + 1
-        }
-      : undefined,
-    ...(input.repoMemories?.length ? { repoMemories: input.repoMemories.slice(0, 6) } : {}),
-    graphContext: blast
-      ? {
-          upstreamDeps: blast.upstream.slice(0, 8),
-          directCallers: blast.directDownstream.slice(0, 8),
-          downstreamBlastCount: blast.downstream.length
-        }
-      : null
-  };
-
-  const verifyCtx: VerifyNoteContext = {
+function buildStepVerifyContext(input: NarratorInput, fallback: NarratorNote): VerifyNoteContext {
+  return {
     graph: input.graph,
     knownFiles: new Set(
       [
@@ -224,6 +148,169 @@ export async function generateLlmNarratorNote(
       ...(input.nextStepContext?.referencedSymbolsOutsideRange ?? [])
     ]
   };
+}
+
+function buildStepPayloadObject(input: NarratorInput, previewLimit = 3600) {
+  const blast =
+    input.graph && input.primaryFile
+      ? computeBlastRadius(input.graph, input.primaryFile, 2)
+      : null;
+  const cleanedToolOutput = input.toolOutputPreview
+    ? stripInternalToolNotices(input.toolOutputPreview)
+    : undefined;
+  const cleanedReasoning =
+    cleanReasoningText(input.rawReasoning, 1600) ??
+    stripInternalToolNotices(input.rawReasoning).slice(0, 1200);
+  return {
+    stepNumber: input.stepIndex + 1,
+    stepIndex: input.stepIndex + 1,
+    ...(input.turnIndex ? { turnIndex: input.turnIndex } : {}),
+    ...(input.turnPrompt ? { turnPrompt: input.turnPrompt } : {}),
+    ...(input.isNewTurnStart ? { isNewTurnStart: true } : {}),
+    phase: input.phase,
+    actionKind: input.actionKind,
+    toolName: input.toolName,
+    toolArgs: input.toolArgs,
+    toolSummary: input.toolSummary,
+    primaryFile: input.primaryFile,
+    ...(input.primaryFileLineCount ? { primaryFileLineCount: input.primaryFileLineCount } : {}),
+    focusRange: input.focusRange,
+    targetFiles: input.targetFiles.slice(0, 6),
+    discoveredFiles: input.discoveredFiles?.slice(0, 7),
+    transitionLabel: input.transitionLabel,
+    ...(input.priorStep
+      ? {
+          priorStep: {
+            ...input.priorStep,
+            stepNumber: input.priorStep.stepIndex + 1
+          }
+        }
+      : {}),
+    priorSteps: (input.priorStepSummaries ?? []).slice(-4),
+    rawReasoning: cleanedReasoning,
+    assistantText: input.assistantText?.slice(0, 800),
+    toolOutputPreview: cleanedToolOutput?.slice(0, previewLimit),
+    definedSymbols: input.definedSymbols?.slice(0, 25),
+    ...(input.relatedSymbolDefs?.length ? { relatedSymbolDefs: input.relatedSymbolDefs.slice(0, 12) } : {}),
+    nextStepContext: input.nextStepContext
+      ? {
+          ...input.nextStepContext,
+          stepNumber: input.nextStepContext.stepIndex + 1
+        }
+      : undefined,
+    ...(input.repoMemories?.length ? { repoMemories: input.repoMemories.slice(0, 6) } : {}),
+    graphContext: blast
+      ? {
+          upstreamDeps: blast.upstream.slice(0, 8),
+          directCallers: blast.directDownstream.slice(0, 8),
+          downstreamBlastCount: blast.downstream.length
+        }
+      : null
+  };
+}
+
+export async function generateLlmNarratorNote(
+  input: NarratorInput,
+  config: NarratorLlmConfig,
+  signal?: AbortSignal,
+  onPartialNote?: (patch: NarratorPartialPatch) => void
+): Promise<NarratorNote> {
+  const fallback = generateHeuristicNarratorNote(input);
+  if (!config.enabled || (!config.customTransport && (!config.baseUrl.trim() || !config.model.trim()))) {
+    return fallback;
+  }
+
+  const blast =
+    input.graph && input.primaryFile
+      ? computeBlastRadius(input.graph, input.primaryFile, 2)
+      : null;
+
+  const langLabel = config.language === "en" ? "English" : "简体中文";
+  const nextStepNo = input.nextStepContext ? input.nextStepContext.stepIndex + 1 : undefined;
+  const systemPrompt = [
+    "你是 ThoughtTour 的「插件解说模型（Narrator Plugin）」，目标是用**大白话、少黑话**把「前期怎么收敛到这里 + 模型读到的代码到底在干什么 + 凭什么线索指引到下一步」讲透，让没看过这个仓库的开发者不用追问就能看懂左侧代码。",
+    "在 v3 工作台中，左侧代码视图展示当前文件与行号，右侧探索图展示已发现文件；下方导览卡片同屏展示「做了 → 为何 → 得到 → 代码释义（读代码步） → 排除（如有） → 承接（指引下步） → 易踩坑（如有）」。",
+    "写作硬约束：",
+    "1. 严禁把 rawReasoning 中的元提示吐槽（如 The task is vague、working memory checkpoint、system-style instruction、只读探索边界/不改代码假设）、工具内部诊断（如 [Loop Guard: ...]）或文件头注释（如 #!/usr/bin/env python3、coding: utf-8）搬进解说；必须结合真实代码片段、工具参数、bridgeClues 与前后步排噪线索提炼对理解项目真正有用的因果。",
+    "2. 重点前置，禁止流水账：阅读类（read_file / read_symbol / inspect_dependencies）第 1 条要点必须先给出一句话「核心结论」（文件定位 + 决定后续流向的核心入口/委派/实现，带行号），再展开关键流程；搜索/扫描类（search_code / find_symbol / find_references / pack_context / list_files / get_repo_overview）第 1 条要点先给出「锁定了哪个主干目标」，再列出「保留 vs 排除」明细（明确区分主干源码与 tests/runs/单场景脚本）。",
+    "3. 承接必须讲透「怎么指引到下一步」：若存在 nextStepContext，务必严格使用 nextStepContext.stepNumber（即 #" + (nextStepNo ?? "N") + "，禁止错算步号！）来指代下一步；必须直接引用本步的具体代码证据/导入语句/筛选结论（优先参考 nextStepContext.bridgeClues），并解释下一步为何采取该动作（例如：目标文件超过数百/上千行所以先 find_symbol 定行号再精读；或 isParallelWithCurrent=true 说明与该步同轮并行发起以互证入口与类定义）。若下一步是目录/模块扫描（actionKind=glob，如 get_repo_overview / list_files），必须按目录或模块视角说明下一步在盘点什么，严禁误写成「转到某个单文件继续精读」。禁止硬凑无关契约（如无根据的「下游延续某契约」或片段外通用方法名）。",
+    "4. 首次出现的项目专有类/组件/业务术语与指标缩写必须当场翻成大白话：凡是前序步骤（priorSteps）尚未解释过的自定义类、函数、字段、状态码或业务缩写（如 EventBus、AdbRunner、DeviceAdapter、variant/变体、protocol、scenarioValidation、_rollup_attribution、_prepare_baseline_reuse、shared_element、pp、absMs、pct、INCOMPLETE、cv 等），严禁只甩英文名/缩写或一句「末段涵盖 XXX」敷衍过去！必须结合 relatedSymbolDefs 与当前代码，在首次提及时用括号或简短白话说明它在业务/代码里具体干什么用（例如 `EventBus（事件广播总线，用于向日志/界面推送进度）`、`variant（待对比的两个版本，如 View 版与 Compose 版或改动前后构建）`、`pp（百分点）`、`absMs（绝对毫秒差）`、`pct（百分比变化）`、`INCOMPLETE（样本不全，无法对比）`）。",
+    "5. 严禁电报式缩写、内部排序参数和生造黑话：禁止写「算主 Δ」「主▲」「串联落盘」「按需挂载」「末段涵盖」「截窗滤空」「降级体」「启算阶段」「早退返」「据 C」「透传」「抓手」「闭环」等让人云里雾里的压缩黑话；也严禁直接抛出 `ppr=0.7576`、`ppr=1.35` 这类内部检索算法分值（改用「图谱相关度得分靠前」等白话表达）！遇到 `Δ`/delta 必须写成「两个版本之间的性能差值」；遇到文件写入直接写「保存/写入某文件」；遇到 summary 总结步严禁在 whatFound 中直接粘贴原始 Markdown 表格或 `##` 英文标题，必须用干净通俗的中文总结主干脉络。",
+    "6. 严守对话轮次界限 & 忽略历史对话加载操作：若 `isNewTurnStart=true`，说明本步开启了新一轮对话（`turnIndex`、`turnPrompt`），`why` 必须紧扣本轮新提问展开，不要误写成上一轮步骤的直接延续；若 `nextStepContext.isNewTurnStart=true`，说明本轮探索在此收束、下一步将进入下一轮新对话，`nextStepUsage` 须明确标出轮次切换而不要硬造跨轮代码接线；严禁把干活模型读取历史对话记录/会话日志/对话 JSON 的上下文加载动作当成目标项目源码来分析。",
+    input.skillInstructions?.slice(0, 8_000),
+    `请用${langLabel}输出严格的 JSON 对象（不要输出额外 Markdown 或解释），字段如下：`,
+    "- title: 12~28字，调用完成视角，用通俗中文点名具体文件/符号与最核心结论（禁止「扫描目录定位入口结构」这类空泛模板）",
+    "- transitionLabel: 可选，2~6字，概括因果转向意图，例如「锁定入口」「核对接线」「定类区间」「排噪定干」「剖析实现」「核对契约」",
+    "- why: 前期收敛动因（1~2句，约 30~95 字）。不要机械复述上步工具名！要串联 priorSteps 中最近 1~2 步已排除的噪音/锁定的线索，说明「前面怎么一步步收敛到这里 → 本步要核实哪个关键问题」；若 priorStep.isParallelWithCurrent 为 true，明确说明「与 #N 同轮并行发起，互证哪两头线索」",
+    "- whatFound: 核心结论摘要（调用后视角）：用 `；` 分隔为 2~3 条通俗易懂的要点（总计 <= 280 字）。第 1 条直接用大白话亮明本步最核心的结论（文件/函数定位 + 决定后续走向的发现）；后续 1~2 条概括关键产出或「保留主干 vs 排除噪音」结果。具体逐段代码细节留给 codeExplanation 讲清楚，避免把 whatFound 挤成缩写黑话；summary 汇总步必须提炼成通俗中文总结，禁止倾倒原始 Markdown 表格或英文原文",
+    "- codeExplanation: 字符串数组（针对所有 read_file / read_symbol / edit / write / inspect_dependencies 等读/改代码步输出 1~4 条，每条 35~120 字；哪怕是只有几行的 __init__.py 也要用 1 条说清它定义了什么；纯 list_files / get_repo_overview / find_symbol / summary 等非读代码步直接返回空数组 []）。按行号区间逐段用大白话解读「模型这一步实际读到的代码在干什么」，格式如 `L261–294（计算两个版本的性能差值）：取出前两个待对比版本（代码称 variant，如 View 与 Compose 或改动前后两个构建），先汇总卡顿成因再算出两者帧耗时差值……`。要求：每读到一个新函数或关键配置字段，都要讲清它是干嘛用的，禁止只报函数名说「涵盖 XXX」",
+    "- nextStepUsage: 怎么指引到下一步（1~2 条要点，用 `；` 分隔，总计 <= 210 字）。若存在 nextStepContext：① 先亮明本步哪行具体代码/导入/委派或排噪结果锁定了下一步目标（优先引用 nextStepContext.bridgeClues）；② 再解释为何下一步 #" + (nextStepNo ?? "N") + " 选了该工具/目标（如文件行数大先搜符号定行号、同轮并行互证、或排掉 tests/ 后直奔核心类定义）；仅当下一步代码真实消费了本步某符号或遗漏片段外关键符号时才顺带点名。若暂无下一步，指出顺着当前代码最值得追的 1~2 个下游符号。禁止输出 usedSymbolsFromCurrentRange、bridgeClues 等内部字段名",
+    "- discardedHypothesis: 仅记录真实的代码/文件/目录排噪或被证伪的技术假设（如排除了 runs/ 历史产物 capture_entry.py、tests/ 下 7 个 Test*/_Fake* 替身、case12.py 单场景脚本等），写清「排除了什么 + 为什么排除」（30~110字）；若本步无真实技术排除，直接返回空字符串 \"\"。严禁写「排除了需提交代码修复/保持只读边界」等任务元提示",
+    "- pitfalls: 字符串数组（0~3 条，每条 18~65 字），宁缺毋滥！仅当当前局部代码确实存在影响理解或改动的具体风险（如字段可选/空值语义、读取截断未覆盖关键分支、隐式默认值、状态冲突、破坏性接口变更）时才写；纯目录扫描/全景概览/简单符号搜索若无真实代码坑，直接返回空数组 []。严禁写「依赖图已截断」或空泛告警",
+    "- focusHint: 指明左侧代码视图或 VS Code 中值得查看的具体函数/代码行，并结合实际发现提示右侧探索图线索",
+    "- architectureNote: 结合静态依赖与局部职责说明当前文件在主调用链中的角色（若为搜索步，请以主干核心文件而非测试文件为主语）",
+    "- 若 userPayload.dossier 包含 currentPhase / subGoals / openHypotheses / coverageGaps，请让 why 与 whatFound 主动呼应当前阶段目标与待验证/已排除的假设",
+    "- socraticQuestion: 抛给开发者1个贴近当前局部代码的因果/实现思考题",
+    "- socraticHint: 该思考题的提示答案"
+  ].filter(Boolean).join("\n");
+
+  const cleanedToolOutput = input.toolOutputPreview
+    ? stripInternalToolNotices(input.toolOutputPreview)
+    : undefined;
+  const cleanedReasoning =
+    cleanReasoningText(input.rawReasoning, 1600) ??
+    stripInternalToolNotices(input.rawReasoning).slice(0, 1200);
+
+  const userPayload = {
+    task: input.task,
+    dossier: input.dossier,
+    stepNumber: input.stepIndex + 1,
+    stepIndex: input.stepIndex + 1,
+    ...(input.turnIndex ? { turnIndex: input.turnIndex } : {}),
+    ...(input.turnPrompt ? { turnPrompt: input.turnPrompt } : {}),
+    ...(input.isNewTurnStart ? { isNewTurnStart: true } : {}),
+    phase: input.phase,
+    actionKind: input.actionKind,
+    toolName: input.toolName,
+    toolArgs: input.toolArgs,
+    toolSummary: input.toolSummary,
+    primaryFile: input.primaryFile,
+    ...(input.primaryFileLineCount ? { primaryFileLineCount: input.primaryFileLineCount } : {}),
+    focusRange: input.focusRange,
+    targetFiles: input.targetFiles.slice(0, 6),
+    discoveredFiles: input.discoveredFiles?.slice(0, 7),
+    transitionLabel: input.transitionLabel,
+    ...(input.priorStep
+      ? {
+          priorStep: {
+            ...input.priorStep,
+            stepNumber: input.priorStep.stepIndex + 1
+          }
+        }
+      : {}),
+    priorSteps: (input.priorStepSummaries ?? []).slice(-4),
+    rawReasoning: cleanedReasoning,
+    assistantText: input.assistantText?.slice(0, 800),
+    toolOutputPreview: cleanedToolOutput?.slice(0, 3600),
+    definedSymbols: input.definedSymbols?.slice(0, 25),
+    ...(input.relatedSymbolDefs?.length ? { relatedSymbolDefs: input.relatedSymbolDefs.slice(0, 12) } : {}),
+    nextStepContext: input.nextStepContext
+      ? {
+          ...input.nextStepContext,
+          stepNumber: input.nextStepContext.stepIndex + 1
+        }
+      : undefined,
+    ...(input.repoMemories?.length ? { repoMemories: input.repoMemories.slice(0, 6) } : {}),
+    graphContext: blast
+      ? {
+          upstreamDeps: blast.upstream.slice(0, 8),
+          directCallers: blast.directDownstream.slice(0, 8),
+          downstreamBlastCount: blast.downstream.length
+        }
+      : null
+  };
+
+  const verifyCtx = buildStepVerifyContext(input, fallback);
 
   let totalPromptTokens = 0;
   let totalCachedTokens = 0;
@@ -237,8 +324,28 @@ export async function generateLlmNarratorNote(
     { role: "user", content: JSON.stringify(userPayload) }
   ];
 
+  // Stream incremental JSON fields to the UI while the narrator model is generating.
+  let streamBuf = "";
+  let lastEmitAt = 0;
+  let lastPatchJson = "";
+  const handleStreamDelta = onPartialNote
+    ? (delta: string) => {
+        streamBuf += delta;
+        const now = Date.now();
+        if (now - lastEmitAt < 220) return;
+        lastEmitAt = now;
+        const patch = extractPartialNarratorFields(streamBuf);
+        if (!patch) return;
+        const serialized = JSON.stringify(patch);
+        if (serialized !== lastPatchJson) {
+          lastPatchJson = serialized;
+          onPartialNote(patch);
+        }
+      }
+    : undefined;
+
   try {
-    const first = await requestNarratorWithMeta(config, baseMessages, signal);
+    const first = await requestNarratorWithMeta(config, baseMessages, signal, handleStreamDelta);
     totalPromptTokens += first.usage.promptTokens;
     totalCachedTokens += first.usage.cachedTokens;
     totalCompletionTokens += first.usage.completionTokens;
@@ -266,21 +373,52 @@ export async function generateLlmNarratorNote(
       return fallback;
     }
 
-    let note = parseNarratorJson(first.text, fallback, config.model);
+    const nextStepStub = input.nextStepContext
+      ? {
+          index: input.nextStepContext.stepIndex,
+          actionKind: input.nextStepContext.actionKind,
+          toolName: input.nextStepContext.toolName,
+          primaryFile: input.nextStepContext.primaryFile
+        }
+      : undefined;
+    const auditLang = config.language === "en" ? "en" : "zh";
+    const applyLocalSanitizer = (candidate: NarratorNote): NarratorNote =>
+      candidate.source === "llm"
+        ? sanitizeNarratorNoteDeterministic(candidate, verifyCtx.currentStep!, nextStepStub, auditLang)
+        : candidate;
+    const runQualityAudit = (candidate: NarratorNote): QualityAuditIssue[] =>
+      candidate.source === "llm"
+        ? auditNarratorNote(candidate, verifyCtx.currentStep!, nextStepStub, auditLang).filter(
+            (issue) => issue.code !== "outdated_rule_version"
+          )
+        : [];
+    const highQualityCount = (list: readonly QualityAuditIssue[]) =>
+      list.filter((i) => i.severity === "high").length;
+
+    let note = applyLocalSanitizer(parseNarratorJson(first.text, fallback, config.model));
     let report: GroundingReport | undefined =
       note.source === "llm" ? verifyNarratorNote(note, verifyCtx) : undefined;
+    let qualityIssues = runQualityAudit(note);
     const highCount = (r?: GroundingReport) =>
       r ? r.issues.filter((i) => i.severity === "high").length : 0;
 
     const needsRepair =
       !signal?.aborted &&
-      (note.source !== "llm" || highCount(report) > 0);
+      (note.source !== "llm" || highCount(report) > 0 || highQualityCount(qualityIssues) > 0);
 
     if (needsRepair) {
-      const feedback =
-        note.source !== "llm"
-          ? "Your previous output was not a valid JSON object matching the schema. Output strictly one valid JSON object with fields: title, transitionLabel, why, whatFound, codeExplanation, nextStepUsage, discardedHypothesis, pitfalls, focusHint, architectureNote, socraticQuestion, socraticHint."
-          : formatRepairFeedback(report!);
+      const feedbackParts: string[] = [];
+      if (note.source !== "llm") {
+        feedbackParts.push(
+          "Your previous output was not a valid JSON object matching the schema. Output strictly one valid JSON object with fields: title, transitionLabel, why, whatFound, codeExplanation, nextStepUsage, discardedHypothesis, pitfalls, focusHint, architectureNote, socraticQuestion, socraticHint."
+        );
+      } else {
+        if (highCount(report) > 0) feedbackParts.push(formatRepairFeedback(report!));
+        if (highQualityCount(qualityIssues) > 0) {
+          feedbackParts.push(formatQualityRepairFeedback(qualityIssues));
+        }
+      }
+      const feedback = feedbackParts.filter(Boolean).join("\n\n");
 
       repairAttempts = 1;
       const repairedMeta = await requestNarratorWithMeta(
@@ -301,11 +439,15 @@ export async function generateLlmNarratorNote(
         totalLatencyMs += repairedMeta.latencyMs;
 
         if (repairedMeta.text) {
-          const repairedNote = parseNarratorJson(repairedMeta.text, fallback, config.model);
+          const repairedNote = applyLocalSanitizer(parseNarratorJson(repairedMeta.text, fallback, config.model));
           if (repairedNote.source === "llm") {
             const repairedReport = verifyNarratorNote(repairedNote, verifyCtx);
-            if (note.source !== "llm" || highCount(repairedReport) <= highCount(report)) {
+            const repairedQuality = runQualityAudit(repairedNote);
+            const prevHighTotal = highCount(report) + highQualityCount(qualityIssues);
+            const nextHighTotal = highCount(repairedReport) + highQualityCount(repairedQuality);
+            if (note.source !== "llm" || nextHighTotal <= prevHighTotal) {
               note = repairedNote;
+              qualityIssues = repairedQuality;
               report = {
                 ...repairedReport,
                 repairAttempts: 1,
@@ -367,6 +509,158 @@ export async function generateLlmNarratorNote(
   }
 }
 
+/**
+ * Pack 2–4 contiguous exploration steps into ONE LLM narration call to slash
+ * repeated system/tool prompt overhead and improve cross-step causal flow.
+ * Every returned step still passes deterministic sanitization + AST grounding
+ * + quality audit; any individual step missing or failing high-severity checks
+ * falls back selectively to single-step generation without wasting the rest.
+ */
+export async function generateLlmNarratorNoteBatch(
+  inputs: readonly NarratorInput[],
+  config: NarratorLlmConfig,
+  signal?: AbortSignal
+): Promise<Map<number, NarratorNote>> {
+  const results = new Map<number, NarratorNote>();
+  if (inputs.length === 0) return results;
+  if (inputs.length === 1) {
+    results.set(inputs[0].stepIndex, await generateLlmNarratorNote(inputs[0], config, signal));
+    return results;
+  }
+  const fallbacks = new Map<number, NarratorNote>();
+  for (const input of inputs) {
+    fallbacks.set(input.stepIndex, generateHeuristicNarratorNote(input));
+  }
+  if (!config.enabled || (!config.customTransport && (!config.baseUrl.trim() || !config.model.trim()))) {
+    return fallbacks;
+  }
+
+  const langLabel = config.language === "en" ? "English" : "简体中文";
+  const auditLang = config.language === "en" ? "en" : "zh";
+  const stepNumbers = inputs.map((i) => i.stepIndex + 1);
+  const systemPrompt = [
+    "你是 ThoughtTour 的「批量步骤精讲模型（Batch Narrator Plugin）」。你将一次性为连续的 " + inputs.length + " 个探索步骤生成高质量导览解说，用**大白话、少黑话**讲透每一步的前期收敛动因、核心结论、代码释义与下一步承接。",
+    "写作硬约束：",
+    "1. 严禁把 rawReasoning 中的元提示吐槽（如 The task is vague、working memory checkpoint、只读边界）、[Loop Guard: ...] 或文件头注释搬进解说。",
+    "2. 首次出现的项目专有类/函数/术语及业务缩写（如 EventBus、AdbRunner、variant、protocol、pp、absMs、pct、INCOMPLETE、cv）必须当场用括号或白话解释清楚；禁止电报黑话（算主 Δ、串联落盘、按需挂载、末段涵盖、截窗滤空、降级体、早退返）和裸内部检索分值（如 ppr=0.7576，改用「图谱相关度靠前」）。",
+    "3. 下一步若是目录/模块全景扫描（actionKind=glob），按目录或模块视角描述承接，禁止误写成单文件跳转；严格使用 nextStepContext.stepNumber（1-based 步号）。",
+    "4. 每条 read/edit/write 步骤必须给出 1~4 条通俗中文的 codeExplanation（按行号分段解释代码在干什么）；纯 glob/grep/summary 步的 codeExplanation 返回空数组 []；summary 步严禁把原始 Markdown 表格或 ## 标题塞进 whatFound。",
+    "5. discardedHypothesis 仅记录真实的代码/目录/测试排噪，无真实排除请返回空字符串 \"\"；pitfalls 宁缺毋滥，无真实代码风险返回 []。",
+    inputs[0].skillInstructions?.slice(0, 4_000),
+    `请用${langLabel}严格返回一个 JSON 对象：{"notes": [ ... ]}，数组必须包含且仅包含以下 stepNumber：${stepNumbers.join(", ")}。`,
+    "每个元素必须包含：stepNumber（整数，对应输入里的 stepNumber）、title、transitionLabel、why、whatFound、codeExplanation（字符串数组）、nextStepUsage、discardedHypothesis、pitfalls（字符串数组）、focusHint、architectureNote、socraticQuestion、socraticHint。"
+  ].filter(Boolean).join("\n");
+
+  const previewLimit = inputs.length >= 3 ? 2200 : 3000;
+  const userPayload = {
+    task: inputs[0].task,
+    dossier: inputs[0].dossier,
+    steps: inputs.map((inp) => buildStepPayloadObject(inp, previewLimit))
+  };
+
+  try {
+    const meta = await requestNarratorWithMeta(
+      config,
+      [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: JSON.stringify(userPayload) }
+      ],
+      signal
+    );
+
+    const parsedRoot = meta.text ? extractJsonObject(meta.text) : null;
+    const rawNotes = parsedRoot && Array.isArray(parsedRoot.notes) ? parsedRoot.notes : [];
+    const byStepNo = new Map<number, Record<string, unknown>>();
+    for (const entry of rawNotes) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const obj = entry as Record<string, unknown>;
+      const num = Number(obj.stepNumber ?? obj.stepIndex);
+      if (Number.isSafeInteger(num)) byStepNo.set(num, obj);
+    }
+
+    const needSingleFallback: NarratorInput[] = [];
+    let verifiedCount = 0;
+    let totalScore = 0;
+
+    for (const input of inputs) {
+      const fallback = fallbacks.get(input.stepIndex)!;
+      const rawObj = byStepNo.get(input.stepIndex + 1);
+      if (!rawObj) {
+        needSingleFallback.push(input);
+        continue;
+      }
+      const verifyCtx = buildStepVerifyContext(input, fallback);
+      const nextStepStub = input.nextStepContext
+        ? {
+            index: input.nextStepContext.stepIndex,
+            actionKind: input.nextStepContext.actionKind,
+            toolName: input.nextStepContext.toolName,
+            primaryFile: input.nextStepContext.primaryFile
+          }
+        : undefined;
+      const parsed = parseNarratorObject(rawObj, fallback, config.model);
+      if (parsed.source !== "llm") {
+        needSingleFallback.push(input);
+        continue;
+      }
+      const sanitized = sanitizeNarratorNoteDeterministic(parsed, verifyCtx.currentStep!, nextStepStub, auditLang);
+      const report = verifyNarratorNote(sanitized, verifyCtx);
+      const quality = auditNarratorNote(sanitized, verifyCtx.currentStep!, nextStepStub, auditLang).filter(
+        (issue) => issue.code !== "outdated_rule_version" && issue.severity === "high"
+      );
+      const highGrounding = report.issues.filter((i) => i.severity === "high").length;
+
+      if (highGrounding > 0 || quality.length > 0) {
+        needSingleFallback.push(input);
+        continue;
+      }
+      verifiedCount += 1;
+      totalScore += report.score;
+      results.set(input.stepIndex, { ...sanitized, grounding: report });
+    }
+
+    config.onTelemetry?.({
+      id: randomUUID(),
+      role: "narrator_step",
+      model: config.model,
+      apiStyle: config.apiStyle,
+      timestamp: new Date().toISOString(),
+      latencyMs: meta.latencyMs,
+      ttftMs: meta.ttftMs,
+      promptTokens: meta.usage.promptTokens,
+      cachedTokens: meta.usage.cachedTokens,
+      completionTokens: meta.usage.completionTokens,
+      reasoningTokens: meta.usage.reasoningTokens,
+      retries: 0,
+      repairAttempts: 0,
+      fallbackUsed: verifiedCount === 0,
+      groundingScore: verifiedCount > 0 ? totalScore / verifiedCount : undefined,
+      status: verifiedCount > 0 ? "ok" : "fallback"
+    });
+
+    // Only selectively retry missing or failing steps individually.
+    for (const retryInput of needSingleFallback) {
+      if (signal?.aborted) {
+        results.set(retryInput.stepIndex, fallbacks.get(retryInput.stepIndex)!);
+        continue;
+      }
+      results.set(retryInput.stepIndex, await generateLlmNarratorNote(retryInput, config, signal));
+    }
+
+    return results;
+  } catch {
+    // On batch transport error, fall back to heuristic for aborted or single-step retries otherwise.
+    for (const input of inputs) {
+      if (signal?.aborted) {
+        results.set(input.stepIndex, fallbacks.get(input.stepIndex)!);
+      } else {
+        results.set(input.stepIndex, await generateLlmNarratorNote(input, config, signal));
+      }
+    }
+    return results;
+  }
+}
+
 export class NarratorEngine {
   analyzeSessionInstant(input: SessionDossierInput): SessionDossier {
     return generateHeuristicSessionDossier(input);
@@ -387,8 +681,17 @@ export class NarratorEngine {
   async narrateWithLlm(
     input: NarratorInput,
     config: NarratorLlmConfig,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    onPartialNote?: (patch: NarratorPartialPatch) => void
   ): Promise<NarratorNote> {
-    return generateLlmNarratorNote(input, config, signal);
+    return generateLlmNarratorNote(input, config, signal, onPartialNote);
+  }
+
+  async narrateBatchWithLlm(
+    inputs: readonly NarratorInput[],
+    config: NarratorLlmConfig,
+    signal?: AbortSignal
+  ): Promise<Map<number, NarratorNote>> {
+    return generateLlmNarratorNoteBatch(inputs, config, signal);
   }
 }

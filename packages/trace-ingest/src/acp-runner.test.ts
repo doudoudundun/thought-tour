@@ -3,7 +3,7 @@ import { basename, delimiter, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { LlmCallTelemetry, TourStep } from "@thought-tour/shared";
 import { discoverAcpAgents, resolveAcpPresetCommand } from "./acp-registry.js";
-import { AcpSessionPool, probeAcpAgentModels, runAcpAgentTask, runAcpTextPrompt } from "./acp-runner.js";
+import { AcpSessionPool, disposeAcpTextPool, probeAcpAgentModels, runAcpAgentTask, runAcpTextPrompt } from "./acp-runner.js";
 
 const tempDirs: string[] = [];
 
@@ -676,5 +676,108 @@ process.stdin.on("end", () => {
     });
     const offParsed = JSON.parse(offRes.text ?? "{}") as { argv: string[]; hasStdin: boolean };
     expect(offParsed.argv).toContain('model_reasoning_effort="low"');
+  });
+
+  it("reuses warm ACP processes and sessions via poolKey and applies reasoningEffort config option", async () => {
+    const { root, repoRoot } = await makeFixtureRepo();
+    const pooledScript = join(root, "mock-pooled-acp.mjs");
+    await writeFile(
+      pooledScript,
+      `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let sessionCounter = 0;
+let appliedEffort = null;
+let promptCount = 0;
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  } else if (msg.method === "session/new") {
+    sessionCounter += 1;
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: "warm-" + sessionCounter,
+        configOptions: [
+          { id: "thought_level", category: "thought_level", currentValue: "high", options: ["low", "medium", "high"] }
+        ]
+      }
+    });
+  } else if (msg.method === "session/set_config_option") {
+    if (msg.params?.configId === "thought_level") appliedEffort = msg.params.value;
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  } else if (msg.method === "session/prompt") {
+    promptCount += 1;
+    const text = msg.params?.prompt?.[0]?.text ?? "";
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: JSON.stringify({
+              pid: process.pid,
+              sessionId: msg.params.sessionId,
+              promptCount,
+              appliedEffort,
+              compactSecondTurn: text.includes("exact same system instructions")
+            })
+          }
+        }
+      }
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn", usage: { inputTokens: 100, cachedReadTokens: promptCount > 1 ? 80 : 0, outputTokens: 20 } } });
+  }
+});
+rl.on("close", () => process.exit(0));
+`,
+      "utf8"
+    );
+
+    try {
+      const first = await runAcpTextPrompt({
+        agentId: "custom",
+        command: process.execPath,
+        args: [pooledScript],
+        transport: "acp-stdio",
+        cwd: repoRoot,
+        poolKey: "test-pool",
+        reasoningEffort: "low",
+        messages: [
+          { role: "system", content: "SYSTEM_PROMPT_V2" },
+          { role: "user", content: "step 1 payload" }
+        ]
+      });
+      const second = await runAcpTextPrompt({
+        agentId: "custom",
+        command: process.execPath,
+        args: [pooledScript],
+        transport: "acp-stdio",
+        cwd: repoRoot,
+        poolKey: "test-pool",
+        reasoningEffort: "low",
+        messages: [
+          { role: "system", content: "SYSTEM_PROMPT_V2" },
+          { role: "user", content: "step 2 payload" }
+        ]
+      });
+      const p1 = JSON.parse(first.text ?? "{}") as { pid: number; sessionId: string; promptCount: number; appliedEffort: string; compactSecondTurn: boolean };
+      const p2 = JSON.parse(second.text ?? "{}") as { pid: number; sessionId: string; promptCount: number; appliedEffort: string; compactSecondTurn: boolean };
+      expect(p1.appliedEffort).toBe("low");
+      expect(p2.pid).toBe(p1.pid);
+      expect(p2.sessionId).toBe(p1.sessionId);
+      expect(p2.promptCount).toBe(2);
+      expect(p2.compactSecondTurn).toBe(true);
+      expect(second.usage.cachedTokens).toBe(80);
+    } finally {
+      disposeAcpTextPool("test-pool");
+    }
   });
 });
