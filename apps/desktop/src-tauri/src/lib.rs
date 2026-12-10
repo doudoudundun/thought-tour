@@ -1,0 +1,286 @@
+mod config;
+mod server;
+
+use std::sync::{Arc, Mutex};
+use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use tauri::webview::{Color, NewWindowResponse};
+use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri_plugin_opener::OpenerExt;
+use url::Url;
+
+use crate::config::{
+    build_window_url, extract_repo_arg, extract_window_id, hydrate_mac_login_shell_path,
+    is_allowed_local_navigation, is_safe_external_url, resolve_runtime_paths, window_label_for_id,
+    DEFAULT_WINDOW_ID,
+};
+use crate::server::{http_request, EmbeddedServer};
+
+struct AppServerState {
+    port: u16,
+    origin: String,
+    origin_url: Url,
+}
+
+fn focus_window(win: &WebviewWindow) {
+    let _ = win.unminimize();
+    let _ = win.show();
+    let _ = win.set_focus();
+}
+
+fn open_or_focus_window(
+    app: &AppHandle,
+    target_url: Url,
+    origin_url: Url,
+    visible: bool,
+) -> tauri::Result<WebviewWindow> {
+    let win_id = extract_window_id(&target_url);
+    let label = window_label_for_id(&win_id);
+
+    if let Some(existing) = app.get_webview_window(&label) {
+        if visible {
+            focus_window(&existing);
+        }
+        return Ok(existing);
+    }
+
+    let nav_app = app.clone();
+    let nav_origin = origin_url.clone();
+    let popup_app = app.clone();
+    let popup_origin = origin_url.clone();
+
+    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(target_url))
+        .title("ThoughtTour")
+        .inner_size(1440.0, 900.0)
+        .min_inner_size(960.0, 640.0)
+        .visible(visible)
+        .background_color(Color(12, 20, 20, 255))
+        .on_navigation(move |url| {
+            if is_allowed_local_navigation(url, &nav_origin) {
+                return true;
+            }
+            if is_safe_external_url(url) {
+                let _ = nav_app.opener().open_url(url.as_str(), None::<&str>);
+            }
+            false
+        })
+        .on_new_window(move |url, _features| {
+            if is_allowed_local_navigation(&url, &popup_origin) {
+                let handle = popup_app.clone();
+                let orig = popup_origin.clone();
+                let next_url = url.clone();
+                let _ = popup_app.run_on_main_thread(move || {
+                    let _ = open_or_focus_window(&handle, next_url, orig, true);
+                });
+                return NewWindowResponse::Deny;
+            }
+            if is_safe_external_url(&url) {
+                let _ = popup_app.opener().open_url(url.as_str(), None::<&str>);
+            }
+            NewWindowResponse::Deny
+        });
+
+    if label == "main" {
+        builder = builder.center();
+    }
+
+    builder.build()
+}
+
+fn create_new_project_window(app: &AppHandle, port: u16, origin: &str, origin_url: &Url) {
+    let next_id = http_request(port, "POST", "/api/windows", Some("{}"))
+        .ok()
+        .and_then(|(status, body)| {
+            if status == 200 {
+                serde_json::from_str::<serde_json::Value>(&body).ok()
+            } else {
+                None
+            }
+        })
+        .and_then(|val| val.get("window")?.get("id")?.as_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| DEFAULT_WINDOW_ID.to_string());
+
+    if let Ok(url) = build_window_url(origin, &next_id) {
+        let _ = open_or_focus_window(app, url, origin_url.clone(), true);
+    }
+}
+
+fn setup_menu(app: &AppHandle) -> tauri::Result<()> {
+    let new_win_item = MenuItemBuilder::with_id("new_window", "新建项目窗口")
+        .accelerator("CmdOrCtrl+Shift+N")
+        .build(app)?;
+    let open_browser_item =
+        MenuItemBuilder::with_id("open_in_browser", "在系统浏览器中打开当前服务").build(app)?;
+    let reload_item = MenuItemBuilder::with_id("reload", "刷新工作台")
+        .accelerator("CmdOrCtrl+R")
+        .build(app)?;
+
+    let file_menu = SubmenuBuilder::new(app, "文件")
+        .item(&new_win_item)
+        .item(&open_browser_item)
+        .separator()
+        .item(&PredefinedMenuItem::close_window(app, Some("关闭窗口"))?)
+        .item(&PredefinedMenuItem::quit(app, Some("退出 ThoughtTour"))?)
+        .build()?;
+
+    let edit_menu = SubmenuBuilder::new(app, "编辑")
+        .item(&PredefinedMenuItem::undo(app, Some("撤销"))?)
+        .item(&PredefinedMenuItem::redo(app, Some("重做"))?)
+        .separator()
+        .item(&PredefinedMenuItem::cut(app, Some("剪切"))?)
+        .item(&PredefinedMenuItem::copy(app, Some("复制"))?)
+        .item(&PredefinedMenuItem::paste(app, Some("粘贴"))?)
+        .item(&PredefinedMenuItem::select_all(app, Some("全选"))?)
+        .build()?;
+
+    let view_menu = SubmenuBuilder::new(app, "视图")
+        .item(&reload_item)
+        .separator()
+        .item(&PredefinedMenuItem::fullscreen(app, Some("切换全屏"))?)
+        .build()?;
+
+    let window_menu = SubmenuBuilder::new(app, "窗口")
+        .item(&PredefinedMenuItem::minimize(app, Some("最小化"))?)
+        .item(&PredefinedMenuItem::close_window(app, Some("关闭"))?)
+        .build()?;
+
+    #[allow(unused_mut)]
+    let mut builder = MenuBuilder::new(app);
+    #[cfg(target_os = "macos")]
+    {
+        let app_menu = SubmenuBuilder::new(app, "ThoughtTour")
+            .item(&PredefinedMenuItem::about(app, Some("关于 ThoughtTour"), None)?)
+            .separator()
+            .item(&PredefinedMenuItem::services(app, Some("服务"))?)
+            .separator()
+            .item(&PredefinedMenuItem::hide(app, Some("隐藏 ThoughtTour"))?)
+            .item(&PredefinedMenuItem::hide_others(app, Some("隐藏其他"))?)
+            .item(&PredefinedMenuItem::show_all(app, Some("全部显示"))?)
+            .separator()
+            .item(&PredefinedMenuItem::quit(app, Some("退出 ThoughtTour"))?)
+            .build()?;
+        builder = builder.item(&app_menu);
+    }
+
+    let menu = builder
+        .item(&file_menu)
+        .item(&edit_menu)
+        .item(&view_menu)
+        .item(&window_menu)
+        .build()?;
+
+    app.set_menu(menu)?;
+
+    app.on_menu_event(|app_handle, event| {
+        let state = app_handle.state::<AppServerState>();
+        match event.id().as_ref() {
+            "new_window" => {
+                create_new_project_window(app_handle, state.port, &state.origin, &state.origin_url);
+            }
+            "open_in_browser" => {
+                let _ = app_handle
+                    .opener()
+                    .open_url(state.origin.as_str(), None::<&str>);
+            }
+            "reload" => {
+                if let Some(win) = app_handle.get_webview_window("main") {
+                    let _ = win.eval("window.location.reload()");
+                }
+            }
+            _ => {}
+        }
+    });
+
+    Ok(())
+}
+
+pub fn run() {
+    hydrate_mac_login_shell_path();
+    let is_smoke = std::env::var("THOUGHT_TOUR_DESKTOP_SMOKE").ok().as_deref() == Some("1");
+    let server_holder: Arc<Mutex<Option<EmbeddedServer>>> = Arc::new(Mutex::new(None));
+    let shutdown_holder = Arc::clone(&server_holder);
+
+    let mut builder = tauri::Builder::default().plugin(tauri_plugin_opener::init());
+
+    if !is_smoke {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            if let Some(win) = app.get_webview_window("main") {
+                focus_window(&win);
+            }
+        }));
+    }
+
+    let app = builder
+        .setup(move |app| {
+            let resource_dir = app.path().resource_dir().ok();
+            let paths = resolve_runtime_paths(resource_dir.as_deref())
+                .map_err(|msg| std::io::Error::new(std::io::ErrorKind::NotFound, msg))?;
+
+            let args: Vec<String> = std::env::args().collect();
+            let initial_repo = extract_repo_arg(&args);
+
+            let embedded = EmbeddedServer::start(&paths, initial_repo.as_deref())
+                .map_err(std::io::Error::other)?;
+
+            let port = embedded.port;
+            let origin = embedded.origin.clone();
+            let node_path = embedded.node_path.clone();
+            let origin_url = Url::parse(&origin)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+
+            if let Ok(mut guard) = server_holder.lock() {
+                *guard = Some(embedded);
+            }
+
+            app.manage(AppServerState {
+                port,
+                origin: origin.clone(),
+                origin_url: origin_url.clone(),
+            });
+
+            let _ = setup_menu(app.handle());
+
+            let main_url = build_window_url(&origin, DEFAULT_WINDOW_ID)
+                .map_err(std::io::Error::other)?;
+            let _main_win = open_or_focus_window(app.handle(), main_url, origin_url, !is_smoke)?;
+
+            if is_smoke {
+                let (html_status, html) = http_request(port, "GET", "/", None)
+                    .map_err(std::io::Error::other)?;
+                let (skills_status, skills) = http_request(port, "GET", "/api/skills", None)
+                    .map_err(std::io::Error::other)?;
+                let has_root = html.contains("<div id=\"root\">");
+                let smoke_payload = serde_json::json!({
+                    "url": origin,
+                    "port": port,
+                    "nodePath": node_path,
+                    "htmlStatus": html_status,
+                    "hasRoot": has_root,
+                    "skillsStatus": skills_status,
+                    "hasSkills": skills.contains("\"skills\""),
+                    "platform": std::env::consts::OS,
+                    "arch": std::env::consts::ARCH
+                });
+                println!("TAURI_SMOKE_OK {smoke_payload}");
+                if let Ok(mut guard) = server_holder.lock() {
+                    if let Some(mut srv) = guard.take() {
+                        srv.shutdown();
+                    }
+                }
+                app.handle().exit(0);
+            }
+
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("Failed to build ThoughtTour Tauri application");
+
+    app.run(move |_app_handle, event| {
+        if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
+            if let Ok(mut guard) = shutdown_holder.lock() {
+                if let Some(mut srv) = guard.take() {
+                    srv.shutdown();
+                }
+            }
+        }
+    });
+}
