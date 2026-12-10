@@ -15,6 +15,18 @@ import {
 
 const tempDirs: string[] = [];
 
+async function tryFileSymlink(target: string, link: string): Promise<boolean> {
+  try {
+    await symlink(target, link);
+    return true;
+  } catch (err) {
+    if (process.platform === "win32" && (err as NodeJS.ErrnoException)?.code === "EPERM") {
+      return false;
+    }
+    throw err;
+  }
+}
+
 async function makeFixtureRepo() {
   const root = await mkdtemp(join(import.meta.dirname, ".repo-memory-fx-"));
   tempDirs.push(root);
@@ -162,7 +174,7 @@ describe("Cross-session hash-invalidated repo episodic memory", () => {
     const outsideFile = join(root, "..", "outside-secret.txt");
     tempDirs.push(outsideFile);
     await writeFile(outsideFile, "secret=123");
-    await symlink(outsideFile, join(root, "src/escape.ts"));
+    await tryFileSymlink(outsideFile, join(root, "src/escape.ts"));
 
     const session: TourSession = {
       id: "sess-distill-1",

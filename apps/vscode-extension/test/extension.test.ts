@@ -17,6 +17,18 @@ import { reduceSessionEvent, type SessionClientState } from "../src/ws-client.js
 const extensionRoot = fileURLToPath(new URL("../", import.meta.url));
 const bundledCli = join(extensionRoot, "dist/server/cli.cjs");
 
+async function tryFileSymlink(target: string, link: string): Promise<boolean> {
+  try {
+    await symlink(target, link);
+    return true;
+  } catch (err) {
+    if (process.platform === "win32" && (err as NodeJS.ErrnoException)?.code === "EPERM") {
+      return false;
+    }
+    throw err;
+  }
+}
+
 function makeStep(overrides: Partial<TourStep> = {}): TourStep {
   return {
     id: "step-1",
@@ -302,12 +314,14 @@ describe("VS Code companion helpers", () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "thought-tour-vscode-att-"));
     try {
       await writeFile(join(tempRoot, ".env"), "SECRET=123\n", "utf8");
-      await symlink(join(tempRoot, ".env"), join(tempRoot, "harmless-alias.txt"));
+      const createdSymlink = await tryFileSymlink(join(tempRoot, ".env"), join(tempRoot, "harmless-alias.txt"));
       const largeContent = "a".repeat(MAX_EXTENSION_TEXT_BYTES + 10_000);
       const largePath = join(tempRoot, "large.log");
       await writeFile(largePath, largeContent, "utf8");
 
-      await expect(resolveSafeAttachmentPath(join(tempRoot, "harmless-alias.txt"))).rejects.toThrow("敏感文件");
+      if (createdSymlink) {
+        await expect(resolveSafeAttachmentPath(join(tempRoot, "harmless-alias.txt"))).rejects.toThrow("敏感文件");
+      }
 
       const safeLarge = await resolveSafeAttachmentPath(largePath);
       const bounded = await readBoundedTextFile(safeLarge, "large.log");

@@ -15,6 +15,18 @@ import {
 import { listWorkspaceFiles, makeStep, observeTool } from "./repository-tools.js";
 
 const roots: string[] = [];
+
+async function tryFileSymlink(target: string, link: string): Promise<boolean> {
+  try {
+    await symlink(target, link);
+    return true;
+  } catch (err) {
+    if (process.platform === "win32" && (err as NodeJS.ErrnoException)?.code === "EPERM") {
+      return false;
+    }
+    throw err;
+  }
+}
 const KEY = "fixture-not-a-real-key";
 const HEADER = "fixture-private-header";
 
@@ -493,12 +505,17 @@ describe("task runners", () => {
     const root = await fixture();
     const repo = await sourceFixture(root);
     await writeFile(join(root, "outside.ts"), "OUTSIDE_FIXTURE");
-    await symlink(join(root, "outside.ts"), join(repo, "link.ts"));
+    const createdSymlink = await tryFileSymlink(join(root, "outside.ts"), join(repo, "link.ts"));
     const completion = (message: object) => new Response(JSON.stringify({ choices: [{ message }] }));
     const call = (id: string, path: string) => ({ id, type: "function", function: { name: "read_file", arguments: JSON.stringify({ path }) } });
+    const toolCalls = [
+      call("bad1", "../outside.ts"),
+      ...(createdSymlink ? [call("bad2", "link.ts")] : []),
+      call("good", "loader.ts")
+    ];
     const fetchMock = vi.fn().mockResolvedValueOnce(completion({
       reasoning_content: "Find the real file", content: "<think>Check paths</think>",
-      tool_calls: [call("bad1", "../outside.ts"), call("bad2", "link.ts"), call("good", "loader.ts")]
+      tool_calls: toolCalls
     })).mockResolvedValueOnce(completion({ content: "The loader exports load." }));
     vi.stubGlobal("fetch", fetchMock);
     const emitted = vi.fn();
@@ -506,12 +523,15 @@ describe("task runners", () => {
       task: "Trace load", repoRoot: repo, onStep: emitted,
       endpoint: { baseUrl: "http://localhost/v1", apiKey: KEY, model: "fixture" }
     });
-    expect(steps.map((step) => step.actionKind)).toEqual(["summary", "summary", "read", "summary"]);
-    expect(steps[2].toolOutputPreview).toContain("export function load");
+    const expectedKinds = createdSymlink
+      ? ["summary", "summary", "read", "summary"]
+      : ["summary", "read", "summary"];
+    expect(steps.map((step) => step.actionKind)).toEqual(expectedKinds);
+    expect(steps[createdSymlink ? 2 : 1].toolOutputPreview).toContain("export function load");
     const second = JSON.parse(fetchMock.mock.calls[1][1].body);
     expect(second.messages[2].reasoning_content).toBe("Find the real file");
     expect(JSON.stringify(second)).not.toContain("OUTSIDE_FIXTURE");
-    expect(emitted).toHaveBeenCalledTimes(4);
+    expect(emitted).toHaveBeenCalledTimes(expectedKinds.length);
   });
 
   it("retries transient 502 responses from the actor endpoint", async () => {

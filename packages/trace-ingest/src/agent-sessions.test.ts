@@ -26,6 +26,18 @@ import {
 
 const roots: string[] = [];
 
+async function tryFileSymlink(target: string, link: string): Promise<boolean> {
+  try {
+    await symlink(target, link);
+    return true;
+  } catch (err) {
+    if (process.platform === "win32" && (err as NodeJS.ErrnoException)?.code === "EPERM") {
+      return false;
+    }
+    throw err;
+  }
+}
+
 async function fixture() {
   const root = await mkdtemp(join(import.meta.dirname, ".agent-fixture-"));
   roots.push(root);
@@ -580,7 +592,7 @@ describe("Multi-agent sessions & provider discovery", () => {
     const secretFile = join(root, "secret.jsonl");
     await writeFile(secretFile, jsonl({ type: "user", message: { content: "nope" } }));
     const escapedLink = join(claudeHome, "projects/p1/escaped.jsonl");
-    await symlink(secretFile, escapedLink);
+    const createdEscapedLink = await tryFileSymlink(secretFile, escapedLink);
 
     await writeFile(dshLog, jsonl(
       { type: "user", cwd: repo, text: "DSH step" },
@@ -614,7 +626,9 @@ describe("Multi-agent sessions & provider discovery", () => {
     expect(await resolveAllowedAgentSessionPath(claudeLog, homes)).toMatchObject({ agent: "claude-code" });
     expect(await resolveAllowedAgentSessionPath(codexLog, homes)).toMatchObject({ agent: "codex" });
     expect(await resolveAllowedAgentSessionPath(geminiLog, homes)).toMatchObject({ agent: "gemini-cli" });
-    expect(await resolveAllowedAgentSessionPath(escapedLink, homes)).toBeNull();
+    if (createdEscapedLink) {
+      expect(await resolveAllowedAgentSessionPath(escapedLink, homes)).toBeNull();
+    }
     expect(await resolveAllowedAgentSessionPath(secretFile, homes)).toBeNull();
   });
 

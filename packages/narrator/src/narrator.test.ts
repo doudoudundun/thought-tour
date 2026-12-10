@@ -10,6 +10,18 @@ import {
 } from "./index.js";
 import { requestNarratorText, requestNarratorToolTurn } from "./model.js";
 
+async function tryFileSymlink(target: string, link: string): Promise<boolean> {
+  try {
+    await symlink(target, link);
+    return true;
+  } catch (err) {
+    if (process.platform === "win32" && (err as NodeJS.ErrnoException)?.code === "EPERM") {
+      return false;
+    }
+    throw err;
+  }
+}
+
 const input: NarratorInput = {
   task: "Understand the store", stepIndex: 0, phase: "read", actionKind: "read",
   toolSummary: "Read store.ts", rawReasoning: "First inspect the store contract.",
@@ -400,7 +412,7 @@ describe("dissection skills and session intent", () => {
       await writeFile(join(local, "intent.md"), skill("Local"));
       await writeFile(join(extra, "intent.md"), skill("Extra"));
       await writeFile(join(extra, "oversized.md"), skill("Oversized", "oversized") + "x".repeat(64 * 1024));
-      await symlink(join(global, "intent.md"), join(extra, "00-linked.md"));
+      await tryFileSymlink(join(global, "intent.md"), join(extra, "00-linked.md"));
       expect(resolveDissectionSkill(await loadDissectionSkills(global))).toMatchObject({ name: "Global" });
       const skills = await loadDissectionSkills(global, [local, extra]);
       expect(resolveDissectionSkill(skills)).toMatchObject({ name: "Extra", filePath: join(extra, "intent.md") });
@@ -424,7 +436,7 @@ describe("dissection skills and session intent", () => {
       await writeSkill("intent.md", "intent-dissector", "suggestedQuestions:\n  - Why this step?\n  - 'What changed: where?'");
       await writeSkill("custom.md", "custom", 'suggestedQuestions: ["Who, exactly?", "When?"]');
       await writeSkill("ignored.txt", "symlink-only", "suggestedQuestions: []");
-      await symlink(join(root, "ignored.txt"), join(root, "symlink.md"));
+      await tryFileSymlink(join(root, "ignored.txt"), join(root, "symlink.md"));
       await mkdir(join(root, "directory.md"));
       await writeFile(join(root, "malformed.md"), "---\nid: invalid\nname: &anchor\n---\nbody");
       const fallback = await loadDissectionSkills(join(root, "missing"));

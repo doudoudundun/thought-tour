@@ -6,6 +6,18 @@ import { detectLanguage, scanRepositoryFiles } from "./scanner.js";
 
 const tempDirs: string[] = [];
 
+async function tryFileSymlink(target: string, link: string): Promise<boolean> {
+  try {
+    await symlink(target, link);
+    return true;
+  } catch (err) {
+    if (process.platform === "win32" && (err as NodeJS.ErrnoException)?.code === "EPERM") {
+      return false;
+    }
+    throw err;
+  }
+}
+
 async function fixture(): Promise<string> {
   const root = await mkdtemp(join(import.meta.dirname, ".fixture-"));
   tempDirs.push(root);
@@ -219,7 +231,7 @@ describe("code-graph analyzer", () => {
     await writeFile(join(root, "a.cts"), 'import b = require("./b.cjs");\nexport const a = b;');
     await writeFile(join(root, "b.cts"), 'import { a } from "./a.cjs";\nexport default a;');
     await writeFile(join(root, "index.ts"), " ".repeat(513 * 1024));
-    await symlink(join(root, "a.cts"), join(root, "link.cts"));
+    await tryFileSymlink(join(root, "a.cts"), join(root, "link.cts"));
     const scan = await scanRepositoryFiles(root, 1);
     expect(scan.files.map((file) => file.relPath)).toEqual(["a.cts"]);
     expect(scan.truncated).toBe(true);

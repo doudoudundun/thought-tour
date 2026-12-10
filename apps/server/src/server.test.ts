@@ -31,7 +31,21 @@ let configPath: string;
 let dshHome: string;
 let webDist: string;
 let app: ThoughtTourServer;
+let hasEscapeFileSymlink = false;
 const clients: WebSocket[] = [];
+const DIR_SYMLINK_TYPE = process.platform === "win32" ? "junction" : "dir";
+
+async function tryFileSymlink(target: string, link: string): Promise<boolean> {
+  try {
+    await symlink(target, link);
+    return true;
+  } catch (err) {
+    if (process.platform === "win32" && (err as NodeJS.ErrnoException)?.code === "EPERM") {
+      return false;
+    }
+    throw err;
+  }
+}
 
 beforeEach(async () => {
   for (const key of [
@@ -50,7 +64,7 @@ beforeEach(async () => {
   await writeFile(join(repo, "index.ts"), 'import { load } from "./load.js";\nexport default load;\n');
   await writeFile(join(repo, "load.ts"), 'export function load() {\n  return "workspace fixture";\n}\n');
   await writeFile(join(root, "outside.ts"), "outside workspace");
-  await symlink(join(root, "outside.ts"), join(repo, "escape.ts"));
+  hasEscapeFileSymlink = await tryFileSymlink(join(root, "outside.ts"), join(repo, "escape.ts"));
   await writeFile(join(webDist, "index.html"), "<!doctype html><main>Fixture app</main>");
   await writeFile(join(webDist, "app.js"), 'console.log("fixture");');
   app = await startServer({ port: 0, configPath, dshHome, webDist });
@@ -96,7 +110,13 @@ describe("ThoughtTour server", () => {
     expect((await scan.json() as { graph: CodeGraph }).graph.edges).toHaveLength(1);
     const file = await get("/api/file?relPath=load.ts");
     expect(await file.json()).toMatchObject({ relPath: "load.ts", language: "typescript", totalLines: 4 });
-    for (const target of ["../outside.ts", "escape.ts", join(root, "outside.ts"), "foo\\..\\outside.ts"]) {
+    const blockedTargets = [
+      "../outside.ts",
+      ...(hasEscapeFileSymlink ? ["escape.ts"] : []),
+      join(root, "outside.ts"),
+      "foo\\..\\outside.ts"
+    ];
+    for (const target of blockedTargets) {
       expect((await get("/api/file?relPath=" + encodeURIComponent(target))).status).toBe(403);
     }
     expect(await (await get("/tour/new")).text()).toContain("Fixture app");
@@ -156,8 +176,8 @@ describe("ThoughtTour server", () => {
       "README": "Notes", ".gitignore": "dist\n", ".env.local": "secret fixture", ".credentials.yaml": "secret fixture",
       "test.pem": "secret fixture", "assets/sound.mp3": "fake media", "assets/unknown": "text\0binary"
     }).map(([file, content]) => writeFile(join(repo, file), content)));
-    await symlink(root, join(repo, "escape-dir"), "dir");
-    await symlink(join(repo, ".env.local"), join(repo, "alias.css"));
+    await symlink(root, join(repo, "escape-dir"), DIR_SYMLINK_TYPE);
+    const createdAliasSymlink = await tryFileSymlink(join(repo, ".env.local"), join(repo, "alias.css"));
 
     expect((await post("/api/workspace/scan", { repoRoot: repo })).status).toBe(200);
     const response = await get("/api/files");
@@ -174,10 +194,12 @@ describe("ThoughtTour server", () => {
     ]));
     expect(files.find(({ relPath }) => relPath === "assets/base.css")).not.toHaveProperty("lineCount");
     expect((await get("/api/files?path=..%2Foutside.ts")).status).toBe(400);
-    expect((await get("/api/file?relPath=alias.css")).status).toBe(403);
+    if (createdAliasSymlink) {
+      expect((await get("/api/file?relPath=alias.css")).status).toBe(403);
+    }
 
     await rename(repo, join(root, "previous-repo"));
-    await symlink(root, repo, "dir");
+    await symlink(root, repo, DIR_SYMLINK_TYPE);
     expect((await get("/api/files")).status).toBe(404);
   });
 
@@ -343,7 +365,9 @@ describe("ThoughtTour server", () => {
     await vi.waitFor(async () => expect(JSON.parse(await readFile(firstFile, "utf8"))).toMatchObject({
       id: first.id, task: "Original [redacted]", liveFollow: true, activeStepIndex: 40
     }));
-    expect((await stat(firstFile)).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect((await stat(firstFile)).mode & 0o777).toBe(0o600);
+    }
     const next = await post("/api/session/clear");
     expect(next.status).toBe(200);
     await post("/api/session/analyze");
@@ -372,11 +396,13 @@ describe("ThoughtTour server", () => {
 
     const outside = join(root, "outside-session.json");
     await writeFile(outside, '{"sentinel":true}');
-    await symlink(outside, join(directory, "linked-session.json"));
+    const createdSessionSymlink = await tryFileSymlink(outside, join(directory, "linked-session.json"));
     const remove = (id: string) => fetch(app.url + "/api/sessions/" + id, { method: "DELETE" });
-    expect((await remove("linked-session")).status).toBe(404);
-    expect((await post("/api/sessions/linked-session/load")).status).toBe(404);
-    expect(await readFile(outside, "utf8")).toBe('{"sentinel":true}');
+    if (createdSessionSymlink) {
+      expect((await remove("linked-session")).status).toBe(404);
+      expect((await post("/api/sessions/linked-session/load")).status).toBe(404);
+      expect(await readFile(outside, "utf8")).toBe('{"sentinel":true}');
+    }
     expect((await remove("short")).status).toBe(400);
     expect((await post("/api/sessions/%2funsafe/load")).status).toBe(400);
     expect((await remove("missing-session")).status).toBe(404);
@@ -434,7 +460,7 @@ describe("ThoughtTour server", () => {
     expect((await post("/api/chat/narrator", { message: "Explain the architecture" })).status).toBe(200);
     expect(chat.mock.calls[0][0].skill.name).toBe("Used in chat");
     await rm(workspaceSkills, { recursive: true });
-    await symlink(skillsDir, workspaceSkills);
+    await symlink(skillsDir, workspaceSkills, DIR_SYMLINK_TYPE);
     expect(await architecture()).toBe("Global");
   });
 
@@ -447,7 +473,9 @@ describe("ThoughtTour server", () => {
     expect(JSON.parse(safeText).config.actor).toMatchObject({ hasApiKey: true, maskedApiKey: "••••••••" });
     await post("/api/config", { actor: { model: "new-model", apiKey: "" } });
     expect(JSON.parse(await readFile(configPath, "utf8")).actor).toMatchObject({ model: "new-model", apiKey: MANUAL_FIXTURE });
-    expect((await stat(configPath)).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect((await stat(configPath)).mode & 0o777).toBe(0o600);
+    }
     await app.close();
     app = await startServer({ port: 0, configPath, dshHome });
     const persisted = await (await get("/api/config")).json() as { config: DualModelConfigSummary };
@@ -467,11 +495,14 @@ describe("ThoughtTour server", () => {
     expect((await readFile(configPath, "utf8"))).not.toContain(DSH_FIXTURE);
   });
 
-  it("rejects a symlink at the config path without changing its target", async () => {
+  it("rejects a symlink at the config path without changing its target", async (ctx) => {
     const target = join(dshHome, ".credentials.yaml");
     const link = join(root, "linked-config.json");
     await writeFile(target, "refs:\n  DSH_KEY: " + DSH_FIXTURE + "\n", { mode: 0o644 });
-    await symlink(target, link);
+    if (!(await tryFileSymlink(target, link))) {
+      ctx.skip();
+      return;
+    }
     const before = await stat(target);
     await expect(startServer({ port: 0, configPath: link, dshHome })).rejects.toThrow();
     expect((await stat(target)).mode).toBe(before.mode);
@@ -1302,7 +1333,9 @@ describe("ThoughtTour server", () => {
     expect(firstList.sessions.find((s) => s.id === created.id)?.stepCount).toBe(7);
 
     const indexPath = join(sessionsDir, ".index.json");
-    expect((await stat(indexPath)).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") {
+      expect((await stat(indexPath)).mode & 0o777).toBe(0o600);
+    }
     const indexBefore = JSON.parse(await readFile(indexPath, "utf8")) as {
       version: number;
       entries: Record<string, { mtimeMs: number; size: number; summary: SavedSessionSummary }>;
