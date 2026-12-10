@@ -1,33 +1,66 @@
+<div align="center">
+
 # ThoughtTour
 
-**把开放思维链与 Coding Agent 的黑盒探索，变成可交互、可核验、可分叉重演的代码架构导读工作台。**
+**让 Coding Agent 的黑盒思考与改代码过程，变成可交互、可核验、可分叉重演的代码架构导读工作台**
 
-![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript&logoColor=white)
-![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.15-339933?style=flat-square&logo=node.js&logoColor=white)
-![pnpm](https://img.shields.io/badge/pnpm-10.0-F69220?style=flat-square&logo=pnpm&logoColor=white)
-![MCP](https://img.shields.io/badge/MCP-stdio%20Server-111827?style=flat-square)
-![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-GenAI%20gen__ai.*-4F46E5?style=flat-square)
-![VS Code](https://img.shields.io/badge/VS%20Code-Self--Contained%20VSIX-007ACC?style=flat-square)
-![License: MIT](https://img.shields.io/badge/License-MIT-10B981?style=flat-square)
+*A local-first interactive code walkthrough, agent trajectory auditing, and time-travel workbench for Claude Code, Codex, Gemini CLI, DSH, and Open-CoT reasoning models.*
+
+<p>
+  <strong>中文</strong> · <a href="README_EN.md">English</a>
+</p>
+
+<p>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10B981?style=flat-square" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/Desktop-Tauri%20v2%20(macOS%20%2F%20Windows)-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri v2 Desktop" />
+  <img src="https://img.shields.io/badge/VS%20Code-Companion%20VSIX-007ACC?style=flat-square&logo=visualstudiocode&logoColor=white" alt="VS Code Companion" />
+  <img src="https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 5.7" />
+  <img src="https://img.shields.io/badge/Node.js-%3E%3D22.15-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.15" />
+  <img src="https://img.shields.io/badge/MCP-8%20Tools%20%2F%203%20Resources-111827?style=flat-square" alt="MCP Server" />
+  <img src="https://img.shields.io/badge/OpenTelemetry-gen__ai.*-4F46E5?style=flat-square" alt="OpenTelemetry GenAI" />
+</p>
+
+<p>
+  <a href="#3-分钟快速上手">快速上手</a> ·
+  <a href="#核心能力">核心能力</a> ·
+  <a href="#三端协同形态">三端形态</a> ·
+  <a href="#架构与目录结构">架构设计</a> ·
+  <a href="#自动化评测基线pnpm-eval">评测基线</a> ·
+  <a href="https://github.com/doudoudundun/thought-tour/releases">下载安装包</a>
+</p>
+
+<img src="docs/assets/thought-tour-demo.gif" alt="ThoughtTour 工作台动态演示" width="100%" />
+
+</div>
 
 ---
 
-ThoughtTour 是一个**本地优先（Local-First）**的代码导读、Agent 轨迹审计与架构推演工作台。它不把代码仓一次性塞成令人头晕的节点蜘蛛网，而是把「静态 AST 代码图谱 + 增量推理轨迹 + 并发解说与事实验证 + 时间旅行分叉 + MCP / OTel 开放协议」串成一个左看源码、右长图谱、底部按需精讲的轻量工作台，并提供独立 Web 界面与自包含 VS Code 伴生扩展。
+## 为什么做 ThoughtTour？
 
-<p align="center">
-  <img src="docs/assets/thought-tour-demo.gif" alt="ThoughtTour 工作台动态演示" width="100%" />
-</p>
+当你让 **Claude Code / Codex / Gemini CLI / DeepSeek** 接手一个陌生仓库、排查跨模块 Bug 或一口气改了十几个文件时，终端里哗哗滚完几百行工具调用日志，最后往往只剩下一句总结——**代码改完你不敢合，思路走偏你只能重来，陌生仓看完还是没建立起心理地图**。
 
-## 为什么需要 ThoughtTour
+ThoughtTour 把「**多语言静态 AST 代码图谱 + 实时轨迹流 + 双模型精讲与事实验证 + 统一 Diff/命令校验闭环 + 步骤级时间旅行分叉**」做成一个**100% 本地优先（Local-First）**的工作台：
 
-当你让大模型或 Coding Agent 接手一个陌生项目、排查跨模块 Bug 或审查一份大型改动时，常见体验往往是刷完一屏幕终端日志依然一头雾水：
-
-| 传统读代码 / 刷 Agent 日志的痛点 | ThoughtTour 的做法 |
+| 刷 Agent 日志 / 啃陌生仓的常见痛点 | ThoughtTour 给出的解法 |
 | --- | --- |
-| **只看到“读了某文件”，不知道“为什么读、还排除了什么”** | **Actor + Narrator 双模型协作**：主模型专注搜读推演，解说模型异步提炼「动机 / 发现 / 易踩坑 / 架构线索 / 苏格拉底自测」。 |
-| **传统依赖图一上来铺满全仓，反而看不清因果链** | **随注意力生长的迷雾探索图**：开局留白，仅随 `[0 .. 当前步]` 点亮访问节点与调用边，其余线索自动折叠为 `+N` 胶囊。 |
-| **模型总结容易编造不存在的路径、符号或行号** | **确定性 AST 事实验证 + 1-Shot 自修复**：对照代码图谱与真实文件行号核验每一份解说，发现幻觉自动附带证据触发单轮自修复。 |
-| **第 K 步开始盲目翻页走偏，只能推倒从头重跑** | **步骤级时间旅行分叉（Fork from Step #K）**：冻结前 K-1 步证据与已精讲卡片，注入纠偏指令或切换模型重跑并生成定量 Diff。 |
+| **只看到“读/改了某文件”，不知道“为什么读、排除了什么”** | **Actor + Narrator 双模型协同**：干活模型专注探索与修改，解说模型异步输出通俗中文步骤精讲（「动机 / 发现 / 易踩坑 / 架构线索 / 苏格拉底自测」）。 |
+| **依赖图一上来铺满全仓蜘蛛网，根本看不清因果链** | **随注意力生长的迷雾探索图**：开局留白，仅随 `[0 .. 当前步]` 点亮访问节点与引用边，噪声节点自动折叠为 `+N` 胶囊；支持一键切到「项目蓝图」。 |
+| **模型总结容易编造不存在的路径、符号或行号** | **确定性 AST 事实验证 + 1-Shot 自修复**：逐条对照真实代码图谱与文件行号核验解说内容，检出幻觉自动附带证据触发单轮自修复。 |
+| **几十步反复跳来跳去，看完头晕找不到重点** | **阅读序聚类 + 物理重编真序号**：按同一文件段落聚类整理步进顺序、展示文件阅读进度，支持定向重解说与 `⌘K` / `Ctrl+K` 全局秒跳。 |
+| **Agent 改了一堆文件，不知道净改动和测试到底过没过** | **改动总览（Net Diff）+ 命令验证闭环**：支持单步行内/分栏 Diff、工作区 Git Diff、会话净改动汇总，并把构建/测试命令结果直接挂回时间线。 |
+| **第 K 步开始盲目翻页走偏，只能推倒从头重跑** | **步骤级时间旅行分叉（Fork from Step #K）**：冻结前 `K-1` 步证据与已精讲卡片，注入纠偏指令或切换模型重跑并生成定量对比 Diff。 |
+
+---
+
+## 三端协同形态
+
+同一套本地核心服务（默认监听 `127.0.0.1:4318`，支持多窗口守护进程与单主锁隔离），按你的日常习惯自由切换三种形态：
+
+| 形态 | 适用场景 | 特色体验 |
+| --- | --- | --- |
+| **桌面端（Tauri v2）** `apps/desktop` | 独立高专注度代码导读 & Agent 监看 | 内嵌服务端一键启动；**macOS 原生 Liquid Glass 液态玻璃 + 悬浮工具岛**；Windows NSIS 轻量安装包；原生多项目窗口切换。 |
+| **VS Code 伴生扩展** `apps/vscode-extension` | 边写代码边让 Agent 拆解 / 联动审查 | 自包含 `.vsix`；右侧分屏工作台 + 左侧编辑器 **CodeLens 跳转**、**Overview Ruler 标记**、**原生 Step Diff**、划词/当前编辑器一键发给拆解助手。 |
+| **独立 Web 工作台** `apps/web` | 任意浏览器零安装体验 / 远程开发调试 | React 19 + 二叉树可拖拽分屏工作区（5 套预设 + 自定义预设 + 15 步撤销），支持多窗口切换。 |
 
 ---
 
@@ -47,78 +80,92 @@ ThoughtTour 是一个**本地优先（Local-First）**的代码导读、Agent �
 
 ---
 
-## 核心能力一览
+## 核心能力
 
-### 1. 随注意力生长的迷雾探索图与轻量代码工作台
-- **双视图图谱探索**：在「探索轨迹」与「模块蓝图（Blueprint）」间切换；底层使用支持最近外层 `tsconfig`/`jsconfig` 别名、Workspace 包映射与 Barrel 重导出穿透（`export * from` / `export * as`）的静态 AST 图谱（TypeScript / JavaScript / Python / Go），并配备两级缓存加快本地加载。
-- **Hub-Damped PPR 上下文打包**：通过 IDF 饱和播种、逆度阻尼与边类型加权避免 `types.ts`、`index.ts` 等公共枢纽文件把核心实现挤出 Top-K。
-- **渐进式 IDE 交互**：自研单遍状态机词法高亮器与 `>400` 行定高虚拟滚动（`23px`），代码焦点区平滑聚光灯定位；采用二叉树分屏工作区（5 种预设布局 + 6 个自定义预设 + 15 步撤销），次级抽屉按需弹出或一键停靠分屏。
+### 1. 多语言静态 AST 图谱与 IDE 级代码阅读体验
+- **9 门主流语言 AST / 符号抽取与语法高亮**：覆盖 **TypeScript / JavaScript / Python / Go / Kotlin / Java / C / C++ / C#**（支持 `tsconfig` 路径别名、Workspace 包映射、Barrel 重导出穿透以及 JVM/Gradle 与 .NET 工程识别），配两级持久化增量缓存（`mtime + size + sha256`）。
+- **Hub-Damped PPR 上下文打包**：通过 IDF 饱和播种、逆度阻尼与边类型加权，避免 `types.ts`、`index.ts` 等公共枢纽文件把核心业务逻辑挤出 Top-K。
+- **IDE 级代码窗交互**：定高虚拟滚动、GPU 聚光灯扫光高亮、**`Ctrl+F` / `⌘F` 页内查找**、**`Ctrl+Click` / `⌘+Click` 定义跳转**、**选中词全篇高亮与悬浮导航器**、**Overview Ruler 缩略标记**、点击符号即现中文释义、桥接书签与可自动修复过期的钉选笔记。
+- **`⌘K` / `Ctrl+K` 全局快速跳转**：一键跨步骤、文件、符号与钉选笔记秒级定位。
 
-### 2. 双模型协同：Actor 查仓 + Narrator 异步精讲与核验
-- **开放思维链与双协议运行时**：主执行模型（Actor）支持 Chat Completions 与 Responses API 双协议、同时解析 `reasoning_content` 与 `<think>...</think>`，自带 11 个安全只读/Git 探索工具与有界并发批执行（按原始调用顺序回填状态）。
-- **KV-Cache 友好的工作记忆与护栏**：`PrefixStableContextManager` 用双阈值滞后离散 Epoch 折叠代替逐轮滑动截断，最大程度保持前缀稳定复用厂商 Prompt Cache；`ToolCallGuard` 提供参数规范化幂等缓存、并发单飞去重与环路拦截。
-- **游标就近调度与零延迟兜底**：即使不配置 Narrator API Key，也会由规则引擎 0ms 生成即时摘要；启用后按用户当前阅读光标 `[selected, selected+1, selected+2]` 抢占并发精讲，并在切换步骤或会话时立即取消在途请求。
-- **事实验证与 6 工具取证对话**：每一份精讲都会经过 AST/Trace Grounding 核验（路径、符号、真实行号与步骤引用）并支持单轮诊断式自修复；拆解助手支持基于 6 个只读取证工具的多轮并发问答与流式工具进度展示。
+### 2. 双模型协作：干活（Actor）+ 拆解（Narrator）
+- **开放思维链与双协议运行时**：主执行模型兼容 Chat Completions 与 Responses API，同时解析 `reasoning_content` 与 `<think>...</think>`，内置安全只读/Git 探索工具、有界并发批执行与 KV-Cache 友好的离散 Epoch 上下文折叠（`PrefixStableContextManager`）。
+- **游标就近抢占 + 暖池批量精讲**：无 Narrator API Key 时 0ms 规则兜底；配置后围绕阅读光标抢占并发精讲，并支持多轮对话分段、按文件聚类**阅读序重排**及定向重新解说。
+- **多模态取证问答与外部对话交接**：拆解助手内置 6 个只读取证工具，支持粘贴图片或直接挂载当前 VS Code 活动编辑器上下文提问；内置「外部对话交接」抽屉，可将外部历史对话整理为可执行任务直接交接给 Agent。
 
-### 3. 多源 Coding Agent 轨迹导入与反模式诊断
-- **一次接入 4 类主流 Agent 日志**：自动发现、导入并支持实时增量监听本机 **DSH**（并发快照 + RFC 帧界切片解码多帧 `.jsonl.zstd`）、**Claude Code**、**Codex** 与 **Gemini CLI** 会话记录。
-- **4 类探索反模式健康体检**：自动计算会话健康分（100 分起扣）并精准标记 `doom_loop`（重复空转）、`blind_paging`（对已有 AST 符号的文件连续整页盲翻）、`unverified_hub_edit`（修改高扇出枢纽文件后未核查调用方）与 `tool_error_streak`，支持一键从问题步直接分叉纠正。
+### 3. 主流 Coding Agent 实时监听、子代理展开与反模式体检
+- **一键发现与 Live 同步 4 类本机 Agent 会话**：支持 **Claude Code**、**Codex**、**Gemini CLI** 与 **DSH**（支持多帧 `.jsonl.zstd` 流式解码），默认开启实时增量监听与噪音步骤裁剪。
+- **可折叠 Subagent 轨迹卡片**：自动识别并按需懒加载子代理委托轨迹与解说，主线清晰不被子任务淹没。
+- **4 类探索反模式体检（Health Score）**：自动检测 `doom_loop`（重复空转）、`blind_paging`（无视符号盲翻整页）、`unverified_hub_edit`（改动高扇出枢纽文件未核查调用方）与 `tool_error_streak`，一键从问题步分叉重跑。
 
-### 4. 步骤级时间旅行分叉（Fork from Step #K）与反事实对比
-- 当你在回放或推演中发现 Agent 在第 K 步开始走偏，点击「从当前步分叉重跑」即可冻结 `[0 .. K-1]` 步前缀证据、预热只读观测缓存、保留已完成的精讲卡片，并按目标模型协议无缝重建上下文。
-- 你可以注入明确纠偏指令（`forkGuidance`），甚至单独切换新分支的 `actorModel`、`reasoningEffort` 与步数上限，完成后自动产出两条轨迹的**反事实定量 Diff**（健康分变化、步数与 Token 差异、已解决与新增反模式、模块覆盖对比）。
+### 4. 统一改动审查（Git Diff / Net Diff）与命令验证闭环
+- **全链路 Diff 视图**：CodeViewer 自动展示单步行内 / 分栏 Diff，并自动回填 Bash 中的 `git diff` 改动；顶部「改动 / Git Diff」面板聚合**会话净改动（Net Diff）**与**工作区未提交/暂存/分支 Diff**，可一键发送给干活或拆解模型继续审查。
+- **命令验证时间线**：自动抽取并关联测试、类型检查、构建命令的通过/失败状态，让每一次代码修改都有可核验的结果闭环。
+- **导出富文本 Markdown 导览**：一键把整份架构导读、关键代码片段、Diff 与验证结论导出归档或分享给团队。
 
-### 5. 会随代码变更自动失效的跨会话仓库记忆
-- 探索完成时自动从已证实不变量、已推翻假设、已核验陷阱与高扇出核心角色中蒸馏结构化记忆，安全落盘于目标仓 `.thought-tour/repo-memory.json`。
-- 每次新会话或 MCP 召回都会逐条校验锚定文件的 **SHA-256 摘要** 与实时 **CodeGraph AST 符号**；一旦锚定文件被改动、符号被重命名或文件被删除，对应记忆立即拦截失效，从根源避免“过期记忆污染后续会话”。
-
-### 6. 开放协议与双端生态（VS Code 扩展 / MCP Server / OTel GenAI）
-- **自包含 VS Code 伴生扩展**：将扩展宿主、本地服务、Web 前端与内置剧本直接打成单一 `.vsix`，在 VS Code 右侧原生分屏展开工作台，点选探索节点或步进时左侧编辑器自动高亮对应代码区间、展示语义悬浮提示并支持「划词问拆解助手」。详见 [VS Code 扩展说明](apps/vscode-extension/README.md)。
-- **零依赖 `stdio` MCP Server**：对外暴露 **8 个工具**（`get_repo_overview`、`pack_context`、`find_symbol`、`read_symbol`、`find_references`、`inspect_dependencies`、`get_trajectory_diagnostics`、`recall_repo_memory`）与 **3 项资源**（`thought-tour://blueprint`、`thought-tour://sessions/recent`、`thought-tour://memory`），让外部 Coding Agent 直接复用图谱打包与跨会话记忆。
-- **OpenTelemetry GenAI & USD FinOps**：内置符合 `gen_ai.*` 语义规范的 OTLP/JSON 链路导出（根 `invoke_agent` + `execute_tool` + `chat` Span 树），并内置多模型定价表精确计量单会话美元开销与 KV-Cache 节省额。
+### 5. 时间旅行分叉、防过期仓记忆与开放协议
+- **Fork from Step #K**：冻结前 `K-1` 步证据与精讲，注入纠偏指令或更换模型/推理强度重跑，输出两版轨迹的定量对比报告。
+- **自动失效的跨会话仓库记忆**：沉淀至 `.thought-tour/repo-memory.json`，每次召回逐条比对锚定文件 **SHA-256** 与实时 **AST 符号**，代码一改自动失效，杜绝过期记忆幻觉。
+- **零依赖 `stdio` MCP Server**：对外暴露 **8 个工具**与 **3 项资源**，让 Claude Code / Codex 直接复用 ThoughtTour 的图谱上下文打包、影响面分析与防过期仓库记忆。
+- **OpenTelemetry GenAI & FinOps**：支持符合 `gen_ai.*` 语义规范的 OTLP/JSON 链路导出，精确统计单会话美元成本与 KV-Cache 节省额。
 
 ---
 
-## 5 分钟快速上手
+## 3 分钟快速上手
 
 ### 环境要求
-- **Node.js**：`>= 22.15.0`
-- **pnpm**：`10.x`（推荐 `corepack enable` 或自行安装）
+- **Node.js** `>= 22.15.0`
+- **pnpm** `10.x`（桌面端打包额外需要 Rust 工具链）
 
-### 1. 安装依赖与构建
+### 1. 安装与构建
 
 ```bash
+git clone https://github.com/doudoudundun/thought-tour.git
+cd thought-tour
 pnpm install
 pnpm build
 ```
 
-### 2. 启动工作台（指向任意本地代码仓）
+### 2. 选择你喜欢的打开方式
+
+#### 方式 A：启动 Web 工作台（最快体验，无需任何 API Key）
 
 ```bash
-# 对当前仓库或任意指定目录启动独立工作台（默认自动打开浏览器）
+# 对任意本地代码仓启动工作台（默认自动打开浏览器）
 node apps/server/dist/cli.js open /path/to/your/repo
 
-# 或者在本仓开发模式下同时热更新运行服务端与前端
+# 或者开发模式热更新运行服务端 + 前端
 pnpm dev
 ```
 
-默认本地监听地址：
-- **Web 工作台**：`http://127.0.0.1:4318`（`pnpm dev` 热更新前端端口为 `http://127.0.0.1:5173`）
-- **VS Code 协同 WebSocket**：`ws://127.0.0.1:4318/ws`
+打开 `http://127.0.0.1:4318` 后：
+- **零 Key 立刻可玩**：右上角「历史与日志导入」可直接导入并 Live 监听你本机的 **Claude Code / Codex / Gemini CLI / DSH** 会话，或切到「本地图谱引导模式」体验 AST 架构漫游。
+- **配置双模型**：右上角「模型配置」填入 Actor（DeepSeek / OpenAI / Qwen / GLM / Ollama / vLLM 等）与 Narrator 轻量快模型即可跑通完整开放思维链导读。
 
-### 3. 四种常用打开方式
+#### 方式 B：启动轻量级桌面端（macOS Liquid Glass / Windows）
 
-#### 方式 A：零 API Key 直接体验（本地导读 + 导入本机 Agent 日志）
-- 不配置任何模型密钥即可使用右上角「模型配置」中的 **「本地图谱引导模式」**，基于真实 AST 图谱体验逐层架构漫游与代码联动高亮。
-- 点击顶部 **「导入会话 / DSH」**，可直接导入并回放或 Live 监听本机已有的 DSH、Claude Code、Codex 或 Gemini CLI 会话轨迹，体验反模式体检与迷雾探索图。
+```bash
+# 开发模式直接运行 Tauri v2 桌面应用
+pnpm desktop
 
-#### 方式 B：接入双模型跑通开放思维链（Open-CoT）
-点击界面右上角 **「模型配置」**（配置本地落盘于 `~/.thought-tour/config.json`，权限 `0600`）：
-- **主执行模型（Actor）**：兼容 DeepSeek（`deepseek-reasoner`）、Qwen3、GLM、OpenAI（Chat Completions / Responses API）、Ollama、vLLM 等端点。
-- **插件解说模型（Narrator）**：推荐配置轻量快模型（如 `deepseek-chat`、`gpt-4.1-mini`、`qwen-plus` 或本地小模型）承担异步精讲与划词取证问答。
+# 打包 macOS .dmg 安装包
+pnpm desktop:pack:mac
 
-#### 方式 C：作为 MCP Server 接入 Claude Code / Codex
-构建完成后（`pnpm build`），将以下配置加入你的 MCP 客户端配置即可让外部 Agent 直接调用 ThoughtTour 的 Hub-Damped PPR 上下文打包、依赖影响分析与带失效校验的跨会话记忆：
+# 打包 Windows NSIS 安装包
+pnpm desktop:pack:win
+```
+
+#### 方式 C：安装 VS Code 伴生扩展
+
+```bash
+pnpm build:vscode
+pnpm --filter thought-tour-vscode package:vsix
+code --install-extension apps/vscode-extension/thought-tour-vscode-0.1.0.vsix
+```
+
+安装后在 VS Code 命令面板执行 **`ThoughtTour: 打开右侧导读工作台`** 即可与编辑器实时联动（详看 [apps/vscode-extension/README.md](apps/vscode-extension/README.md)）。
+
+#### 方式 D：作为 MCP Server 接入 Claude Code / Codex
 
 ```json
 {
@@ -135,49 +182,43 @@ pnpm dev
 }
 ```
 
-#### 方式 D：构建并安装 VS Code 伴生扩展
-
-```bash
-pnpm build:vscode
-pnpm --filter thought-tour-vscode package:vsix
-```
-
-在 VS Code 命令面板执行 **Extensions: Install from VSIX...**（或运行 `code --install-extension apps/vscode-extension/thought-tour-vscode-0.1.0.vsix`），即可通过命令 `ThoughtTour: 打开右侧导读工作台` 一键拉起嵌入式工作台并与左栏编辑器实时联动。
-
 ---
 
-## 架构概览
+## 架构与目录结构
 
-ThoughtTour 采用 **4 层单向依赖 DAG** 的 9 包 Monorepo 架构，共享契约层 `@thought-tour/shared` 保持零运行时第三方依赖，确保同时兼容服务端 Node、浏览器端 Vite 与扩展端 CJS Bundle：
+ThoughtTour 采用 **4 层单向依赖 DAG** 的 **10 包 Monorepo** 架构，共享契约层 `@thought-tour/shared` 保持零第三方运行时依赖，统一支撑 Node 守护进程、React Web、VS Code CJS 扩展与 Tauri v2 桌面端：
 
 ```mermaid
 flowchart TB
-  subgraph L4["Layer 4 · Presentation & IDE Companion"]
-    WEB["apps/web (React 19 + Dock + Mist Graph)"]
-    VSIX["apps/vscode-extension (Companion VSIX)"]
+  subgraph L4["Layer 4 · Presentation & Native Shells"]
+    DESKTOP["apps/desktop (Tauri v2 · macOS Liquid Glass / Windows)"]
+    WEB["apps/web (React 19 · Dock · Mist Graph · Diff · QuickJump)"]
+    VSIX["apps/vscode-extension (Companion VSIX · CodeLens · Step Diff)"]
   end
 
-  subgraph L3["Layer 3 · Local Daemon & Integrations"]
-    SRV["apps/server (HTTP + WS + Scheduler + SecretVault)"]
+  subgraph L3["Layer 3 · Local Daemon & Protocols"]
+    SRV["apps/server (Multi-Window HTTP/WS · Locks · Scheduler · SecretVault)"]
     MCP["packages/mcp-server (8 Tools / 3 Resources stdio MCP)"]
     EVAL["packages/eval (10 Eval Suites + Pareto Matrix)"]
   end
 
   subgraph L2["Layer 2 · Agent Runtime & Narration"]
-    TI["packages/trace-ingest (DSH/Claude/Codex/Gemini + Open-CoT + PrefixStable)"]
-    NAR["packages/narrator (Verifier + 1-Shot Repair + 3D Judge + Diff + Chat)"]
+    TI["packages/trace-ingest (Claude/Codex/Gemini/DSH · Subagents · Open-CoT · PrefixStable)"]
+    NAR["packages/narrator (Verifier · 1-Shot Repair · 3D Judge · Diff · 6-Tool Chat)"]
   end
 
   subgraph L1["Layer 1 · Static Code Graph & Memory"]
-    CG["packages/code-graph (AST + Hub-Damped PPR + GraphCache + RepoMemory)"]
+    CG["packages/code-graph (9-Lang AST · Hub-Damped PPR · GraphCache · RepoMemory)"]
   end
 
   subgraph L0["Layer 0 · Zero-Dep Pure TS Contracts"]
-    SH["packages/shared (Types + OTel gen_ai.* Exporter + USD Pricing)"]
+    SH["packages/shared (Types · Diff/Verify/ReadingOrder · OTel gen_ai.* · USD Pricing)"]
   end
 
-  WEB <-->|"HTTP REST / WS /ws"| SRV
-  VSIX <-->|"HTTP / WS /ws"| SRV
+  DESKTOP --> WEB
+  DESKTOP --> SRV
+  WEB <-->|"HTTP / WS"| SRV
+  VSIX <-->|"HTTP / WS"| SRV
   SRV --> TI
   SRV --> NAR
   SRV --> CG
@@ -197,87 +238,81 @@ flowchart TB
   CG --> SH
 ```
 
-### 目录结构
+<details>
+<summary>展开查看完整目录结构与常用开发命令</summary>
 
 ```text
 thought-tour/
 ├── apps/
-│   ├── server/             # 本地 CLI、REST API、WebSocket 中心、跨片脱敏、遥测与会话存储
-│   ├── web/                # React 19 工作台（二叉树分屏、迷雾图、虚拟化高亮代码窗、分叉对比 UI）
-│   └── vscode-extension/   # 自包含 VS Code 伴生扩展（纯状态归约器 + 编辑器装饰同步）
+│   ├── desktop/            # Tauri v2 轻量跨平台桌面端（macOS Liquid Glass 悬浮工具岛 / Windows NSIS）
+│   ├── server/             # 多窗口守护进程、REST/WS 中心、跨分片脱敏、会话与日志单主锁、Git Diff API
+│   ├── web/                # React 19 工作台（二叉树分屏、迷雾图、虚拟化代码/Diff窗、⌘K 快速跳转）
+│   └── vscode-extension/   # 自包含 VS Code 伴生扩展（CodeLens、Overview Ruler、原生 Step Diff）
 ├── packages/
-│   ├── shared/             # 零依赖纯 TS 类型、WS 协议、W3C OTel gen_ai.* 导出与 USD 定价表
-│   ├── code-graph/         # AST 图谱抽取、Hub-Damped PPR 打包器、增量缓存与 Hash 失效跨会话记忆
-│   ├── trace-ingest/       # 4 类 Agent 日志解析、Open-CoT 双协议循环、PrefixStable 与 ToolCallGuard
-│   ├── narrator/           # 规则/LLM 精讲、AST 核验自修复、3D Judge、反模式诊断、Diff 与 6 工具问答
+│   ├── shared/             # 零依赖纯 TS 契约、Diff/命令验证/阅读序算法、OTel gen_ai.* 与定价表
+│   ├── code-graph/         # 9 门语言 AST 抽取、Hub-Damped PPR 上下文打包、增量缓存与防过期记忆
+│   ├── trace-ingest/       # 4 类 Agent 轨迹解析与 Live 监听、子代理抽取、Open-CoT 与 PrefixStable
+│   ├── narrator/           # 规则/LLM 精讲、AST 事实验证与自修复、3D Judge、反模式诊断与取证问答
 │   ├── mcp-server/         # 零第三方依赖 JSON-RPC 2.0 stdio MCP Server（8 工具 / 3 资源）
 │   └── eval/               # 10 套自动化评测基准（含 --live 多模型 Pareto 前沿矩阵）
-├── skills/                 # 4 套可编辑拆解剧本与便携 skill（skills/thought-tour-trace/SKILL.md）
-├── benchmarks/             # 最新自动生成的评测报告 (EVAL_REPORT.md / eval-report.json)
+├── skills/                 # 内置可编辑拆解剧本与便携 skill（skills/thought-tour-trace/SKILL.md）
+├── benchmarks/             # 自动生成的评测报告（EVAL_REPORT.md / eval-report.json）
 └── docs/                   # ARCHITECTURE.md 与 PRD-AND-UI-DESIGN.md 深度设计文档
 ```
+
+| 命令 | 说明 |
+| --- | --- |
+| `pnpm dev` | 热更新并行启动本地守护进程与 React 前端工作台 |
+| `pnpm desktop` | 构建资源并以开发模式启动 Tauri v2 桌面端 |
+| `pnpm desktop:pack:mac` / `desktop:pack:win` | 打包 macOS `.dmg` 或 Windows NSIS 安装包 |
+| `pnpm build` | 全量构建各 workspace 包、前端产物与 VS Code 扩展 |
+| `pnpm build:vscode` | 构建 VS Code 扩展内置所需的全套前端、服务端与剧本产物 |
+| `pnpm typecheck` | 全仓 10 包严格 TypeScript 类型检查 |
+| `pnpm test` | 全仓构建并运行单元测试套件 |
+| `pnpm eval` | 运行 10 套 AI Agent 工程评测基线并刷新评测报告 |
+| `pnpm mcp` | 构建并以 `stdio` 模式启动 ThoughtTour MCP Server |
+
+</details>
 
 ---
 
 ## 自动化评测基线（`pnpm eval`）
 
-为了避免“靠体感调 Prompt”，项目内置了 `@thought-tour/eval` **10 套自动化评测套件**（针对本仓 `124` 个文件、`315` 条导入边、`1,580` 条 AST 符号引用边、`9` 个模块，完整数据与口径详见 [`benchmarks/EVAL_REPORT.md`](benchmarks/EVAL_REPORT.md)）：
+项目内置 `@thought-tour/eval` **10 套自动化评测套件**，不靠体感调 Prompt，所有关键能力均有离线确定性基准与本地端到端复现数据（完整报告见 [`benchmarks/EVAL_REPORT.md`](benchmarks/EVAL_REPORT.md)）：
 
-| 评测套件 | 核心实测结果 | 评测性质 |
-| --- | --- | --- |
-| **1. 上下文压缩消融** | 28 轮长任务 Prompt Prefix 稳定性 **`40.7% → 92.6%`**；仅 **`2`** 次离散 Epoch 翻转；平均字符 **`-48.5%`**；实体保留 **`100.0%`** | 离线确定性消融 |
-| **2. Graph-RAG 三路消融** | 8 项架构查询（`<= 2000` tok）Recall@5 从 Literal **`29.2%`** / Naive PPR **`45.8%`** 跃升至 **`72.9%`**（R@8 **`79.2%`**），MRR **`0.692 → 0.938`** | 离线确定性消融 |
-| **3. 增量图谱缓存** | 124 文件冷启 vs 暖命中 **`151ms → 10ms（15.1x）`**，复用 `124 / 0` 且图谱 **`100%`** 等价；60 文件单改 **`59 / 1（1ms）`** | 离线实仓基准 |
-| **4. AST 事实核验器** | 20 例标注集 Precision / Recall / **F1 `1.000`**，Clean 误报率 **`0.0%`**（`1.000 vs 0.675`） | 离线确定性基准 |
-| **5. 诊断与并发防环路** | 4 类反模式检测 **F1 `1.000`**；有界并发只读批耗时 **`18ms vs 35ms（1.94x）`** | 离线确定性基准 |
-| **6. 1-Shot 自修复与取证对话** | 3 例坏稿一次自修复 Grounding **`0.389 → 1.000`**（**`100.0%`**）；多跳问答 **`100.0%`** 通过（均值 `2` 次调用） | 本地 Mock SSE E2E |
-| **7. 步骤级分叉与反事实 Diff** | 第 4 步分叉重跑健康分 **`80 → 90（+10）`**，步数 **`8 → 6`（`improved`）**，消除 `blind_paging` | 本地 Mock SSE E2E |
-| **8. 4-Agent 黄金轨迹基准** | 端到端解析 DSH / Claude Code / Codex / Gemini CLI 步数保真 **`100.0%`**、文件归因 **`100.0%`**、反模式 **F1 `1.000`** | 离线端到端基准 |
-| **9. 跨会话记忆与 OTel 导出** | 蒸馏 `5` 条 / 新鲜召回 `100.0%`；改 1 删 1 后失效 `2` 条（陈旧泄露 **`0.0%`**）；OTLP `6` Span PASS；单会话 `$0.0064` / 省 `$0.0040` | 离线实仓 + OTLP 校验 |
-| **10. AST 封顶 3D Judge & Pareto** | 3D 单调区分 **`4.820 > 3.232 > 1.732（PASS）`**，Mock `5.0` 裁判被硬封顶 **`factuality = 2.5`**；参考 Pareto 含 `deepseek-chat / gpt-4.1-mini / claude-sonnet-4` | 离线 + Mock Judge E2E |
-
-你也可以一键复现全套评测，或针对真实上游模型跑多模型 Cost / Quality / Latency Pareto 矩阵对比：
+| 评测维度 | 关键实测指标 |
+| --- | --- |
+| **Prompt Prefix 稳定性（KV-Cache）** | 28 轮长任务前缀稳定性 **`40.7% → 92.6%`**，离散翻转仅 `2` 次，实体保留 **`100.0%`** |
+| **Hub-Damped PPR Graph-RAG** | 8 项架构查询（`<= 2000 tok`）Recall@5 从 Literal **`29.2%`** / Naive PPR **`45.8%`** 提升至 **`72.9%`**，MRR **`0.938`** |
+| **增量 AST 图谱缓存** | 124 文件冷启 vs 暖命中 **`151ms → 10ms（15.1x）`**，输出 `100%` 等价 |
+| **AST 事实验证 & 1-Shot 自修复** | 20 例标注集 **F1 `1.000`**（误报 `0.0%`）；坏稿一次自修复 Grounding **`0.389 → 1.000`** |
+| **反模式体检 & 4-Agent 保真解析** | DSH / Claude Code / Codex / Gemini CLI 步数与文件归因 **`100.0%`**，4 类反模式 **F1 `1.000`** |
+| **步骤分叉 Diff & 记忆失效防泄露** | 第 4 步分叉健康分 **`80 → 90`**；锚定文件改 1 删 1 后陈旧记忆泄露 **`0.0%`** |
 
 ```bash
-# 运行 10 套确定性及本地端到端基线并刷新 benchmarks/EVAL_REPORT.md
+# 一键复现 10 套离线 + 本地端到端基线
 pnpm eval
 
-# 接入真实模型端点跑多模型 Pareto 评测矩阵（需要配置环境变量或对应 API Key）
+# 接入真实模型端点跑多模型 Cost / Quality / Latency Pareto 矩阵
 pnpm --filter @thought-tour/eval eval --live --models=deepseek-chat,gpt-4.1-mini --judge-model=gpt-4.1-mini
 ```
 
 ---
 
-## 本地优先与安全隐私设计
+## 本地优先与安全隐私
 
-ThoughtTour 以“代码不擅自出域、密钥不漏进前端与日志”为工程底线：
-- **纯本地环回运行**：服务默认仅监听 `127.0.0.1:4318`，无任何隐藏上报或第三方统计埋点。
-- **跨 SSE 分片流式脱敏**：`SecretVault.redactStreamChunk` 为流式输出维护前缀扣留缓冲，即便一个 API Key 被网络分片从中间劈成两段，也会被拼接识别并完整替换为 `[redacted]`。
-- **文件系统与只读边界防护**：目录遍历与文件读取均验证 `realpath` 归属、`O_NOFOLLOW | O_NONBLOCK`、`ino/dev` 防 TOCTOU 置换以及 4KB 二进制探针，默认过滤 `.git`、`.env*`、`.ssh`、`*.pem/*.key` 等敏感路径；模型探索工具默认只读，不会私自改写你的工作区源码。
+- **纯环回运行**：服务默认仅监听 `127.0.0.1`，无任何隐藏上报、遥测采集或第三方统计埋点。
+- **跨 SSE 分片流式脱敏**：`SecretVault.redactStreamChunk` 维护前缀扣留缓冲，即便密钥被网络分片从中间截断也能完整脱敏为 `[redacted]`。
+- **文件系统与只读边界防护**：目录与文件访问均校验 `realpath` 归属、`O_NOFOLLOW | O_NONBLOCK`、`ino/dev` 防置换与二进制探针，默认屏蔽 `.git`、`.env*`、`.ssh`、`*.pem/*.key` 等敏感路径。
 - **原子安全落盘**：本地配置（`~/.thought-tour/config.json`）、历史会话与 `.thought-tour/repo-memory.json` 均以临时文件 + `0o600` 权限原子落盘。
 
 ---
 
-## 常用开发命令 & 延伸文档
+## 延伸文档 & License
 
-| 命令 | 说明 |
-| --- | --- |
-| `pnpm dev` | 热更新并行启动本地守护进程与 React 前端工作台 |
-| `pnpm build` | 全量构建所有 9 个 workspace 包、前端产物与 VS Code 扩展 |
-| `pnpm build:vscode` | 构建打包 VS Code 扩展内置所需的全套前端、服务端与剧本产物 |
-| `pnpm typecheck` | 全仓 9 包严格 TypeScript 类型检查 |
-| `pnpm test` | 构建并运行全仓 25 套单元测试（166 例测试） |
-| `pnpm eval` | 运行 10 套 AI Agent 工程评测基线并生成评测报告 |
-| `pnpm mcp` | 构建并以 `stdio` 模式启动 ThoughtTour MCP Server |
-
-延伸设计资料：
 - [系统架构与 4 层 DAG 设计](docs/ARCHITECTURE.md)
 - [产品与工作台交互设计](docs/PRD-AND-UI-DESIGN.md)
-- [VS Code 伴生扩展构建与使用说明](apps/vscode-extension/README.md)
+- [VS Code 伴生扩展说明](apps/vscode-extension/README.md)
 - [完整评测报告](benchmarks/EVAL_REPORT.md)
 
----
-
-## License
-
-本项目采用 [MIT License](LICENSE) 开源。
+本项目基于 [MIT License](LICENSE) 开源。如果 ThoughtTour 帮你更轻松地看懂了 Coding Agent 的工作过程或陌生代码库，欢迎点一颗 **Star** 支持！
