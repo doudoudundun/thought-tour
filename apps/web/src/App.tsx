@@ -3,10 +3,7 @@ import { X } from "lucide-react";
 import { aggregateSessionChanges, type ChatAttachment, type ChatChannel, type SessionPhase } from "@thought-tour/shared";
 import { useWorkbench, type ActorRunMode } from "./hooks/useWorkbench.js";
 import { TopBar } from "./components/TopBar.js";
-import { ChangesOverviewModal, type ChangesOverviewTab } from "./components/ChangesOverviewModal.js";
-import { CodeGraphView } from "./components/CodeGraphView.js";
-import { ForkSessionModal } from "./components/ForkSessionModal.js";
-import { FolderBrowserModal } from "./components/FolderBrowserModal.js";
+import type { ChangesOverviewTab } from "./components/ChangesOverviewModal.js";
 import { GuideDock, type GuidePopover } from "./components/GuideDock.js";
 import type { FileDiscoveryState } from "./components/CodeViewer.js";
 import type { ChatLayoutMode } from "./components/ChatPanel.js";
@@ -32,6 +29,21 @@ const LazyCodeViewer = lazyWithReload(() =>
 );
 const LazyChatPanel = lazyWithReload(() =>
   import("./components/ChatPanel.js").then((m) => ({ default: m.ChatPanel }))
+);
+const LazyCodeGraphView = lazyWithReload(() =>
+  import("./components/CodeGraphView.js").then((m) => ({ default: m.CodeGraphView }))
+);
+const LazyChangesOverviewModal = lazyWithReload(() =>
+  import("./components/ChangesOverviewModal.js").then((m) => ({ default: m.ChangesOverviewModal }))
+);
+const LazyForkSessionModal = lazyWithReload(() =>
+  import("./components/ForkSessionModal.js").then((m) => ({ default: m.ForkSessionModal }))
+);
+const LazyFolderBrowserModal = lazyWithReload(() =>
+  import("./components/FolderBrowserModal.js").then((m) => ({ default: m.FolderBrowserModal }))
+);
+const LazyQuickJumpModal = lazyWithReload(() =>
+  import("./components/QuickJumpModal.js").then((m) => ({ default: m.QuickJumpModal }))
 );
 
 const MAX_STEPS_STORAGE_KEY = "thought-tour:actor-max-steps";
@@ -76,6 +88,7 @@ export function App() {
   const [forkDraft, setForkDraft] = useState<{ stepIndex: number; defaultGuidance?: string } | null>(null);
   const [changesOverviewTab, setChangesOverviewTab] = useState<ChangesOverviewTab | null>(null);
   const [folderBrowser, setFolderBrowser] = useState<{ initialDir?: string; notice?: string } | null>(null);
+  const [quickJumpOpen, setQuickJumpOpen] = useState(false);
   const codePaneRef = useRef<HTMLDivElement | null>(null);
   const onPaneDockedRef = useRef<(pane: WorkbenchPaneId) => void>(() => {});
 
@@ -120,7 +133,21 @@ export function App() {
     setPinBlast(false);
     setForkDraft(null);
     setChangesOverviewTab(null);
+    setQuickJumpOpen(false);
   }, [wb.session?.id, wb.windowId]);
+
+  // Global Ctrl+K / Cmd+K quick-jump palette shortcut
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.isComposing || e.keyCode === 229) return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setQuickJumpOpen((open) => !open);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   useEffect(() => {
     setFolderBrowser(null);
@@ -459,6 +486,77 @@ export function App() {
     setForkDraft({ stepIndex, defaultGuidance });
   }, []);
 
+  const handleToggleTheme = useCallback(() => {
+    setTheme((t) => (t === "dark" ? "light" : "dark"));
+  }, []);
+
+  const handleOpenQuickJump = useCallback(() => {
+    setQuickJumpOpen(true);
+  }, []);
+
+  const handleCloseQuickJump = useCallback(() => {
+    setQuickJumpOpen(false);
+  }, []);
+
+  const handleOpenChangesOverview = useCallback((initialTab?: ChangesOverviewTab) => {
+    setChangesOverviewTab(initialTab ?? "git");
+  }, []);
+
+  const handleOpenFolderBrowser = useCallback((initialDir?: string, notice?: string) => {
+    setFolderBrowser({ initialDir, notice });
+  }, []);
+
+  const handleOpenHandoffDrawer = useCallback(() => overlays.openDrawer("handoff"), [overlays]);
+  const handleOpenDshDrawer = useCallback(() => overlays.openDrawer("dsh"), [overlays]);
+  const handleOpenConfigDrawer = useCallback(() => overlays.openDrawer("config"), [overlays]);
+  const handleToggleGuideCollapse = useCallback(() => setGuideCollapsed((v) => !v), []);
+  const handleTogglePinBlast = useCallback(() => setPinBlast((v) => !v), []);
+  const handleCloseChatPane = useCallback(() => layoutCtrl.togglePane("chat"), [layoutCtrl]);
+  const handleSelectStepVoid = useCallback(
+    (index: number) => {
+      void wb.selectStep(index);
+    },
+    [wb.selectStep]
+  );
+  const handleCodeSelectStep = useCallback(
+    (index: number) => {
+      void wb.selectStep(index, wb.activeFileToDisplay ?? undefined);
+    },
+    [wb.activeFileToDisplay, wb.selectStep]
+  );
+  const handleSyncSessionVoid = useCallback(
+    (action: "sync" | "pause" | "watch") => {
+      void wb.syncSession(action);
+    },
+    [wb.syncSession]
+  );
+  const handleClearSessionVoid = useCallback(() => {
+    void wb.clearSession();
+  }, [wb.clearSession]);
+  const handleQuickTaskVoid = useCallback(
+    (task: string) => {
+      void handleSendActorFromOutside(task);
+    },
+    [handleSendActorFromOutside]
+  );
+  const handleTopBarSendNarrator = useCallback(
+    (q: string) => handleSendNarrator(q),
+    [handleSendNarrator]
+  );
+  const handleSendLeftToNarratorDefault = useCallback(
+    () => handleSendLeftToNarrator(),
+    [handleSendLeftToNarrator]
+  );
+  const handleSendToNarratorFromCode = useCallback(
+    (payload: { relPath: string; startLine?: number; endLine?: number; text?: string }) =>
+      handleSendLeftToNarrator(payload),
+    [handleSendLeftToNarrator]
+  );
+  const handleChatAnalyzeSession = useCallback(
+    (skillId?: string, forceLlm?: boolean) => wb.analyzeSession(skillId, forceLlm),
+    [wb.analyzeSession]
+  );
+
   const revealChangesCodePane = () => {
     layoutCtrl.ensurePaneDocked("code");
     if (layoutCtrl.maximizedPane && layoutCtrl.maximizedPane !== "code") layoutCtrl.clearMaximized();
@@ -512,11 +610,9 @@ export function App() {
                       onToggleToolResult={handleToggleToolResult}
                       onSelectFile={handleInspectFile}
                       onResetToStepFile={wb.resetInspectedFile}
-                      onSelectStep={(index) =>
-                        void wb.selectStep(index, wb.activeFileToDisplay ?? undefined)
-                      }
+                      onSelectStep={handleCodeSelectStep}
                       onAskSelection={askSelection}
-                      onSendToNarrator={(payload) => handleSendLeftToNarrator(payload)}
+                      onSendToNarrator={handleSendToNarratorFromCode}
                     />
                   </Suspense>
                 </div>
@@ -527,7 +623,7 @@ export function App() {
                     nextDirection={nextDirection}
                     usedSymbols={contractBridge?.usedInNext.map((s) => s.name)}
                     isStreaming={isStreaming}
-                    onSelectStep={(index) => void wb.selectStep(index)}
+                    onSelectStep={handleSelectStepVoid}
                   />
                 )}
               </div>
@@ -561,16 +657,16 @@ export function App() {
                 isVsCodeEmbed={embedParams.isVsCodeEmbed}
                 hasToolResult={hasToolResult}
                 toolResultOpen={toolDocked || overlays.activeDrawer === "tool"}
-                onToggleCollapse={() => setGuideCollapsed((value) => !value)}
+                onToggleCollapse={handleToggleGuideCollapse}
                 onToggleToolResult={handleToggleToolResult}
                 onOpenIntentOverlay={handleOpenIntentOverlay}
                 onPrev={wb.prevStep}
                 onNext={wb.nextStep}
-                onSelect={(index) => void wb.selectStep(index)}
+                onSelect={handleSelectStepVoid}
                 onToggleLiveFollow={wb.toggleLiveFollow}
-                onSyncSession={(action) => void wb.syncSession(action)}
+                onSyncSession={handleSyncSessionVoid}
                 onSetPopover={setGuidePopover}
-                onTogglePin={() => setPinBlast((value) => !value)}
+                onTogglePin={handleTogglePinBlast}
                 onRenarrate={wb.renarrateStep}
                 onNarrateBatch={wb.narrateBatch}
                 onRefreshDossier={wb.refreshDossier}
@@ -579,7 +675,7 @@ export function App() {
                 onHoverTarget={setHoverTarget}
                 onPinTarget={handlePinTarget}
                 onAskStep={handleAskStep}
-                onForkStep={(idx) => handleOpenForkModal(idx)}
+                onForkStep={handleOpenForkModal}
                 onFocusStage={handleFocusStage}
                 onAnalyzeStage={handleAnalyzeStage}
               />
@@ -597,21 +693,23 @@ export function App() {
               ? `${wb.graph.modules.length} 模块 · ${wb.graph.nodes.length} 节点`
               : undefined,
             content: (
-              <CodeGraphView
-                graph={wb.graph}
-                session={wb.session}
-                displayedFile={wb.activeFileToDisplay}
-                lastStepFile={wb.lastStepFile}
-                showBlast={pinBlast || guidePopover === "context"}
-                isVsCodeEmbed={embedParams.isVsCodeEmbed}
-                revealScope={graphRevealScope}
-                onChangeRevealScope={setGraphRevealScope}
-                onSelectFile={handleInspectFile}
-                onSelectStep={(index) => void wb.selectStep(index)}
-                onNextStep={wb.nextStep}
-                onQuickTask={(task) => void handleSendActorFromOutside(task)}
-                onClearSession={() => void wb.clearSession()}
-              />
+              <Suspense fallback={<div className="dock-empty-pane">正在加载探索图谱…</div>}>
+                <LazyCodeGraphView
+                  graph={wb.graph}
+                  session={wb.session}
+                  displayedFile={wb.activeFileToDisplay}
+                  lastStepFile={wb.lastStepFile}
+                  showBlast={pinBlast || guidePopover === "context"}
+                  isVsCodeEmbed={embedParams.isVsCodeEmbed}
+                  revealScope={graphRevealScope}
+                  onChangeRevealScope={setGraphRevealScope}
+                  onSelectFile={handleInspectFile}
+                  onSelectStep={handleSelectStepVoid}
+                  onNextStep={wb.nextStep}
+                  onQuickTask={handleQuickTaskVoid}
+                  onClearSession={handleClearSessionVoid}
+                />
+              </Suspense>
             )
           };
 
@@ -686,19 +784,19 @@ export function App() {
                   narratorAttachments={narratorAttachments}
                   onChangeMode={setChatMode}
                   onChangeTab={setChatTab}
-                  onClose={() => layoutCtrl.togglePane("chat")}
+                  onClose={handleCloseChatPane}
                   onSendActor={handleSendActor}
                   onStopActor={wb.stopTask}
                   onSendNarrator={handleSendNarrator}
-                  onAnalyzeSession={(skillId, forceLlm) => wb.analyzeSession(skillId, forceLlm)}
+                  onAnalyzeSession={handleChatAnalyzeSession}
                   onPinStepNote={wb.pinStepNote}
-                  onSelectStep={(idx) => void wb.selectStep(idx)}
+                  onSelectStep={handleSelectStepVoid}
                   onInspectFile={handleInspectFile}
                   onResetSession={wb.clearSession}
-                  onOpenHandoffDrawer={() => overlays.openDrawer("handoff")}
+                  onOpenHandoffDrawer={handleOpenHandoffDrawer}
                   onAddAttachments={addChatAttachments}
                   onRemoveAttachment={removeChatAttachment}
-                  onSendLeftToNarrator={() => handleSendLeftToNarrator()}
+                  onSendLeftToNarrator={handleSendLeftToNarratorDefault}
                   onRequestVsCodePick={requestVsCodePickAttachments}
                 />
               </Suspense>
@@ -773,7 +871,18 @@ export function App() {
       addChatAttachments,
       removeChatAttachment,
       handleSendActor,
-      handleSendLeftToNarrator,
+      handleSendLeftToNarratorDefault,
+      handleSendToNarratorFromCode,
+      handleSelectStepVoid,
+      handleCodeSelectStep,
+      handleSyncSessionVoid,
+      handleClearSessionVoid,
+      handleQuickTaskVoid,
+      handleToggleGuideCollapse,
+      handleTogglePinBlast,
+      handleCloseChatPane,
+      handleOpenHandoffDrawer,
+      handleChatAnalyzeSession,
       requestVsCodePickAttachments,
       wb
     ]
@@ -793,7 +902,7 @@ export function App() {
         workspaceFileCount={wb.workspaceFiles.length}
         session={wb.session}
         changesSummary={changesSummary}
-        onOpenChangesOverview={(initialTab) => setChangesOverviewTab(initialTab ?? "git")}
+        onOpenChangesOverview={handleOpenChangesOverview}
         clients={wb.clients}
         scanning={wb.scanning}
         pickingRepo={wb.pickingRepo}
@@ -815,18 +924,19 @@ export function App() {
         onSaveCustomPreset={layoutCtrl.handleSaveCustomPreset}
         onApplyCustomPreset={layoutCtrl.handleApplyCustomPreset}
         onDeleteCustomPreset={layoutCtrl.handleDeleteCustomPreset}
-        onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+        onToggleTheme={handleToggleTheme}
         onPickRepo={wb.pickRepo}
-        onOpenFolderBrowser={(initialDir, notice) => setFolderBrowser({ initialDir, notice })}
+        onOpenFolderBrowser={handleOpenFolderBrowser}
         onScanRepo={wb.scanRepo}
         onSendActor={handleSendActorFromOutside}
-        onSendNarrator={(q) => handleSendNarrator(q)}
+        onSendNarrator={handleTopBarSendNarrator}
         onStopTask={wb.stopTask}
         onToggleIntent={handleToggleIntent}
         onToggleChat={handleToggleChat}
-        onOpenHandoffDrawer={() => overlays.openDrawer("handoff")}
-        onOpenDshDrawer={() => overlays.openDrawer("dsh")}
-        onOpenConfigDrawer={() => overlays.openDrawer("config")}
+        onOpenHandoffDrawer={handleOpenHandoffDrawer}
+        onOpenDshDrawer={handleOpenDshDrawer}
+        onOpenConfigDrawer={handleOpenConfigDrawer}
+        onOpenQuickJump={handleOpenQuickJump}
       />
 
       {wb.error && (
@@ -905,60 +1015,80 @@ export function App() {
       />
 
       {changesOverviewTab && (wb.graph?.repoRoot || wb.session?.repoRoot) && (
-        <ChangesOverviewModal
-          key={`${wb.graph?.repoRoot ?? wb.session?.repoRoot ?? ""}:${wb.session?.id ?? "none"}:${changesOverviewTab}`}
-          initialTab={changesOverviewTab}
-          repoRoot={wb.graph?.repoRoot ?? wb.session?.repoRoot ?? ""}
-          sessionId={wb.session?.id}
-          summary={changesSummary}
-          onClose={() => setChangesOverviewTab(null)}
-          onSelectStep={(index, file) => {
-            revealChangesCodePane();
-            void wb.selectStep(index, file);
-          }}
-          onInspectFile={(file) => {
-            revealChangesCodePane();
-            handleInspectFile(file);
-          }}
-          onSendDiffToChat={handleSendDiffToChat}
-        />
+        <Suspense fallback={null}>
+          <LazyChangesOverviewModal
+            key={`${wb.graph?.repoRoot ?? wb.session?.repoRoot ?? ""}:${wb.session?.id ?? "none"}:${changesOverviewTab}`}
+            initialTab={changesOverviewTab}
+            repoRoot={wb.graph?.repoRoot ?? wb.session?.repoRoot ?? ""}
+            sessionId={wb.session?.id}
+            summary={changesSummary}
+            onClose={() => setChangesOverviewTab(null)}
+            onSelectStep={(index, file) => {
+              revealChangesCodePane();
+              void wb.selectStep(index, file);
+            }}
+            onInspectFile={(file) => {
+              revealChangesCodePane();
+              handleInspectFile(file);
+            }}
+            onSendDiffToChat={handleSendDiffToChat}
+          />
+        </Suspense>
       )}
 
       {forkDraft && wb.session && (
-        <ForkSessionModal
-          open
-          session={wb.session}
-          initialStepIndex={forkDraft.stepIndex}
-          defaultGuidance={forkDraft.defaultGuidance}
-          actorModel={wb.config?.actor.effectiveModel || wb.config?.actor.model}
-          defaultRunMode={runMode}
-          defaultMaxSteps={actorMaxSteps}
-          forking={wb.forking}
-          onClose={() => setForkDraft(null)}
-          onSubmit={async (options) => {
-            try {
-              await wb.forkSession(options);
-              setForkDraft(null);
-            } catch {
-              // Error toast handled in useWorkbench
-            }
-          }}
-        />
+        <Suspense fallback={null}>
+          <LazyForkSessionModal
+            open
+            session={wb.session}
+            initialStepIndex={forkDraft.stepIndex}
+            defaultGuidance={forkDraft.defaultGuidance}
+            actorModel={wb.config?.actor.effectiveModel || wb.config?.actor.model}
+            defaultRunMode={runMode}
+            defaultMaxSteps={actorMaxSteps}
+            forking={wb.forking}
+            onClose={() => setForkDraft(null)}
+            onSubmit={async (options) => {
+              try {
+                await wb.forkSession(options);
+                setForkDraft(null);
+              } catch {
+                // Error toast handled in useWorkbench
+              }
+            }}
+          />
+        </Suspense>
       )}
 
       {folderBrowser && (
-        <FolderBrowserModal
-          open
-          initialDir={folderBrowser.initialDir}
-          notice={folderBrowser.notice}
-          scanning={wb.scanning}
-          onBrowse={wb.browseDirectory}
-          onClose={() => setFolderBrowser(null)}
-          onSelect={async (path) => {
-            await wb.scanRepo(path);
-            setFolderBrowser(null);
-          }}
-        />
+        <Suspense fallback={null}>
+          <LazyFolderBrowserModal
+            open
+            initialDir={folderBrowser.initialDir}
+            notice={folderBrowser.notice}
+            scanning={wb.scanning}
+            onBrowse={wb.browseDirectory}
+            onClose={() => setFolderBrowser(null)}
+            onSelect={async (path) => {
+              await wb.scanRepo(path);
+              setFolderBrowser(null);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {quickJumpOpen && (
+        <Suspense fallback={null}>
+          <LazyQuickJumpModal
+            open={quickJumpOpen}
+            session={wb.session}
+            graph={wb.graph}
+            workspaceFiles={wb.workspaceFiles}
+            onClose={handleCloseQuickJump}
+            onSelectStep={handleSelectStepVoid}
+            onSelectFile={handleInspectFile}
+          />
+        </Suspense>
       )}
     </div>
   );

@@ -437,16 +437,19 @@
   stroke-linecap: round;
   stroke-dasharray: 1;
   stroke-dashoffset: 1;
-  animation: trailDrawBeam 680ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: opacity;
+  animation: trailDrawBeam 560ms cubic-bezier(0.33, 0.14, 0.55, 1) forwards;
 }
 .trail-comet {
   fill: var(--accent);
-  animation: cometFade 580ms ease-out forwards;
+  will-change: opacity;
+  animation: cometFade 520ms cubic-bezier(0.37, 0, 0.63, 1) forwards;
 }
 .trail-comet-glow {
   fill: var(--accent);
   opacity: 0.28;
-  animation: cometFade 580ms ease-out forwards;
+  will-change: opacity;
+  animation: cometFade 520ms cubic-bezier(0.37, 0, 0.63, 1) forwards;
 }
 .node-arrival-ripple {
   fill: none;
@@ -456,7 +459,11 @@
   transform-box: fill-box;
   transform-origin: center;
   opacity: 0;
-  animation: nodeArrivalRipple 560ms cubic-bezier(0.22, 1, 0.36, 1) 160ms forwards;
+  will-change: transform, opacity;
+  animation: nodeArrivalRipple 480ms cubic-bezier(0.33, 0.14, 0.55, 1) 140ms forwards;
+}
+.node-arrival-ripple.is-immediate {
+  animation-delay: 0ms;
 }
 .node-step rect { fill: var(--accent-soft); }
 .node-step text { fill: var(--accent); font: 10px var(--font-mono); }

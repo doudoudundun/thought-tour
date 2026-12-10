@@ -34,6 +34,9 @@
   --accent-border: #8adac36b;
   --accent-fg: #102824;
   --focus-wide-bg: rgba(138, 218, 195, 0.045);
+  --code-sweep-bg: rgba(138, 218, 195, 0.22);
+  --code-sweep-narrow-bg: rgba(138, 218, 195, 0.16);
+  --code-hit-sweep-bg: rgba(251, 191, 36, 0.28);
 
   --teal: #2dd4bf;
   --teal-soft: rgba(45, 212, 191, 0.13);
@@ -138,6 +141,9 @@
   --accent-border: #147b6660;
   --accent-fg: #ffffff;
   --focus-wide-bg: rgba(20, 123, 102, 0.035);
+  --code-sweep-bg: rgba(20, 123, 102, 0.18);
+  --code-sweep-narrow-bg: rgba(20, 123, 102, 0.13);
+  --code-hit-sweep-bg: rgba(245, 158, 11, 0.26);
 
   --teal: #0d9488;
   --teal-soft: rgba(13, 148, 136, 0.1);

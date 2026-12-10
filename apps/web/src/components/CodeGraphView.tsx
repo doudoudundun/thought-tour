@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useId,
@@ -39,7 +40,7 @@ interface CodeGraphViewProps {
   onClearSession?: () => void;
 }
 
-export function CodeGraphView({
+export const CodeGraphView = memo(function CodeGraphView({
   graph,
   session,
   displayedFile,
@@ -256,7 +257,7 @@ export function CodeGraphView({
         prev.primaryFile && prev.primaryFile !== currentPrimary
           ? prev.primaryFile
           : undefined;
-      if (!fromFile && direction === "forward" && currentPrimary) {
+      if (!prev.primaryFile && !fromFile && direction === "forward" && currentPrimary) {
         const activeTrail = edges.find(
           (edge) =>
             edge.kind === "trail" &&
@@ -593,4 +594,4 @@ export function CodeGraphView({
       </div>
     </div>
   );
-}
+});

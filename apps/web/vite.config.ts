@@ -21,6 +21,30 @@ export default defineConfig({
   },
   build: {
     outDir: "dist",
-    emptyOutDir: true
+    emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const normalized = id.replace(/\\/g, "/");
+          if (normalized.includes("/node_modules/react/") || normalized.includes("/node_modules/react-dom/") || normalized.includes("/node_modules/scheduler/")) {
+            return "vendor-react";
+          }
+          if (normalized.includes("/node_modules/lucide-react/")) {
+            return "vendor-icons";
+          }
+          if (
+            normalized.includes("/src/lib/explorationGraph.") ||
+            normalized.includes("/src/lib/blueprintGraph.") ||
+            normalized.includes("/src/lib/graphLayout.")
+          ) {
+            return "graph-engine";
+          }
+          if (normalized.includes("/src/lib/syntaxHighlight.")) {
+            return "syntax-engine";
+          }
+          return undefined;
+        }
+      }
+    }
   }
 });

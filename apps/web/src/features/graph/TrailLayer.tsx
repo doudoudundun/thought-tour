@@ -514,7 +514,7 @@ export function TrailLayer({
                   {entry.active && !reducedMotion && arrivalKey > 0 && (
                     <rect
                       key={`ripple-${arrivalKey}`}
-                      className="node-arrival-ripple"
+                      className={`node-arrival-ripple${transitionFx ? "" : " is-immediate"}`}
                       x="-5"
                       y="-5"
                       width={entry.width + 10}

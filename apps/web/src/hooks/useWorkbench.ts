@@ -35,6 +35,8 @@ import type {
   WorkspaceWindowSummary
 } from "@thought-tour/shared";
 import { ApiError, apiFetch } from "../lib/apiFetch.js";
+import { buildFileCacheKey, FileContentCache } from "../lib/fileCache.js";
+import { tokenizeDocumentCached } from "../lib/syntaxHighlight.js";
 import {
   buildReadingOrder,
   getAdjacentStepIndex,
@@ -244,6 +246,11 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
 
   const [inspection, setInspection] = useState<{ scope: string; path: string; line?: number } | null>(null);
   const [fileResult, setFileResult] = useState<{ request: string; content: FileContentResponse | null } | null>(null);
+  const fileCacheRef = useRef<FileContentCache | null>(null);
+  if (!fileCacheRef.current) {
+    fileCacheRef.current = new FileContentCache(36);
+  }
+  const fileCache = fileCacheRef.current;
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileEntry[]>([]);
 
   const [scanning, setScanning] = useState(false);
@@ -303,6 +310,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
       setSession(null);
       setInspection(null);
       setFileResult(null);
+      fileCacheRef.current?.clear();
       setWorkspaceFiles([]);
       setTrajectoryDiff(null);
       setScanning(false);
@@ -421,6 +429,10 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
             setGraph(parsed.graph);
             break;
           case "step.added":
+            if (parsed.step.actionKind === "edit" || parsed.step.actionKind === "write") {
+              if (parsed.step.primaryFile) fileCacheRef.current?.invalidatePath(parsed.step.primaryFile);
+              for (const f of parsed.step.targetFiles) fileCacheRef.current?.invalidatePath(f);
+            }
             setSession((prev) => {
               if (!prev) return prev;
               return {
@@ -432,6 +444,12 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
             });
             break;
           case "steps.batch":
+            for (const step of parsed.steps) {
+              if (step.actionKind === "edit" || step.actionKind === "write") {
+                if (step.primaryFile) fileCacheRef.current?.invalidatePath(step.primaryFile);
+                for (const f of step.targetFiles) fileCacheRef.current?.invalidatePath(f);
+              }
+            }
             setSession((prev) => {
               if (!prev || !parsed.steps.length) return prev;
               const last = parsed.steps[parsed.steps.length - 1];
@@ -504,15 +522,20 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
             );
             break;
           case "step.active":
-            setSession((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    activeStepIndex: parsed.activeStepIndex,
-                    liveFollow: parsed.liveFollow
-                  }
-                : prev
-            );
+            setSession((prev) => {
+              if (!prev) return prev;
+              if (
+                prev.activeStepIndex === parsed.activeStepIndex &&
+                prev.liveFollow === parsed.liveFollow
+              ) {
+                return prev;
+              }
+              return {
+                ...prev,
+                activeStepIndex: parsed.activeStepIndex,
+                liveFollow: parsed.liveFollow
+              };
+            });
             break;
           case "session.status":
             setSession((prev) =>
@@ -709,11 +732,27 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
     workspaceFiles[0]?.relPath ??
     null;
   const refreshAfterEdit = isEditStep && (activeFileToDisplay === activeStep.primaryFile ||
-    stepDiffFiles?.some((file) => file.filePath === activeFileToDisplay)) ? [session?.id, activeStep.id] : null;
-  const fileRequest = activeFileToDisplay && graph
-    ? JSON.stringify([graph.repoRoot, graph.scannedAt, activeFileToDisplay, refreshAfterEdit]) : null;
-  const fileContent = fileRequest && fileResult?.request === fileRequest ? fileResult.content : null;
-  const loadingFile = !!fileRequest && fileResult?.request !== fileRequest;
+    stepDiffFiles?.some((file) => file.filePath === activeFileToDisplay)) ? JSON.stringify([session?.id, activeStep.id]) : null;
+  const fileKeyParts = activeFileToDisplay && graph
+    ? {
+        repoRoot: graph.repoRoot,
+        scannedAt: graph.scannedAt,
+        relPath: activeFileToDisplay,
+        refreshToken: refreshAfterEdit
+      }
+    : null;
+  const fileRequest = fileKeyParts ? buildFileCacheKey(fileKeyParts) : null;
+  const cachedFileContent = fileRequest ? fileCache.get(fileRequest) : undefined;
+  const fileContent = cachedFileContent ?? (fileRequest && fileResult?.request === fileRequest ? fileResult.content : null);
+  const loadingFile = !!fileRequest && !cachedFileContent && fileResult?.request !== fileRequest;
+
+  useEffect(() => {
+    if (!graph) {
+      fileCache.clear();
+      return;
+    }
+    fileCache.pruneStaleRepo(graph.repoRoot, graph.scannedAt);
+  }, [fileCache, graph]);
 
   useEffect(() => {
     setInspection((current) => current?.scope === inspectionScope ? current : null);
@@ -741,19 +780,95 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
   }, [graph]);
 
   useEffect(() => {
-    if (!activeFileToDisplay || !fileRequest) return;
-    const request = new AbortController();
-    apiFetch<FileContentResponse>(
-      `/api/file?relPath=${encodeURIComponent(activeFileToDisplay)}`, { signal: request.signal }
-    )
+    if (!activeFileToDisplay || !fileRequest || !fileKeyParts) return;
+    const hit = fileCache.get(fileRequest);
+    if (hit) {
+      setFileResult((prev) => (prev?.request === fileRequest && prev.content === hit ? prev : { request: fileRequest, content: hit }));
+      return;
+    }
+    let cancelled = false;
+    fileCache
+      .fetchOrGet(fileRequest, fileKeyParts, () =>
+        apiFetch<FileContentResponse>(
+          `/api/file?relPath=${encodeURIComponent(activeFileToDisplay)}`
+        )
+      )
       .then((res) => {
-        if (!request.signal.aborted) setFileResult({ request: fileRequest, content: res });
+        if (!cancelled) setFileResult({ request: fileRequest, content: res });
       })
       .catch(() => {
-        if (!request.signal.aborted) setFileResult({ request: fileRequest, content: null });
+        if (!cancelled) setFileResult({ request: fileRequest, content: null });
       });
-    return () => request.abort();
-  }, [activeFileToDisplay, fileRequest]);
+    return () => {
+      cancelled = true;
+    };
+  }, [activeFileToDisplay, fileCache, fileRequest]);
+
+  // Idle-prefetch adjacent steps' primary files and pre-warm syntax tokenization for 0ms cross-file step switches.
+  useEffect(() => {
+    if (!graph || !session || session.activeStepIndex < 0) return;
+    const neighborIndices = [
+      getAdjacentStepIndex(readingOrder, session.activeStepIndex, 1),
+      getAdjacentStepIndex(readingOrder, session.activeStepIndex, -1)
+    ].filter((idx): idx is number => idx !== null);
+
+    const targets: Array<{ relPath: string; parts: { repoRoot: string; scannedAt: string; relPath: string; refreshToken: string | null }; key: string }> = [];
+    const seen = new Set<string>();
+    if (activeFileToDisplay) seen.add(activeFileToDisplay);
+    for (const idx of neighborIndices) {
+      const step = session.steps[idx];
+      const relPath = step?.primaryFile;
+      if (!relPath || seen.has(relPath)) continue;
+      seen.add(relPath);
+      const isEdit = step.actionKind === "edit" || step.actionKind === "write";
+      const parts = {
+        repoRoot: graph.repoRoot,
+        scannedAt: graph.scannedAt,
+        relPath,
+        refreshToken: isEdit ? JSON.stringify([session.id, step.id]) : null
+      };
+      const key = buildFileCacheKey(parts);
+      if (fileCache.has(key)) continue;
+      targets.push({ relPath, parts, key });
+    }
+    if (targets.length === 0) return;
+
+    let cancelled = false;
+    const runPrefetch = () => {
+      if (cancelled) return;
+      for (const target of targets) {
+        void fileCache
+          .fetchOrGet(target.key, target.parts, () =>
+            apiFetch<FileContentResponse>(
+              `/api/file?relPath=${encodeURIComponent(target.relPath)}`
+            )
+          )
+          .then((res) => {
+            if (!cancelled && res.content.length <= 200_000) {
+              tokenizeDocumentCached(res.content, res.language);
+            }
+          })
+          .catch(() => {});
+      }
+    };
+
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof win.requestIdleCallback === "function") {
+      const idleId = win.requestIdleCallback(runPrefetch, { timeout: 350 });
+      return () => {
+        cancelled = true;
+        win.cancelIdleCallback?.(idleId);
+      };
+    }
+    const timer = window.setTimeout(runPrefetch, 140);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeFileToDisplay, fileCache, graph, readingOrder, session]);
 
   const selectStep = useCallback(
     async (stepIndex: number, fileToKeep?: string) => {

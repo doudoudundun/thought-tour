@@ -4,6 +4,7 @@ import {
   analyzeStepContractBridge,
   buildFallbackNextStepUsage,
   buildSelectionOccurrenceQuery,
+  computeFocusSweepWindow,
   computeImportantFileMap,
   describeStepAction,
   extractCodeBridgeBookmarks,
@@ -2122,5 +2123,40 @@ describe("stepPresentation", () => {
     expect(resolveCodeFindKeyAction({ ...selActive, key: "ArrowDown", altKey: true })).toEqual({ type: "step-selection", delta: 1 });
     expect(resolveCodeFindKeyAction({ ...selActive, key: "ArrowUp", altKey: true })).toEqual({ type: "step-selection", delta: -1 });
     expect(resolveCodeFindKeyAction({ ...selActive, key: "ArrowDown" })).toBeNull();
+  });
+
+  it("computes bounded GPU-friendly focus sweep windows for narrow, wide, and scrolled ranges", () => {
+    expect(computeFocusSweepWindow(undefined, 1226, 1, 80)).toBeNull();
+    expect(computeFocusSweepWindow({ startLine: 119, endLine: 119 }, 0, 1, 80)).toBeNull();
+
+    // Narrow 1-line focus (e.g. Step 7 find_symbol L119)
+    expect(computeFocusSweepWindow({ startLine: 119, endLine: 119 }, 1226, 90, 180)).toEqual({
+      startLine: 119,
+      endLine: 119
+    });
+
+    // Range <= maxLines passes through verbatim (clamped to totalLines)
+    expect(computeFocusSweepWindow({ startLine: 259, endLine: 378 }, 1226, 220, 340, 120)).toEqual({
+      startLine: 259,
+      endLine: 378
+    });
+
+    // Wide 180-line focus (e.g. Step 8 orchestrator L119-298) caps at maxLines anchored at startLine
+    expect(computeFocusSweepWindow({ startLine: 119, endLine: 298 }, 1226, 90, 195, 120)).toEqual({
+      startLine: 119,
+      endLine: 238
+    });
+
+    // Already scrolled deep inside a wide range anchors to the visible region
+    expect(computeFocusSweepWindow({ startLine: 119, endLine: 298 }, 1226, 220, 290, 120)).toEqual({
+      startLine: 179,
+      endLine: 298
+    });
+
+    // Out-of-bounds line numbers clamp cleanly to [1, totalLines]
+    expect(computeFocusSweepWindow({ startLine: 0, endLine: 500 }, 200, 1, 80, 120)).toEqual({
+      startLine: 1,
+      endLine: 120
+    });
   });
 });

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { memo, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   AppWindow,
   ChevronDown,
@@ -16,6 +16,7 @@ import {
   Play,
   Plus,
   RotateCcw,
+  Search,
   Send,
   SlidersHorizontal,
   Square,
@@ -87,6 +88,7 @@ interface TopBarProps {
   onOpenHandoffDrawer?: () => void;
   onOpenDshDrawer: () => void;
   onOpenConfigDrawer: () => void;
+  onOpenQuickJump?: () => void;
 }
 
 function IconTooltip({
@@ -106,7 +108,7 @@ function IconTooltip({
   );
 }
 
-export function TopBar({
+export const TopBar = memo(function TopBar({
   windowId = "default",
   windows = [],
   onSwitchWindow,
@@ -151,7 +153,8 @@ export function TopBar({
   onToggleChat,
   onOpenHandoffDrawer,
   onOpenDshDrawer,
-  onOpenConfigDrawer
+  onOpenConfigDrawer,
+  onOpenQuickJump
 }: TopBarProps) {
   const [repoOpen, setRepoOpen] = useState(false);
   const [windowsOpen, setWindowsOpen] = useState(false);
@@ -629,6 +632,23 @@ export function TopBar({
       </form>
 
       <div className="topbar-actions">
+        {onOpenQuickJump && (graph || session) && (
+          <button
+            type="button"
+            className="topbar-quick-jump has-tooltip"
+            aria-haspopup="dialog"
+            aria-label="全局快速跳转 (Ctrl+K)"
+            onClick={onOpenQuickJump}
+          >
+            <Search size={13} />
+            <kbd className="topbar-quick-jump-kbd">Ctrl+K</kbd>
+            <IconTooltip
+              title="快速跳转 (Ctrl+K)"
+              desc="一键搜索本会话的步骤、文件、符号与钉选笔记"
+              align="center"
+            />
+          </button>
+        )}
         {onOpenChangesOverview && graph?.repoRoot && (
           changesSummary && changesSummary.totalEditSteps > 0 ? (
             <button
@@ -949,4 +969,4 @@ export function TopBar({
       </div>
     </header>
   );
-}
+});

@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -596,7 +597,7 @@ function ComposerAttachmentControls({
   );
 }
 
-export function ChatPanel({
+export const ChatPanel = memo(function ChatPanel({
   open,
   docked = false,
   mode,
@@ -841,7 +842,7 @@ export function ChatPanel({
       )}
     </aside>
   );
-}
+});
 
 function ActorBox({
   session,

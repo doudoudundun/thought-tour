@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent
+} from "react";
 import {
   Braces,
   ChevronDown,
@@ -7,6 +16,7 @@ import {
   ExternalLink,
   FileCode2,
   Lightbulb,
+  Navigation,
   Paperclip,
   Search,
   Sparkles,
@@ -24,6 +34,7 @@ import type {
 import type { ExplorationNodeKind } from "../lib/explorationGraph.js";
 import {
   buildSelectionOccurrenceQuery,
+  computeFocusSweepWindow,
   extractCodeBridgeBookmarks,
   findAllMatchesInLines,
   findAllSelectionOccurrencesInLines,
@@ -36,6 +47,14 @@ import {
   type HighlightInterval,
   type SelectionOccurrenceQuery
 } from "../lib/stepPresentation.js";
+import { CodeOverviewRuler } from "../features/code/CodeOverviewRuler.js";
+import {
+  buildOverviewRulerMarkers,
+  extractIdentifierAtOffset,
+  resolveSymbolDefinitions,
+  shouldAutoJumpDefinition,
+  type SymbolDefinitionCandidate
+} from "../features/code/codeNavigation.js";
 import { tokenizeDocumentCached } from "../lib/syntaxHighlight.js";
 import { findMatchesInDiff, type DiffLayout } from "../lib/diffPresentation.js";
 import {
@@ -438,7 +457,7 @@ function basename(path: string): string {
   return idx >= 0 ? path.slice(idx + 1) : path;
 }
 
-export function CodeViewer({
+export const CodeViewer = memo(function CodeViewer({
   graph,
   workspaceFiles,
   discoveredRoles,
@@ -460,7 +479,13 @@ export function CodeViewer({
   onSendToNarrator
 }: CodeViewerProps) {
   const [focusMode, setFocusMode] = useState(true);
-  const [focusSweepParity, setFocusSweepParity] = useState(false);
+  const [focusSweep, setFocusSweep] = useState<{
+    id: number;
+    startLine: number;
+    endLine: number;
+    variant: "wide" | "narrow" | "hit";
+  } | null>(null);
+  const focusSweepSeqRef = useRef(0);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [symbolOpen, setSymbolOpen] = useState(false);
@@ -499,6 +524,13 @@ export function CodeViewer({
   const [findBoxesByLine, setFindBoxesByLine] = useState<Map<number, FindBoxRect[]>>(
     () => new Map()
   );
+  const [defModActive, setDefModActive] = useState(false);
+  const [definitionPicker, setDefinitionPicker] = useState<{
+    symbolName: string;
+    candidates: SymbolDefinitionCandidate[];
+    top: number;
+    left: number;
+  } | null>(null);
   const viewerRef = useRef<HTMLElement>(null);
   const findBarRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
@@ -957,9 +989,45 @@ export function CodeViewer({
     setSelectionOccurrence(null);
     setSelectionNativeActive(false);
     setActiveOccIndex(-1);
+    setDefinitionPicker(null);
     pinnedOccurrenceByStepRef.current = false;
     explicitClearPendingRef.current = false;
   }, [displayedFile, activeStep?.id, showDiff, diffLayout]);
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Control" || e.key === "Meta") setDefModActive(true);
+      if (e.key === "Escape" && definitionPicker) {
+        e.stopPropagation();
+        setDefinitionPicker(null);
+      }
+    }
+    function onKeyUp(e: KeyboardEvent) {
+      if (e.key === "Control" || e.key === "Meta") setDefModActive(false);
+    }
+    function onBlur() {
+      setDefModActive(false);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [definitionPicker]);
+
+  useEffect(() => {
+    if (!definitionPicker) return;
+    function onPointerDown(event: PointerEvent) {
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest(".code-def-popover")) return;
+      setDefinitionPicker(null);
+    }
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => window.removeEventListener("pointerdown", onPointerDown);
+  }, [definitionPicker]);
 
   useEffect(() => {
     const pane = showDiff ? diffReader.current : reader.current;
@@ -1005,8 +1073,12 @@ export function CodeViewer({
         0,
         CODE_TOP_PAD + (anchorLine - 1) * LINE_HEIGHT - pane.clientHeight * 0.34
       );
-      pane.scrollTo({ top: targetTop, behavior: reduced ? "instant" : "smooth" });
-      setScrollState((prev) => ({ ...prev, scrollTop: targetTop }));
+      if (Math.abs(pane.scrollTop - targetTop) >= 2) {
+        pane.scrollTo({ top: targetTop, behavior: reduced ? "instant" : "smooth" });
+        setScrollState((prev) =>
+          Math.abs(prev.scrollTop - targetTop) < 1 ? prev : { ...prev, scrollTop: targetTop }
+        );
+      }
       return;
     }
     if (!anchor.current) {
@@ -1017,10 +1089,13 @@ export function CodeViewer({
       anchor.current.getBoundingClientRect().top -
       pane.getBoundingClientRect().top +
       pane.scrollTop;
-    pane.scrollTo({
-      top: Math.max(0, top - pane.clientHeight * 0.34),
-      behavior: reduced ? "instant" : "smooth"
-    });
+    const targetTop = Math.max(0, top - pane.clientHeight * 0.34);
+    if (Math.abs(pane.scrollTop - targetTop) >= 2) {
+      pane.scrollTo({
+        top: targetTop,
+        behavior: reduced ? "instant" : "smooth"
+      });
+    }
   }, [fileContent, anchorLine, activeStep?.id, isVirtualized, showDiff]);
 
   useEffect(() => {
@@ -1602,9 +1677,217 @@ export function CodeViewer({
     stepKey
   ]);
 
-  useEffect(() => {
-    setFocusSweepParity((v) => !v);
-  }, [activeStep?.id, anchorLine, displayedFile]);
+  const sweepReady =
+    !showDiff &&
+    Boolean(targetRange) &&
+    Boolean(displayedFile) &&
+    fileContent?.relPath === displayedFile &&
+    tokenizedLines.length > 0;
+  const sweepRangeStart = targetRange?.startLine ?? 0;
+  const sweepRangeEnd = targetRange?.endLine ?? 0;
+  const sweepIsHit = Boolean(
+    targetRange &&
+      targetRange.startLine === targetRange.endLine &&
+      hitLines.has(targetRange.startLine)
+  );
+  const sweepTriggerKey = sweepReady
+    ? `${session?.id ?? ""}|${activeStep?.id ?? ""}|${displayedFile}|${sweepRangeStart}-${sweepRangeEnd}|${sweepIsHit ? 1 : 0}`
+    : null;
+
+  useLayoutEffect(() => {
+    if (!sweepTriggerKey || !targetRange) {
+      setFocusSweep(null);
+      return;
+    }
+    if (
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      setFocusSweep(null);
+      return;
+    }
+    const vis = visibleRangeRef.current;
+    const win = computeFocusSweepWindow(
+      targetRange,
+      tokenizedLines.length,
+      vis.start + 1,
+      Math.max(vis.start + 1, vis.end)
+    );
+    if (!win) {
+      setFocusSweep(null);
+      return;
+    }
+    const id = ++focusSweepSeqRef.current;
+    const variant: "wide" | "narrow" | "hit" = sweepIsHit
+      ? "hit"
+      : isWideFocus
+        ? "wide"
+        : "narrow";
+    setFocusSweep({ id, startLine: win.startLine, endLine: win.endLine, variant });
+    const fallbackTimer = window.setTimeout(() => {
+      setFocusSweep((cur) => (cur?.id === id ? null : cur));
+    }, 580);
+    return () => window.clearTimeout(fallbackTimer);
+  }, [sweepTriggerKey]);
+
+  const jumpToSourceLine = useCallback(
+    (line: number) => {
+      const pane = reader.current;
+      if (!pane || tokenizedLines.length === 0) return;
+      const clamped = Math.max(1, Math.min(tokenizedLines.length, line));
+      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const targetTop = Math.max(
+        0,
+        CODE_TOP_PAD + (clamped - 1) * LINE_HEIGHT - pane.clientHeight * 0.34
+      );
+      const farJump = Math.abs(targetTop - pane.scrollTop) > Math.max(pane.clientHeight * 2, 900);
+      pane.scrollTo({ top: targetTop, behavior: reduced || farJump ? "instant" : "smooth" });
+      if (isVirtualized) {
+        setScrollState((prev) =>
+          Math.abs(prev.scrollTop - targetTop) < 1 ? prev : { ...prev, scrollTop: targetTop }
+        );
+      }
+    },
+    [isVirtualized, tokenizedLines.length]
+  );
+
+  const overviewMarkers = useMemo(() => {
+    if (showDiff || tokenizedLines.length === 0) return [];
+    const bridgeLines = bridgeBookmarks.map((b) => b.line);
+    const findLineList = findOpen ? [...findMatchLines] : undefined;
+    const selLineList = selectionOccurrenceLines.size > 0 ? [...selectionOccurrenceLines] : undefined;
+    return buildOverviewRulerMarkers({
+      totalLines: tokenizedLines.length,
+      displayedFile,
+      session,
+      activeStep,
+      activeFocusRange: targetRange,
+      bridgeLines,
+      hitLines: sortedHitLines,
+      findMatchLines: findLineList,
+      selectionMatchLines: selLineList
+    });
+  }, [
+    activeStep,
+    bridgeBookmarks,
+    displayedFile,
+    findMatchLines,
+    findOpen,
+    selectionOccurrenceLines,
+    session,
+    showDiff,
+    sortedHitLines,
+    targetRange,
+    tokenizedLines.length
+  ]);
+
+  const totalContentHeight = Math.max(1, tokenizedLines.length * LINE_HEIGHT);
+  const viewportTopPct = Math.max(
+    0,
+    Math.min(100, (Math.max(0, scrollState.scrollTop - CODE_TOP_PAD) / totalContentHeight) * 100)
+  );
+  const viewportHeightPct = Math.max(
+    2.5,
+    Math.min(100 - viewportTopPct, (Math.max(scrollState.height, 120) / totalContentHeight) * 100)
+  );
+
+  const selectionDefinitions = useMemo(() => {
+    if (showDiff || !selectionPrompt || selectionPrompt.startLine !== selectionPrompt.endLine) {
+      return [];
+    }
+    const raw = selectionPrompt.selectedText.trim();
+    if (!/^[A-Za-z_$][A-Za-z0-9_$]{1,95}$/.test(raw)) return [];
+    return resolveSymbolDefinitions({
+      graph,
+      session,
+      currentFile: displayedFile,
+      symbolName: raw,
+      currentLine: selectionPrompt.startLine
+    });
+  }, [displayedFile, graph, selectionPrompt, session, showDiff]);
+
+  const triggerDefinitionJump = useCallback(
+    (
+      symbolName: string,
+      candidates: SymbolDefinitionCandidate[],
+      anchorPos: { top: number; left: number }
+    ) => {
+      if (!candidates.length) return;
+      if (shouldAutoJumpDefinition(candidates)) {
+        const target = candidates[0];
+        setDefinitionPicker(null);
+        setSelectionPrompt(null);
+        onSelectFile(target.file, target.line);
+        return;
+      }
+      setDefinitionPicker({
+        symbolName,
+        candidates,
+        top: anchorPos.top,
+        left: anchorPos.left
+      });
+    },
+    [onSelectFile]
+  );
+
+  const handleCtrlClickDefinition = useCallback(
+    (event: ReactMouseEvent<HTMLDivElement>) => {
+      if (showDiff || !(event.ctrlKey || event.metaKey) || event.altKey || !displayedFile || !graph) {
+        return;
+      }
+      const lineEl = (event.target as Element | null)?.closest<HTMLElement>(".code-line");
+      const srcEl = lineEl?.querySelector<HTMLElement>(".code-src");
+      if (!lineEl || !srcEl) return;
+      const ln = Number(lineEl.dataset.line);
+      if (!Number.isSafeInteger(ln) || ln < 1) return;
+
+      let caretNode: Node | null = null;
+      let caretOffset = 0;
+      const doc = document as Document & {
+        caretRangeFromPoint?: (x: number, y: number) => Range | null;
+        caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+      };
+      if (typeof doc.caretRangeFromPoint === "function") {
+        const range = doc.caretRangeFromPoint(event.clientX, event.clientY);
+        if (range) {
+          caretNode = range.startContainer;
+          caretOffset = range.startOffset;
+        }
+      } else if (typeof doc.caretPositionFromPoint === "function") {
+        const pos = doc.caretPositionFromPoint(event.clientX, event.clientY);
+        if (pos) {
+          caretNode = pos.offsetNode;
+          caretOffset = pos.offset;
+        }
+      }
+      if (!caretNode || !srcEl.contains(caretNode)) return;
+      const textOffset = getTextOffsetInElement(srcEl, caretNode, caretOffset);
+      if (textOffset === null) return;
+      const lineText = rawFileLines[ln - 1] ?? srcEl.textContent ?? "";
+      const ident = extractIdentifierAtOffset(lineText, textOffset);
+      if (!ident) return;
+
+      const defs = resolveSymbolDefinitions({
+        graph,
+        session,
+        currentFile: displayedFile,
+        symbolName: ident.term,
+        currentLine: ln
+      });
+      if (!defs.length) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const viewerRect = viewerRef.current?.getBoundingClientRect();
+      const top = viewerRect
+        ? Math.max(48, Math.min(viewerRect.height - 180, event.clientY - viewerRect.top + 14))
+        : 80;
+      const left = viewerRect
+        ? Math.max(16, Math.min(viewerRect.width - 320, event.clientX - viewerRect.left))
+        : 40;
+      triggerDefinitionJump(ident.term, defs, { top, left });
+    },
+    [displayedFile, graph, rawFileLines, session, showDiff, triggerDefinitionJump]
+  );
 
   const touchingSteps = useMemo(() => {
     if (!displayedFile || !session || isViewingStepPrimary) return [];
@@ -2120,31 +2403,70 @@ export function CodeViewer({
               : "选择一个本地仓库以查看代码。"}
         </div>
       ) : (
-        <div
-          className={`code-scroll${isWideFocus ? " is-wide-focus" : ""}`}
-          ref={reader}
-          tabIndex={0}
-          aria-label={`源码 ${displayedFile}`}
-          onScroll={(e) => {
-            if (selectionPrompt) setSelectionPrompt(null);
-            if (!isVirtualized) return;
-            const target = e.currentTarget;
-            setScrollState({ scrollTop: target.scrollTop, height: target.clientHeight || 600 });
-          }}
-          onMouseDown={() => {
-            isPointerSelectingRef.current = true;
-            setSelectionPrompt(null);
-          }}
-          onMouseUp={inspectSelection}
-          onDoubleClick={inspectSelection}
-          onKeyUp={(e) => {
-            if (e.key !== "Escape") inspectSelection();
-          }}
-        >
-          {isVirtualized && visibleStart > 0 && (
-            <div style={{ height: visibleStart * LINE_HEIGHT }} aria-hidden="true" />
-          )}
-          {renderedLines.map((tokens, idx) => {
+        <div className="code-scroll-shell">
+          <div
+            className={`code-scroll${isWideFocus ? " is-wide-focus" : ""}${
+              defModActive && graph ? " is-def-mod" : ""
+            }`}
+            ref={reader}
+            tabIndex={0}
+            aria-label={`源码 ${displayedFile}`}
+            onClick={handleCtrlClickDefinition}
+            onScroll={(e) => {
+              if (selectionPrompt) setSelectionPrompt(null);
+              if (definitionPicker) setDefinitionPicker(null);
+              const target = e.currentTarget;
+              const nextTop = target.scrollTop;
+              const nextHeight = target.clientHeight || 600;
+              const atEdge =
+                nextTop <= CODE_TOP_PAD ||
+                nextTop + nextHeight >= target.scrollHeight - LINE_HEIGHT;
+              setScrollState((prev) =>
+                !atEdge &&
+                Math.abs(nextTop - prev.scrollTop) < LINE_HEIGHT * 6 &&
+                nextHeight === prev.height
+                  ? prev
+                  : prev.scrollTop === nextTop && prev.height === nextHeight
+                    ? prev
+                    : { scrollTop: nextTop, height: nextHeight }
+              );
+            }}
+            onMouseDown={(e) => {
+              if (e.ctrlKey || e.metaKey) return;
+              isPointerSelectingRef.current = true;
+              setSelectionPrompt(null);
+            }}
+            onMouseUp={inspectSelection}
+            onDoubleClick={inspectSelection}
+            onKeyUp={(e) => {
+              if (e.key !== "Escape") inspectSelection();
+            }}
+          >
+          <div className="code-lines-stage">
+            {focusSweep && (
+              <div
+                key={`sweep-${focusSweep.id}`}
+                className={`code-focus-sweep${
+                  focusSweep.variant === "hit"
+                    ? " is-hit"
+                    : focusSweep.variant === "narrow"
+                      ? " is-narrow"
+                      : ""
+                }`}
+                style={{
+                  top: (focusSweep.startLine - 1) * LINE_HEIGHT,
+                  height: (focusSweep.endLine - focusSweep.startLine + 1) * LINE_HEIGHT
+                }}
+                onAnimationEnd={() =>
+                  setFocusSweep((cur) => (cur?.id === focusSweep.id ? null : cur))
+                }
+                aria-hidden="true"
+              />
+            )}
+            {isVirtualized && visibleStart > 0 && (
+              <div style={{ height: visibleStart * LINE_HEIGHT }} aria-hidden="true" />
+            )}
+            {renderedLines.map((tokens, idx) => {
             const ln = visibleStart + idx + 1;
             const inFocus =
               targetRange !== undefined &&
@@ -2181,11 +2503,6 @@ export function CodeViewer({
               !bridgeBookmark &&
               !inHoverContext &&
               Math.abs(ln - anchorLine) > 4;
-            const sweepClass = inFocus
-              ? focusSweepParity
-                ? "sweep-a"
-                : "sweep-b"
-              : "";
             const hoverHighlighted =
               tokens.length > 0 && inHoverRange && activeTermTarget?.term
                 ? highlightSyntaxTokens(tokens, activeTermTarget.term, false, true)
@@ -2210,7 +2527,7 @@ export function CodeViewer({
                 ref={ln === anchorLine ? anchor : undefined}
                 className={`code-line${inFocus ? " focus" : ""}${
                   focusStart ? " focus-start" : ""
-                }${focusEnd ? " focus-end" : ""}${sweepClass ? ` ${sweepClass}` : ""}${
+                }${focusEnd ? " focus-end" : ""}${
                   isHit ? " hit-line" : ""
                 }${isActiveHit ? " hit-active" : ""}${inHoverRange ? " hover-range" : ""}${
                   isHoverTargetLine ? " hover-target" : ""
@@ -2301,10 +2618,22 @@ export function CodeViewer({
               </div>
             );
           })}
-          {isVirtualized && visibleEnd < tokenizedLines.length && (
-            <div
-              style={{ height: (tokenizedLines.length - visibleEnd) * LINE_HEIGHT }}
-              aria-hidden="true"
+            {isVirtualized && visibleEnd < tokenizedLines.length && (
+              <div
+                style={{ height: (tokenizedLines.length - visibleEnd) * LINE_HEIGHT }}
+                aria-hidden="true"
+              />
+            )}
+          </div>
+        </div>
+          {tokenizedLines.length > 0 && (
+            <CodeOverviewRuler
+              totalLines={tokenizedLines.length}
+              markers={overviewMarkers}
+              viewportTopPct={viewportTopPct}
+              viewportHeightPct={viewportHeightPct}
+              onJumpToLine={jumpToSourceLine}
+              onSelectStep={onSelectStep}
             />
           )}
         </div>
@@ -2372,12 +2701,36 @@ export function CodeViewer({
         </div>
       )}
 
-      {selectionPrompt && displayedFile && (onAskSelection || onSendToNarrator) && (
+      {selectionPrompt && displayedFile && (onAskSelection || onSendToNarrator || selectionDefinitions.length > 0) && (
         <div
           className="code-selection-actions"
           style={{ top: selectionPrompt.top, left: selectionPrompt.left }}
           onMouseDown={(e) => e.preventDefault()}
         >
+          {selectionDefinitions.length > 0 && (
+            <button
+              type="button"
+              className="code-selection-ask-pill is-definition"
+              onClick={() => {
+                triggerDefinitionJump(
+                  selectionPrompt.selectedText.trim(),
+                  selectionDefinitions,
+                  { top: selectionPrompt.top + 34, left: selectionPrompt.left }
+                );
+              }}
+              title={
+                selectionDefinitions.length === 1
+                  ? `跳转到定义 ${selectionDefinitions[0].file}:${selectionDefinitions[0].line}（或按住 Ctrl/Cmd 点击符号）`
+                  : `找到 ${selectionDefinitions.length} 处同名定义，点击选择跳转`
+              }
+            >
+              <Navigation size={12} />
+              <span>
+                跳定义
+                {selectionDefinitions.length > 1 ? ` (${selectionDefinitions.length})` : ""}
+              </span>
+            </button>
+          )}
           {onAskSelection && (
             <button
               type="button"
@@ -2440,6 +2793,66 @@ export function CodeViewer({
         </div>
       )}
 
+      {definitionPicker && (
+        <div
+          className="code-def-popover"
+          role="dialog"
+          aria-label={`选择 ${definitionPicker.symbolName} 的定义位置`}
+          style={{ top: definitionPicker.top, left: definitionPicker.left }}
+        >
+          <div className="code-def-popover-head">
+            <span className="code-def-popover-title input-mono">
+              {definitionPicker.symbolName}
+            </span>
+            <span className="code-def-popover-meta">
+              {definitionPicker.candidates.length} 处定义
+            </span>
+            <button
+              type="button"
+              className="btn-icon"
+              onClick={() => setDefinitionPicker(null)}
+              aria-label="关闭定义选择"
+            >
+              <X size={12} />
+            </button>
+          </div>
+          <div className="code-def-popover-list">
+            {definitionPicker.candidates.map((cand) => {
+              const relLabel =
+                cand.relation === "imported"
+                  ? "直接依赖"
+                  : cand.relation === "same-file"
+                    ? "同文件"
+                    : cand.relation === "session"
+                      ? `本会话 #${cand.visitedSteps[0] + 1}`
+                      : cand.relation === "noise"
+                        ? "测试/外围"
+                        : "工作区";
+              return (
+                <button
+                  key={`${cand.file}:${cand.line}:${cand.kind}`}
+                  type="button"
+                  className={`code-def-item${cand.relation === "noise" ? " is-noise" : ""}`}
+                  onClick={() => {
+                    setDefinitionPicker(null);
+                    setSelectionPrompt(null);
+                    onSelectFile(cand.file, cand.line);
+                  }}
+                >
+                  <span className={`sym-kind kind-${cand.kind}`}>
+                    {SYMBOL_KIND_SHORT[cand.kind]}
+                  </span>
+                  <span className="code-def-path input-mono">
+                    {cand.file}:{cand.line}
+                  </span>
+                  <span className={`code-def-badge is-${cand.relation}`}>{relLabel}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {touchingSteps.length > 0 && (
         <div className="code-step-links" role="group" aria-label="触及此文件的步骤">
           <span>相关步骤</span>
@@ -2475,4 +2888,4 @@ export function CodeViewer({
       )}
     </section>
   );
-}
+});

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   BookOpen,
   Brain,
@@ -141,7 +141,7 @@ function renderActionIcon(kind: StepActionKind) {
   }
 }
 
-export function GuideDock({
+export const GuideDock = memo(function GuideDock({
   graph = null,
   knownFiles,
   displayedFile = null,
@@ -1122,4 +1122,4 @@ export function GuideDock({
       />
     </div>
   );
-}
+});
