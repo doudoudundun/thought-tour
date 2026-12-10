@@ -65,14 +65,31 @@ const splashHtml = `<!doctype html>
       height: 100%;
       display: grid;
       place-items: center;
-      background: #0c1414;
+      background: transparent;
       color: #8adac3;
-      font: 500 14px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif;
+      font: 500 14px/1.6 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif;
+    }
+    .splash-pill {
+      padding: 12px 22px;
+      border-radius: 999px;
+      background: rgba(20, 28, 34, 0.56);
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+      backdrop-filter: blur(24px) saturate(180%);
+      -webkit-backdrop-filter: blur(24px) saturate(180%);
+    }
+    @media (prefers-color-scheme: light) {
+      html, body { color: #0f5f4f; }
+      .splash-pill {
+        background: rgba(255, 255, 255, 0.68);
+        border-color: rgba(255, 255, 255, 0.85);
+        box-shadow: 0 12px 32px rgba(15, 23, 42, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+      }
     }
   </style>
 </head>
 <body>
-  <div>正在启动 ThoughtTour 本地工作台…</div>
+  <div class="splash-pill">正在启动 ThoughtTour 本地工作台…</div>
 </body>
 </html>
 `;

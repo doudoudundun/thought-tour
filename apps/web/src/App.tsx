@@ -48,6 +48,12 @@ const LazyQuickJumpModal = lazyWithReload(() =>
 
 const MAX_STEPS_STORAGE_KEY = "thought-tour:actor-max-steps";
 
+declare global {
+  interface Window {
+    __THOUGHT_TOUR_SURFACE__?: string;
+  }
+}
+
 function loadActorMaxSteps(): number {
   try {
     const raw = Number(window.localStorage.getItem(MAX_STEPS_STORAGE_KEY));
@@ -62,9 +68,22 @@ export function App() {
   const embedParams = useMemo(() => {
     const params = new URLSearchParams(window.location.search);
     const isVsCodeEmbed = params.get("embed") === "vscode";
+    const surfaceParam = params.get("surface");
+    const isLiquidGlass =
+      !isVsCodeEmbed &&
+      (surfaceParam === "liquid-glass" ||
+        window.__THOUGHT_TOUR_SURFACE__ === "liquid-glass" ||
+        document.documentElement.dataset.surface === "liquid-glass");
+    const themeParam = params.get("theme");
     const initialTheme: "dark" | "light" =
-      params.get("theme") === "light" ? "light" : "dark";
-    return { isVsCodeEmbed, initialTheme };
+      themeParam === "light" || themeParam === "dark"
+        ? themeParam
+        : isLiquidGlass &&
+            typeof window.matchMedia === "function" &&
+            window.matchMedia("(prefers-color-scheme: light)").matches
+          ? "light"
+          : "dark";
+    return { isVsCodeEmbed, isLiquidGlass, initialTheme };
   }, []);
 
   const wb = useWorkbench({ isVsCodeEmbed: embedParams.isVsCodeEmbed });
@@ -183,6 +202,14 @@ export function App() {
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
+
+  useEffect(() => {
+    if (embedParams.isLiquidGlass) {
+      document.documentElement.setAttribute("data-surface", "liquid-glass");
+    } else {
+      document.documentElement.removeAttribute("data-surface");
+    }
+  }, [embedParams.isLiquidGlass]);
 
   const openChat = useCallback(
     (tab: ChatChannel) => {

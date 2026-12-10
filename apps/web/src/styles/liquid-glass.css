@@ -1,0 +1,862 @@
+/*
+ * ThoughtTour macOS Liquid Glass Visual System
+ * Scoped strictly to `:root[data-surface="liquid-glass"]:not([data-embed="vscode"])`
+ * Pairs with native macOS NSGlassEffectView (Tauri Effect::LiquidGlassRegular)
+ * while keeping Windows desktop, standard browser, and VS Code embed untouched.
+ */
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]),
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"])[data-theme="dark"] {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", Menlo, Monaco, monospace;
+
+  /* Translucent optical tokens calibrated over macOS dark Liquid Glass */
+  --bg-canvas: rgba(14, 20, 26, 0.34);
+  --bg-dot: rgba(196, 224, 232, 0.18);
+  --bg-surface: rgba(22, 30, 38, 0.44);
+  --bg-surface-solid: rgba(20, 28, 36, 0.78);
+  --bg-panel: rgba(16, 23, 30, 0.56);
+  --bg-panel-elevated: rgba(255, 255, 255, 0.085);
+  --bg-inset: rgba(10, 15, 20, 0.34);
+  --bg-hover: rgba(255, 255, 255, 0.11);
+
+  --guide-card-bg: rgba(18, 25, 32, 0.48);
+  --guide-action-bg: rgba(45, 212, 191, 0.09);
+  --guide-action-border: rgba(126, 232, 207, 0.28);
+  --guide-action-query-bg: rgba(9, 14, 19, 0.48);
+
+  --graph-node-bg: rgba(24, 34, 42, 0.74);
+  --graph-node-border: rgba(255, 255, 255, 0.22);
+  --graph-node-text: #eef6f6;
+  --graph-candidate-bg: rgba(18, 30, 34, 0.68);
+  --graph-candidate-border: rgba(126, 232, 207, 0.44);
+  --graph-edge: rgba(166, 198, 206, 0.72);
+
+  --border: rgba(255, 255, 255, 0.13);
+  --border-strong: rgba(255, 255, 255, 0.22);
+  --text: #dce8e9;
+  --text-strong: #f6fbfb;
+  --text-muted: #a8bcc2;
+  --text-dim: #7f969e;
+
+  --accent: #7ee8cf;
+  --accent-hover: #9cf2de;
+  --accent-soft: rgba(126, 232, 207, 0.17);
+  --accent-border: rgba(126, 232, 207, 0.46);
+  --accent-fg: #07221d;
+
+  /* Liquid Glass material primitives */
+  --lg-stage-veil:
+    radial-gradient(110% 58% at 50% -12%, rgba(168, 236, 224, 0.12) 0%, rgba(120, 188, 224, 0.04) 44%, transparent 76%),
+    linear-gradient(180deg, rgba(10, 15, 21, 0.18) 0%, rgba(10, 15, 21, 0.28) 100%);
+  --lg-bar-bg: linear-gradient(180deg, rgba(34, 45, 56, 0.56) 0%, rgba(20, 28, 36, 0.46) 100%);
+  --lg-pane-bg: linear-gradient(180deg, rgba(24, 33, 42, 0.58) 0%, rgba(15, 21, 28, 0.52) 100%);
+  --lg-pane-header-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.075) 0%, rgba(255, 255, 255, 0.02) 100%);
+  --lg-code-bg: rgba(13, 18, 24, 0.74);
+  --lg-popover-bg: linear-gradient(180deg, rgba(28, 38, 48, 0.80) 0%, rgba(18, 25, 33, 0.76) 100%);
+  --lg-pill-bg: rgba(255, 255, 255, 0.075);
+  --lg-pill-hover: rgba(255, 255, 255, 0.14);
+  --lg-pill-active: rgba(126, 232, 207, 0.20);
+  --lg-rim-top: rgba(255, 255, 255, 0.24);
+  --lg-rim-side: rgba(255, 255, 255, 0.14);
+  --lg-rim-bottom: rgba(255, 255, 255, 0.06);
+  --lg-rim-strong: rgba(255, 255, 255, 0.28);
+  --lg-blur-bar: blur(30px) saturate(190%);
+  --lg-blur-pane: blur(26px) saturate(180%);
+  --lg-blur-float: blur(40px) saturate(210%);
+  --lg-shadow-bar:
+    0 10px 28px -8px rgba(0, 0, 0, 0.42),
+    0 2px 6px rgba(0, 0, 0, 0.22),
+    inset 0 1px 0 var(--lg-rim-top),
+    inset 0 -1px 0 var(--lg-rim-bottom);
+  --lg-shadow-pane:
+    0 14px 36px -12px rgba(0, 0, 0, 0.44),
+    0 2px 8px rgba(0, 0, 0, 0.18),
+    inset 0 1px 0 var(--lg-rim-top),
+    inset 0 -1px 0 var(--lg-rim-bottom);
+  --lg-shadow-float:
+    0 24px 60px -12px rgba(0, 0, 0, 0.58),
+    0 6px 18px rgba(0, 0, 0, 0.28),
+    inset 0 1px 0 var(--lg-rim-strong),
+    inset 0 -1px 0 var(--lg-rim-bottom);
+  --lg-shadow-pill:
+    0 2px 8px rgba(0, 0, 0, 0.20),
+    inset 0 1px 0 rgba(255, 255, 255, 0.20);
+  --shadow-float: var(--lg-shadow-float);
+  --shadow-lg: var(--lg-shadow-float);
+  --lg-backdrop-scrim: rgba(6, 10, 15, 0.34);
+  --lg-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"])[data-theme="light"] {
+  --bg-canvas: rgba(242, 247, 252, 0.38);
+  --bg-dot: rgba(48, 86, 104, 0.18);
+  --bg-surface: rgba(255, 255, 255, 0.54);
+  --bg-surface-solid: rgba(252, 254, 255, 0.84);
+  --bg-panel: rgba(255, 255, 255, 0.60);
+  --bg-panel-elevated: rgba(255, 255, 255, 0.68);
+  --bg-inset: rgba(232, 240, 248, 0.48);
+  --bg-hover: rgba(15, 23, 42, 0.065);
+
+  --guide-card-bg: rgba(255, 255, 255, 0.56);
+  --guide-action-bg: rgba(13, 148, 136, 0.085);
+  --guide-action-border: rgba(13, 148, 136, 0.28);
+  --guide-action-query-bg: rgba(255, 255, 255, 0.78);
+
+  --graph-node-bg: rgba(255, 255, 255, 0.82);
+  --graph-node-border: rgba(15, 23, 42, 0.16);
+  --graph-node-text: #102430;
+  --graph-candidate-bg: rgba(244, 250, 250, 0.76);
+  --graph-candidate-border: rgba(13, 148, 136, 0.46);
+  --graph-edge: rgba(64, 96, 108, 0.62);
+
+  --border: rgba(15, 23, 42, 0.10);
+  --border-strong: rgba(255, 255, 255, 0.78);
+  --text: #18293a;
+  --text-strong: #091522;
+  --text-muted: #465d72;
+  --text-dim: #627789;
+
+  --accent: #0f766e;
+  --accent-hover: #0d5f59;
+  --accent-soft: rgba(15, 118, 110, 0.13);
+  --accent-border: rgba(15, 118, 110, 0.42);
+  --accent-fg: #ffffff;
+
+  --lg-stage-veil:
+    radial-gradient(110% 56% at 50% -10%, rgba(255, 255, 255, 0.42) 0%, rgba(206, 236, 248, 0.16) 46%, transparent 78%),
+    linear-gradient(180deg, rgba(242, 248, 253, 0.24) 0%, rgba(232, 241, 248, 0.34) 100%);
+  --lg-bar-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.74) 0%, rgba(246, 250, 254, 0.58) 100%);
+  --lg-pane-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.68) 0%, rgba(246, 250, 254, 0.56) 100%);
+  --lg-pane-header-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.64) 0%, rgba(255, 255, 255, 0.24) 100%);
+  --lg-code-bg: rgba(255, 255, 255, 0.78);
+  --lg-popover-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.88) 0%, rgba(247, 251, 255, 0.82) 100%);
+  --lg-pill-bg: rgba(255, 255, 255, 0.56);
+  --lg-pill-hover: rgba(255, 255, 255, 0.84);
+  --lg-pill-active: rgba(15, 118, 110, 0.14);
+  --lg-rim-top: rgba(255, 255, 255, 0.96);
+  --lg-rim-side: rgba(255, 255, 255, 0.74);
+  --lg-rim-bottom: rgba(15, 23, 42, 0.07);
+  --lg-rim-strong: rgba(255, 255, 255, 0.98);
+  --lg-blur-bar: blur(30px) saturate(200%);
+  --lg-blur-pane: blur(26px) saturate(190%);
+  --lg-blur-float: blur(42px) saturate(215%);
+  --lg-shadow-bar:
+    0 10px 26px -10px rgba(15, 23, 42, 0.14),
+    0 1px 3px rgba(15, 23, 42, 0.06),
+    inset 0 1px 0 var(--lg-rim-top),
+    inset 0 -1px 0 var(--lg-rim-bottom);
+  --lg-shadow-pane:
+    0 14px 34px -14px rgba(15, 23, 42, 0.15),
+    0 2px 6px rgba(15, 23, 42, 0.05),
+    inset 0 1px 0 var(--lg-rim-top),
+    inset 0 -1px 0 var(--lg-rim-bottom);
+  --lg-shadow-float:
+    0 24px 56px -14px rgba(15, 23, 42, 0.22),
+    0 4px 14px rgba(15, 23, 42, 0.08),
+    inset 0 1px 0 var(--lg-rim-strong),
+    inset 0 -1px 0 var(--lg-rim-bottom);
+  --lg-shadow-pill:
+    0 2px 8px rgba(15, 23, 42, 0.07),
+    inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --shadow-float: var(--lg-shadow-float);
+  --shadow-lg: var(--lg-shadow-float);
+  --lg-backdrop-scrim: rgba(15, 23, 42, 0.18);
+}
+
+/* Transparent root so macOS NSGlassEffectView shines through */
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]),
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) body,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) #root {
+  background: transparent;
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .app-stage {
+  background: var(--lg-stage-veil);
+}
+
+/* Open macOS 26 Liquid Glass Titlebar Rail with Floating Glass Islands */
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0;
+  height: 52px;
+  min-height: 52px;
+  padding: 8px 14px 8px 88px;
+  border-radius: 0;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Island 1: Project & Window Switcher Glass Capsule */
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-left {
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 36px;
+  padding: 0 4px 0 13px;
+  gap: 4px;
+  border-radius: 999px;
+  background: var(--lg-bar-bg);
+  border: 1px solid var(--lg-rim-side);
+  box-shadow: var(--lg-shadow-bar);
+  backdrop-filter: var(--lg-blur-bar);
+  -webkit-backdrop-filter: var(--lg-blur-bar);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-brand {
+  font-size: 13px;
+  font-weight: 680;
+  letter-spacing: -0.025em;
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-brand-sep {
+  opacity: 0.36;
+  margin-inline: 1px;
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .header-pill,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .repo-pill,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .windows-pill,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-intent-btn,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-quick-jump,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-changes {
+  border-radius: 999px;
+  transition:
+    background-color 180ms var(--lg-ease),
+    border-color 180ms var(--lg-ease),
+    box-shadow 180ms var(--lg-ease),
+    color 180ms var(--lg-ease),
+    transform 160ms var(--lg-ease);
+}
+
+/* Flat interactive controls inside Island 1 (no pill-inside-pill nesting) */
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .repo-pill {
+  height: 28px;
+  max-width: 168px;
+  padding: 0 8px;
+  background: transparent;
+  border: 1px solid transparent;
+  box-shadow: none;
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .repo-pill:hover,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .repo-pill[aria-expanded="true"] {
+  background: var(--lg-pill-hover);
+  border-color: var(--lg-rim-side);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .windows-pill-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 2px;
+  padding-left: 5px;
+  border-left: 1px solid var(--border);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .windows-pill,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .windows-pill-wrap .btn-icon {
+  min-width: 28px;
+  height: 28px;
+  padding: 0 6px;
+  background: transparent;
+  border: 1px solid transparent;
+  box-shadow: none;
+  border-radius: 999px;
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .windows-pill:hover,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .windows-pill.active,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .windows-pill-wrap .btn-icon:hover {
+  background: var(--lg-pill-hover);
+  border-color: var(--lg-rim-side);
+}
+
+/* Island 2: Center Hero Command / Composer Capsule */
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .task-pill {
+  flex: 1 1 280px;
+  min-width: 220px;
+  max-width: 540px;
+  width: auto;
+  margin-inline: auto;
+  height: 36px;
+  padding: 0 4px 0 5px;
+  gap: 8px;
+  border-radius: 999px;
+  background: var(--lg-bar-bg);
+  border: 1px solid var(--lg-rim-side);
+  box-shadow: var(--lg-shadow-bar);
+  backdrop-filter: var(--lg-blur-bar);
+  -webkit-backdrop-filter: var(--lg-blur-bar);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"])[data-theme="light"] .task-pill {
+  background: var(--lg-bar-bg);
+  box-shadow: var(--lg-shadow-bar);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .task-pill:focus-within {
+  border-color: var(--accent-border);
+  box-shadow:
+    0 0 0 3px var(--accent-soft),
+    var(--lg-shadow-bar);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .prompt-target-switch {
+  height: 26px;
+  border-radius: 999px;
+  padding: 2px;
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .prompt-target-switch button {
+  border-radius: 999px;
+  padding: 2px 9px;
+  transition: background-color 180ms var(--lg-ease), color 180ms var(--lg-ease), box-shadow 180ms var(--lg-ease);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .prompt-target-switch button.active {
+  background: var(--lg-pill-active);
+  color: var(--accent);
+  box-shadow: inset 0 1px 0 var(--lg-rim-top);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .task-submit-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+}
+
+/* Island 3: Context Pills + Unified Utility Toolbar Capsule */
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-actions {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-context-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-quick-jump,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-changes,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-intent-btn {
+  height: 34px;
+  padding: 0 11px;
+  gap: 6px;
+  background: var(--lg-bar-bg);
+  border: 1px solid var(--lg-rim-side);
+  box-shadow: var(--lg-shadow-bar);
+  backdrop-filter: var(--lg-blur-bar);
+  -webkit-backdrop-filter: var(--lg-blur-bar);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-changes {
+  border-color: var(--accent-border);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-quick-jump:hover,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-changes:hover,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-intent-btn:hover {
+  background: var(--lg-pill-hover);
+  border-color: var(--lg-rim-strong);
+  transform: translateY(-0.5px);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-intent-btn.active {
+  background: var(--lg-pill-active);
+  border-color: var(--accent-border);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-quick-jump-kbd {
+  border-radius: 999px;
+  padding: 2px 6px;
+  font-size: 10.5px;
+  background: var(--bg-inset);
+  border-color: var(--border);
+  color: var(--text-muted);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-utility-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 36px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--lg-bar-bg);
+  border: 1px solid var(--lg-rim-side);
+  box-shadow: var(--lg-shadow-bar);
+  backdrop-filter: var(--lg-blur-bar);
+  -webkit-backdrop-filter: var(--lg-blur-bar);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-utility-group .btn-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  background: transparent;
+  border: 1px solid transparent;
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-utility-group .btn-icon:hover,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-utility-group .btn-icon.active {
+  background: var(--lg-pill-hover);
+  border-color: var(--lg-rim-side);
+}
+
+@media (max-width: 1180px) {
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-quick-jump {
+    width: 34px;
+    padding: 0;
+    justify-content: center;
+  }
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-quick-jump-kbd {
+    display: none;
+  }
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .repo-pill {
+    max-width: 124px;
+  }
+}
+
+@media (max-width: 1040px) {
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-brand,
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-brand-sep {
+    display: none;
+  }
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-left {
+    padding-left: 4px;
+  }
+}
+
+/* Floating Dock Workspace Panes */
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .workbench-dock-host {
+  padding: 4px 12px 12px;
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .dock-pane {
+  border-radius: 18px;
+  background: var(--lg-pane-bg);
+  border: 1px solid var(--lg-rim-side);
+  box-shadow: var(--lg-shadow-pane);
+  backdrop-filter: var(--lg-blur-pane);
+  -webkit-backdrop-filter: var(--lg-blur-pane);
+  transition:
+    border-color 180ms var(--lg-ease),
+    box-shadow 180ms var(--lg-ease),
+    opacity 160ms var(--lg-ease);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .dock-pane-bar {
+  height: 34px;
+  padding: 0 8px 0 12px;
+  background: var(--lg-pane-header-bg);
+  border-bottom: 1px solid var(--border);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .dock-tab {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  transition:
+    background-color 180ms var(--lg-ease),
+    border-color 180ms var(--lg-ease),
+    color 180ms var(--lg-ease),
+    box-shadow 180ms var(--lg-ease);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .dock-tab.is-active {
+  background: var(--lg-pill-hover);
+  border-color: var(--lg-rim-side);
+  box-shadow: inset 0 1px 0 var(--lg-rim-top);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .dock-bar-btn,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .dock-tab-close {
+  border-radius: 999px;
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .dock-splitter::after {
+  border-radius: 999px;
+  background: var(--lg-rim-side);
+  box-shadow: 0 0 8px rgba(0, 0, 0, 0.14);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .dock-splitter:is(:hover, :focus-visible, :active)::after {
+  background: var(--accent);
+  box-shadow: 0 0 12px var(--accent-border);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .dock-drop-preview {
+  border-radius: 14px;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .dock-drag-ghost {
+  border-radius: 999px;
+  background: var(--lg-popover-bg);
+  border-color: var(--accent-border);
+  box-shadow: var(--lg-shadow-float);
+  backdrop-filter: var(--lg-blur-float);
+  -webkit-backdrop-filter: var(--lg-blur-float);
+}
+
+/* Tactile Glass Primitives (Buttons, Inputs, Cards, Chips) */
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .btn {
+  border-radius: 999px;
+  background: var(--lg-pill-bg);
+  border: 1px solid var(--lg-rim-side);
+  box-shadow: var(--lg-shadow-pill);
+  transition:
+    background-color 180ms var(--lg-ease),
+    border-color 180ms var(--lg-ease),
+    box-shadow 180ms var(--lg-ease),
+    transform 150ms var(--lg-ease),
+    opacity 150ms var(--lg-ease);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .btn:hover:not(:disabled) {
+  background: var(--lg-pill-hover);
+  border-color: var(--lg-rim-strong);
+  transform: translateY(-0.5px);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .btn:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .btn-primary {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 92%, #ffffff 8%) 0%, var(--accent) 100%);
+  border-color: color-mix(in srgb, var(--accent) 72%, #ffffff 28%);
+  color: var(--accent-fg);
+  box-shadow:
+    0 6px 18px -6px color-mix(in srgb, var(--accent) 55%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.44);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .btn-primary:hover:not(:disabled) {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent-hover) 94%, #ffffff 6%) 0%, var(--accent-hover) 100%);
+  border-color: color-mix(in srgb, var(--accent-hover) 68%, #ffffff 32%);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .btn-ghost:hover:not(:disabled) {
+  background: var(--lg-pill-bg);
+  border-color: var(--border);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .btn-icon {
+  transition:
+    color 160ms var(--lg-ease),
+    background-color 160ms var(--lg-ease),
+    border-color 160ms var(--lg-ease),
+    transform 150ms var(--lg-ease);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .btn-icon:hover:not(:disabled) {
+  background: var(--lg-pill-hover);
+  border-color: var(--lg-rim-side);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .btn-icon.active {
+  background: var(--lg-pill-active);
+  border-color: var(--accent-border);
+  box-shadow: inset 0 1px 0 var(--lg-rim-top);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .input,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .select {
+  border-radius: 12px;
+  background: var(--bg-inset);
+  border: 1px solid var(--lg-rim-side);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .input:focus,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .select:focus {
+  border-color: var(--accent-border);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .info-card,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .fold-card {
+  border-radius: 14px;
+  background: var(--lg-pill-bg);
+  border: 1px solid var(--border);
+  box-shadow: inset 0 1px 0 var(--lg-rim-bottom);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .file-chip,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .starter-chip,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .layout-pane-chip,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .layout-custom-chip {
+  border-radius: 999px;
+  background: var(--lg-pill-bg);
+  border-color: var(--lg-rim-side);
+  box-shadow: inset 0 1px 0 var(--lg-rim-bottom);
+}
+
+/* Pane Surfaces: Code Viewer, Tool Panel, Exploration Graph, Guide, Chat */
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .code-viewer {
+  background: var(--lg-code-bg);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .tool-result-panel,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .pane-header {
+  background: transparent;
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .pane-header,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .exploration-toolbar,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .chat-subbar {
+  background: var(--lg-pane-header-bg);
+  border-bottom: 1px solid var(--border);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .exploration-canvas {
+  background: transparent;
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .exploration-stage {
+  background:
+    radial-gradient(circle, var(--bg-dot) 1px, transparent 1px) center / 20px 20px,
+    transparent;
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .exploration-empty {
+  background: radial-gradient(ellipse at center, var(--bg-canvas), transparent 72%);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .exploration-origin {
+  border-style: solid;
+  border-color: var(--lg-rim-strong);
+  background: radial-gradient(circle at 32% 28%, var(--accent-soft), var(--lg-pill-bg));
+  box-shadow:
+    0 10px 28px -8px color-mix(in srgb, var(--accent) 34%, transparent),
+    inset 0 1px 0 var(--lg-rim-top);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .exploration-scope-toggle,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .chat-tabs {
+  border-radius: 999px;
+  padding: 2px;
+  background: var(--bg-inset);
+  border: 1px solid var(--lg-rim-side);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .exploration-scope-toggle button,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .chat-tab-btn,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .exploration-toolbar-btn {
+  border-radius: 999px;
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .exploration-scope-toggle button.active,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .chat-tab-btn.active {
+  background: var(--lg-pill-active);
+  box-shadow: inset 0 1px 0 var(--lg-rim-top);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .guide-dock-wrap {
+  background: transparent;
+  border-bottom: 1px solid var(--border);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .guide-scroll-fade {
+  background: linear-gradient(to bottom, transparent, var(--bg-panel));
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .guide-step-badge {
+  border-radius: 999px;
+  padding: 2px 9px;
+  box-shadow: inset 0 1px 0 var(--lg-rim-top);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .chat-scroll {
+  background: transparent;
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .chat-jump-bottom-btn {
+  background: var(--lg-popover-bg);
+  border-color: var(--accent-border);
+  box-shadow: var(--lg-shadow-float);
+  backdrop-filter: var(--lg-blur-float);
+  -webkit-backdrop-filter: var(--lg-blur-float);
+}
+
+/* Floating Glass Sheets, Drawers, Popovers, Dialogs & Command Palette */
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .drawer-backdrop,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .fork-modal-backdrop,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .quick-jump-backdrop,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .changes-overview-modal::backdrop {
+  background: var(--lg-backdrop-scrim);
+  backdrop-filter: blur(10px) saturate(140%);
+  -webkit-backdrop-filter: blur(10px) saturate(140%);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .drawer-panel {
+  margin: 12px;
+  height: calc(100% - 24px);
+  border-radius: 22px;
+  border: 1px solid var(--lg-rim-strong);
+  background: var(--lg-popover-bg);
+  box-shadow: var(--lg-shadow-float);
+  backdrop-filter: var(--lg-blur-float);
+  -webkit-backdrop-filter: var(--lg-blur-float);
+  overflow: hidden;
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .drawer-header,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .fork-modal-head,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .code-def-popover-head {
+  background: var(--lg-pane-header-bg);
+  border-bottom: 1px solid var(--border);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .repo-popover,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .windows-popover,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .layout-popover,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .guide-popover,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .file-picker-popover,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .code-def-popover,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .fork-modal-panel,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .changes-overview-modal,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .quick-jump-dialog {
+  border-radius: 20px;
+  border: 1px solid var(--lg-rim-strong);
+  background: var(--lg-popover-bg);
+  box-shadow: var(--lg-shadow-float);
+  backdrop-filter: var(--lg-blur-float);
+  -webkit-backdrop-filter: var(--lg-blur-float);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .quick-jump-input-row,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .quick-jump-tabs {
+  background: var(--lg-pane-header-bg);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .quick-jump-item,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .window-row,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .layout-preset-btn,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .code-def-item {
+  border-radius: 12px;
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .seg-option.active {
+  background: var(--lg-pill-hover);
+  border-color: var(--lg-rim-strong);
+  box-shadow: inset 0 1px 0 var(--lg-rim-top);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .error-toast,
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .info-toast {
+  border-radius: 999px;
+  padding: 8px 16px;
+  background: var(--lg-popover-bg);
+  box-shadow: var(--lg-shadow-float);
+  backdrop-filter: var(--lg-blur-float);
+  -webkit-backdrop-filter: var(--lg-blur-float);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .icon-tooltip {
+  border-radius: 12px;
+  background: var(--lg-popover-bg);
+  border-color: var(--lg-rim-strong);
+  box-shadow: var(--lg-shadow-float);
+  backdrop-filter: var(--lg-blur-float);
+  -webkit-backdrop-filter: var(--lg-blur-float);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .icon-tooltip::before {
+  background: var(--bg-surface-solid);
+  border-color: var(--lg-rim-strong);
+}
+
+/* Delicate translucent macOS scrollbars */
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) ::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.22);
+  border-radius: 999px;
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"]) ::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.36);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"])[data-theme="light"] ::-webkit-scrollbar-thumb {
+  background: rgba(15, 23, 42, 0.18);
+}
+
+:root[data-surface="liquid-glass"]:not([data-embed="vscode"])[data-theme="light"] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(15, 23, 42, 0.32);
+}
+
+/* Accessibility: Reduced Transparency & Reduced Motion */
+@media (prefers-reduced-transparency: reduce) {
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) {
+    --bg-canvas: #11161b;
+    --bg-surface: #182026;
+    --bg-surface-solid: #1d262d;
+    --bg-panel: #161d23;
+    --lg-bar-bg: #182026;
+    --lg-pane-bg: #161d23;
+    --lg-code-bg: #141a20;
+    --lg-popover-bg: #1d262d;
+    --lg-blur-bar: none;
+    --lg-blur-pane: none;
+    --lg-blur-float: none;
+  }
+
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"])[data-theme="light"] {
+    --bg-canvas: #edf2f6;
+    --bg-surface: #f7fafc;
+    --bg-surface-solid: #ffffff;
+    --bg-panel: #ffffff;
+    --lg-bar-bg: #f7fafc;
+    --lg-pane-bg: #ffffff;
+    --lg-code-bg: #ffffff;
+    --lg-popover-bg: #ffffff;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .header-pill,
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .repo-pill,
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .windows-pill,
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-intent-btn,
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-quick-jump,
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-changes,
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .btn,
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .btn-icon,
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .dock-pane,
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .dock-tab {
+    transition: none;
+  }
+
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .repo-pill:hover,
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .windows-pill:hover,
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-intent-btn:hover,
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-quick-jump:hover,
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .topbar-changes:hover,
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .btn:hover:not(:disabled),
+  :root[data-surface="liquid-glass"]:not([data-embed="vscode"]) .btn:active:not(:disabled) {
+    transform: none;
+  }
+}

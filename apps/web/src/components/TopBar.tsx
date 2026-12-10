@@ -299,6 +299,10 @@ export const TopBar = memo(function TopBar({
   const isActiveSessionRunning =
     runningTask || session?.status === "running";
 
+  const isMacPlatform =
+    typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+  const quickJumpShortcut = isMacPlatform ? "⌘K" : "Ctrl+K";
+
   const handleTaskSubmit = (e: FormEvent) => {
     e.preventDefault();
     const trimmed = taskInput.trim();
@@ -314,7 +318,10 @@ export const TopBar = memo(function TopBar({
   };
 
   return (
-    <header className={`topbar${isVsCodeEmbed ? " is-embed" : ""}`}>
+    <header
+      className={`topbar${isVsCodeEmbed ? " is-embed" : ""}`}
+      data-tauri-drag-region="deep"
+    >
       <div className="topbar-left" ref={repoWrapRef}>
         {!isVsCodeEmbed && (
           <>
@@ -338,7 +345,7 @@ export const TopBar = memo(function TopBar({
           </button>
 
           {repoOpen && (
-            <div className="repo-popover" role="dialog" aria-label="切换本地代码库">
+            <div className="repo-popover" role="dialog" aria-label="切换本地代码库" data-tauri-drag-region="false">
               {(onPickRepo || onOpenFolderBrowser) && (
                 <div className="repo-popover-actions">
                   {onPickRepo && (
@@ -459,7 +466,7 @@ export const TopBar = memo(function TopBar({
             </button>
 
             {windowsOpen && (
-              <div className="windows-popover" role="dialog" aria-label="已打开的项目窗口">
+              <div className="windows-popover" role="dialog" aria-label="已打开的项目窗口" data-tauri-drag-region="false">
                 <div className="windows-popover-head">
                   <span>项目窗口 ({Math.max(1, windows.length)})</span>
                   <button
@@ -571,7 +578,7 @@ export const TopBar = memo(function TopBar({
         )}
       </div>
 
-      <form className="header-pill task-pill" onSubmit={handleTaskSubmit}>
+      <form className="header-pill task-pill" onSubmit={handleTaskSubmit} data-tauri-drag-region="false">
         <div className="prompt-target-switch" role="group" aria-label="输入目标模型">
           <button
             type="button"
@@ -636,18 +643,19 @@ export const TopBar = memo(function TopBar({
       </form>
 
       <div className="topbar-actions">
+        <div className="topbar-context-group" data-tauri-drag-region="false">
         {onOpenQuickJump && (graph || session) && (
           <button
             type="button"
             className="topbar-quick-jump has-tooltip"
             aria-haspopup="dialog"
-            aria-label="全局快速跳转 (Ctrl+K)"
+            aria-label={`全局快速跳转 (${quickJumpShortcut})`}
             onClick={onOpenQuickJump}
           >
             <Search size={13} />
-            <kbd className="topbar-quick-jump-kbd">Ctrl+K</kbd>
+            <kbd className="topbar-quick-jump-kbd">{quickJumpShortcut}</kbd>
             <IconTooltip
-              title="快速跳转 (Ctrl+K)"
+              title={`快速跳转 (${quickJumpShortcut})`}
               desc="一键搜索本会话的步骤、文件、符号与钉选笔记"
               align="center"
             />
@@ -733,6 +741,8 @@ export const TopBar = memo(function TopBar({
             </button>
           );
         })()}
+        </div>
+        <div className="topbar-utility-group" data-tauri-drag-region="false">
         <button
           type="button"
           className={`btn-icon chat-toggle-btn has-tooltip${chatOpen ? " active" : ""}`}
@@ -767,7 +777,7 @@ export const TopBar = memo(function TopBar({
               />
             </button>
             {layoutOpen && (
-              <div className="layout-popover" role="dialog" aria-label="模块化工作台布局设置">
+              <div className="layout-popover" role="dialog" aria-label="模块化工作台布局设置" data-tauri-drag-region="false">
                 <div className="layout-popover-head">
                   <span>模块化布局</span>
                   <div className="layout-popover-head-actions">
@@ -970,6 +980,7 @@ export const TopBar = memo(function TopBar({
             />
           </button>
         )}
+        </div>
       </div>
     </header>
   );

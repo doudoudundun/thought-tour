@@ -3,7 +3,13 @@ mod server;
 
 use std::sync::{Arc, Mutex};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
-use tauri::webview::{Color, NewWindowResponse};
+#[cfg(not(target_os = "macos"))]
+use tauri::webview::Color;
+use tauri::webview::NewWindowResponse;
+#[cfg(target_os = "macos")]
+use tauri::window::{Effect, EffectState, EffectsBuilder};
+#[cfg(target_os = "macos")]
+use tauri::{LogicalPosition, TitleBarStyle};
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
@@ -53,7 +59,6 @@ fn open_or_focus_window(
         .inner_size(1440.0, 900.0)
         .min_inner_size(960.0, 640.0)
         .visible(visible)
-        .background_color(Color(12, 20, 20, 255))
         .on_navigation(move |url| {
             if is_allowed_local_navigation(url, &nav_origin) {
                 return true;
@@ -78,6 +83,30 @@ fn open_or_focus_window(
             }
             NewWindowResponse::Deny
         });
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder.background_color(Color(12, 20, 20, 255));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .transparent(true)
+            .title_bar_style(TitleBarStyle::Overlay)
+            .traffic_light_position(LogicalPosition::new(18.0, 31.0))
+            .hidden_title(true)
+            .effects(
+                EffectsBuilder::new()
+                    .effects([Effect::LiquidGlassRegular, Effect::UnderWindowBackground])
+                    .state(EffectState::FollowsWindowActiveState)
+                    .interactive(true)
+                    .build(),
+            )
+            .initialization_script(
+                "(function(){window.__THOUGHT_TOUR_SURFACE__='liquid-glass';if(document.documentElement){document.documentElement.setAttribute('data-surface','liquid-glass');}else{document.addEventListener('DOMContentLoaded',function(){document.documentElement&&document.documentElement.setAttribute('data-surface','liquid-glass');},{once:true});}})();",
+            );
+    }
 
     if label == "main" {
         builder = builder.center();
