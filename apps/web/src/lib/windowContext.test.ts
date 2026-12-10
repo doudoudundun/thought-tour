@@ -29,10 +29,16 @@ describe("windowContext helpers", () => {
     );
   });
 
-  it("focuses an already-open popup window instead of switching tabs, and falls back to switching in-place when closed or navigated away", () => {
+  it("switches in-place reliably even when an opener or popup handle exists, and reactivates named tabs via openBrowserWindow", () => {
     const fakePopup = {
       closed: false,
       name: "thought-tour-win:w-beta",
+      location: { href: "http://127.0.0.1:4318/?win=w-beta" },
+      focus: vi.fn()
+    } as unknown as Window;
+    const fakeOpener = {
+      closed: false,
+      name: "thought-tour-win:default",
       focus: vi.fn()
     } as unknown as Window;
 
@@ -48,25 +54,37 @@ describe("windowContext helpers", () => {
     setActiveWindowId("default", { syncUrl: false });
     expect(getActiveWindowId()).toBe("default");
 
+    // First popout opens the target URL with a named window handle.
     expect(openBrowserWindow("w-beta")).toBe(true);
     expect(openSpy).toHaveBeenCalledWith("/?win=w-beta", "thought-tour-win:w-beta");
 
-    const switchInPlace = vi.fn();
-    expect(focusOrSwitchToWindow("w-beta", switchInPlace)).toBe("focused-popup");
-    expect(fakePopup.focus).toHaveBeenCalledTimes(2);
-    expect(switchInPlace).not.toHaveBeenCalled();
-
-    // If that popup later switched in-place to a different window, do NOT focus the wrong window.
-    (fakePopup as { name: string }).name = "thought-tour-win:w-gamma";
-    expect(focusOrSwitchToWindow("w-beta", switchInPlace)).toBe("switched-in-place");
-    expect(switchInPlace).toHaveBeenCalledWith("w-beta");
-
-    // Re-track a fresh popup and verify closed fallback.
-    switchInPlace.mockClear();
-    (fakePopup as { name: string }).name = "thought-tour-win:w-beta";
+    // Second popout reactivates the existing named tab via window.open("", targetName) without reloading.
     expect(openBrowserWindow("w-beta")).toBe(true);
-    (fakePopup as { closed: boolean }).closed = true;
+    expect(openSpy).toHaveBeenLastCalledWith("", "thought-tour-win:w-beta");
+    expect(fakePopup.focus).toHaveBeenCalledTimes(2);
+
+    // focusOrSwitchToWindow always switches in-place instead of trusting silent-no-op cross-tab .focus().
+    const switchInPlace = vi.fn();
     expect(focusOrSwitchToWindow("w-beta", switchInPlace)).toBe("switched-in-place");
     expect(switchInPlace).toHaveBeenCalledWith("w-beta");
+
+    // Switching from a child tab back to its opener also switches in-place reliably.
+    switchInPlace.mockClear();
+    vi.stubGlobal("window", {
+      location: new URL("http://127.0.0.1:4318/?win=w-beta"),
+      history: { state: null, replaceState: vi.fn() },
+      open: openSpy,
+      name: "thought-tour-win:w-beta",
+      opener: fakeOpener
+    });
+    setActiveWindowId("w-beta", { syncUrl: false });
+    expect(focusOrSwitchToWindow("default", switchInPlace)).toBe("switched-in-place");
+    expect(switchInPlace).toHaveBeenCalledWith("default");
+    expect(fakeOpener.focus).not.toHaveBeenCalled();
+
+    // Switching to the currently active window is a no-op returning "already-here".
+    switchInPlace.mockClear();
+    expect(focusOrSwitchToWindow("w-beta", switchInPlace)).toBe("already-here");
+    expect(switchInPlace).not.toHaveBeenCalled();
   });
 });

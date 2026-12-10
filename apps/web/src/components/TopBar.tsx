@@ -509,10 +509,14 @@ export const TopBar = memo(function TopBar({
                           onClick={() => {
                             setWindowsOpen(false);
                             if (isCurrent) return;
-                            if (onFocusWindow) onFocusWindow(item.id);
-                            else onSwitchWindow?.(item.id);
+                            if (onSwitchWindow) onSwitchWindow(item.id);
+                            else onFocusWindow?.(item.id);
                           }}
-                          title={item.repoRoot || title}
+                          title={
+                            isCurrent
+                              ? item.repoRoot || title
+                              : `点击在当前标签切换到「${title}」${item.repoRoot ? `（${item.repoRoot}）` : ""}`
+                          }
                         >
                           <span
                             className={`window-row-dot${isLive ? " is-live" : isCurrent ? " is-current" : ""}`}
@@ -559,7 +563,7 @@ export const TopBar = memo(function TopBar({
                   })}
                 </div>
                 <div className="windows-popover-foot">
-                  每个窗口独立维护仓库与导览状态；同一历史会话不会在两个窗口重复打开。
+                  点击项目行可在当前标签直接切换；点击右侧 ↗ 可在独立浏览器窗口打开。同一历史会话不会在两个服务端窗口重复加载。
                 </div>
               </div>
             )}

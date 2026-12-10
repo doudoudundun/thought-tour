@@ -127,11 +127,23 @@ export function openBrowserWindow(windowId: string): boolean {
   if (typeof window === "undefined") return false;
   const normalized = normalizeClientWindowId(windowId);
   const targetName = `${WINDOW_NAME_PREFIX}${normalized}`;
+  const url = buildWindowUrl(normalized);
   const existing = openedPopups.get(normalized);
   if (existing && !existing.closed) {
     try {
       if (existing.name === targetName) {
-        existing.focus();
+        // Calling window.open("", targetName) inside a user gesture is honored by
+        // Chromium/Firefox for activating an existing named tab, unlike bare .focus().
+        const reactivated = window.open("", targetName) ?? existing;
+        try {
+          if (reactivated.location?.href === "about:blank") {
+            reactivated.location.href = url;
+          }
+        } catch {
+          // Ignore cross-origin location read errors.
+        }
+        reactivated.focus();
+        openedPopups.set(normalized, reactivated);
         postFocusBroadcast(normalized);
         return true;
       }
@@ -140,7 +152,6 @@ export function openBrowserWindow(windowId: string): boolean {
       openedPopups.delete(normalized);
     }
   }
-  const url = buildWindowUrl(normalized);
   const popup = window.open(url, targetName);
   if (!popup) return false;
   openedPopups.set(normalized, popup);
@@ -160,42 +171,25 @@ export function focusOrSwitchToWindow(
   const normalized = normalizeClientWindowId(targetWindowId);
   if (normalized === activeWindowId) return "already-here";
 
-  // 1. If we spawned that window as a popup and it still displays that exact windowId, bring it straight to front.
+  // Clean up any stale popup handle whose tab closed or navigated to another windowId.
   const targetName = `${WINDOW_NAME_PREFIX}${normalized}`;
   const popup = openedPopups.get(normalized);
   if (popup) {
-    if (!popup.closed) {
-      try {
-        if (popup.name === targetName) {
-          popup.focus();
-          postFocusBroadcast(normalized, noticeMessage);
-          return "focused-popup";
-        }
+    try {
+      if (popup.closed || popup.name !== targetName) {
         openedPopups.delete(normalized);
-      } catch {
-        // Fall through to opener or in-place switch.
       }
-    } else {
+    } catch {
       openedPopups.delete(normalized);
     }
   }
 
-  // 2. If our opener window currently displays that exact windowId, focus the opener directly.
-  if (typeof window !== "undefined" && window.opener) {
-    try {
-      const opener = window.opener as Window;
-      if (!opener.closed && opener.name === `${WINDOW_NAME_PREFIX}${normalized}`) {
-        opener.focus();
-        postFocusBroadcast(normalized, noticeMessage);
-        return "focused-popup";
-      }
-    } catch {
-      // Ignore cross-origin opener access errors.
-    }
-  }
-
-  // 3. Otherwise switch this tab directly into the existing server window so the user always lands inside it.
+  // Modern browsers (Chrome/Edge/Safari/Firefox) silently ignore cross-tab
+  // `window.opener.focus()` and `popup.focus()` calls to prevent focus hijacking,
+  // with no error thrown. Always switch the active tab in-place so the user
+  // immediately lands inside the target server window rather than getting stuck.
   switchInPlace(normalized);
+  postFocusBroadcast(normalized, noticeMessage);
   return "switched-in-place";
 }
 
