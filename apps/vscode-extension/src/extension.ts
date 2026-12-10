@@ -11,15 +11,18 @@ import {
   readBoundedTextFile,
   resolveSafeAttachmentPath
 } from "./attachment-utils";
+import { TourCodeLensProvider } from "./code-lens";
 import { EditorSyncController, repositoryRelative } from "./editor-sync";
 import { LocalServer, localEndpoint, wsUrlWithWindow } from "./local-server";
-import { GuideWebviewProvider } from "./sidebar-webview";
+import { cleanStepTitle, GuideWebviewProvider } from "./sidebar-webview";
+import { DIFF_URI_SCHEME, StepDiffController } from "./step-diff";
 import {
   WorkbenchPanel,
   type AskSelection,
   type AttachFilesMessage,
   type CaptureLeftRequest,
   type HoverTarget,
+  type OpenDiffRequest,
   type OpenFile,
   type PickAttachmentsRequest,
   type WorkbenchInboundMessage
@@ -58,7 +61,11 @@ export function activate(context: vscode.ExtensionContext): void {
     if (editor?.document.uri.scheme === "file") {
       lastLeftEditor = editor;
       lastLeftUri = editor.document.uri;
+      void editorSync.refreshVisibleEditors();
     }
+  });
+  const visibleEditorsTracker = vscode.window.onDidChangeVisibleTextEditors(() => {
+    void editorSync.refreshVisibleEditors();
   });
   const tabTracker = vscode.window.tabGroups.onDidChangeTabs(() => {
     updateTrackedLeftTab();
@@ -85,8 +92,23 @@ export function activate(context: vscode.ExtensionContext): void {
   const editorSync = new EditorSyncController({
     isDisposed: () => disposed,
     isWorkbenchOpen: () => workbench.isOpen,
+    getSession: () => clientState.session,
     getSessionRoot: () => clientState.session?.repoRoot,
     getCurrentRoot: currentRoot
+  });
+
+  const codeLensProvider = new TourCodeLensProvider({
+    getSession: () => clientState.session,
+    getRoot: currentRoot
+  });
+
+  const stepDiffController = new StepDiffController({
+    isDisposed: () => disposed,
+    isWorkbenchOpen: () => workbench.isOpen,
+    getSession: () => clientState.session,
+    getSessionRoot: () => clientState.session?.repoRoot,
+    getCurrentRoot: currentRoot,
+    resolveWorkspacePath: (root, relPath) => editorSync.resolveWorkspacePath(root, relPath)
   });
 
   workbench = new WorkbenchPanel(
@@ -104,6 +126,9 @@ export function activate(context: vscode.ExtensionContext): void {
     },
     (request: PickAttachmentsRequest) => {
       void handlePickAttachments(request);
+    },
+    (request: OpenDiffRequest) => {
+      void stepDiffController.openStepDiff(request.stepIndex, request.relPath);
     }
   );
 
@@ -151,10 +176,39 @@ export function activate(context: vscode.ExtensionContext): void {
       statusBar.command = "thoughtTour.connect";
     }
     provider.render(wsClient.isConnected, session, workbench.isOpen);
+    codeLensProvider.refresh();
     if (shouldRevealEditor && step) {
       editorSync.revealStep(step);
     }
+    void editorSync.refreshVisibleEditors();
   };
+
+  async function selectStepCommand(stepIndex?: number): Promise<void> {
+    const session = clientState.session;
+    if (!session || session.steps.length === 0) {
+      void vscode.window.showInformationMessage("ThoughtTour 当前没有可跳转的会话步骤。");
+      return;
+    }
+    if (typeof stepIndex === "number" && Number.isSafeInteger(stepIndex)) {
+      const clamped = Math.max(0, Math.min(session.steps.length - 1, stepIndex));
+      wsClient.send({ type: "nav.select", stepIndex: clamped });
+      return;
+    }
+    const picked = await vscode.window.showQuickPick(
+      session.steps.map((item) => ({
+        label: `#${item.index + 1} ${cleanStepTitle(item)}`,
+        description: item.primaryFile
+          ? `${item.primaryFile}${item.focusRange ? `:L${item.focusRange.startLine}` : ""}`
+          : item.toolSummary,
+        detail: item.narrator.why,
+        stepIndex: item.index
+      })),
+      { placeHolder: `选择要跳转的步骤（当前 #${session.activeStepIndex + 1}/${session.steps.length}）` }
+    );
+    if (picked) {
+      wsClient.send({ type: "nav.select", stepIndex: picked.stepIndex });
+    }
+  }
 
   provider = new GuideWebviewProvider((msg) => {
     const session = clientState.session;
@@ -171,12 +225,15 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     } else if (msg.type === "connect") wsClient.connect(currentWsUrl(), true);
     else if (msg.type === "openFile") editorSync.revealStep(getActiveStep());
-    else if (msg.type === "inspectFile" && msg.file) void editorSync.revealFile(msg.file, msg.line);
-    else if (msg.type === "openTerm") {
+    else if (msg.type === "openDiff") {
+      void stepDiffController.openStepDiff(msg.index, msg.file);
+    } else if (msg.type === "inspectFile" && msg.file) {
+      void editorSync.revealFile(msg.file, msg.line, msg.endLine);
+    } else if (msg.type === "openTerm") {
       const step = getActiveStep();
       if (step?.primaryFile) {
         const line = msg.line ?? step.focusRange?.startLine;
-        const endLine = msg.line ?? step.focusRange?.endLine;
+        const endLine = msg.endLine ?? msg.line ?? step.focusRange?.endLine;
         void editorSync.revealFile(step.primaryFile, line, endLine, undefined, msg.term);
       }
     } else if (msg.type === "openWorkbench") void showWorkbench();
@@ -518,15 +575,22 @@ export function activate(context: vscode.ExtensionContext): void {
     localServer.dispose();
     workbench.dispose();
     editorSync.dispose();
+    codeLensProvider.dispose();
+    stepDiffController.dispose();
   };
   deactivateExtension = shutdown;
 
   context.subscriptions.push(
     output,
     editorSync,
+    codeLensProvider,
+    stepDiffController,
     statusBar,
     activeEditorTracker,
+    visibleEditorsTracker,
     tabTracker,
+    vscode.languages.registerCodeLensProvider({ scheme: "file" }, codeLensProvider),
+    vscode.workspace.registerTextDocumentContentProvider(DIFF_URI_SCHEME, stepDiffController),
     vscode.window.registerWebviewViewProvider("thoughtTour.guideView", provider, {
       webviewOptions: { retainContextWhenHidden: true }
     }),
@@ -548,6 +612,12 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     vscode.commands.registerCommand("thoughtTour.nextStep", () => wsClient.send({ type: "nav.next" })),
     vscode.commands.registerCommand("thoughtTour.prevStep", () => wsClient.send({ type: "nav.prev" })),
+    vscode.commands.registerCommand("thoughtTour.selectStep", (stepIndex?: number) =>
+      selectStepCommand(stepIndex)
+    ),
+    vscode.commands.registerCommand("thoughtTour.openStepDiff", (stepIndex?: number, relPath?: string) =>
+      stepDiffController.openStepDiff(stepIndex, relPath)
+    ),
     vscode.commands.registerCommand("thoughtTour.toggleLiveFollow", () =>
       wsClient.send({ type: "nav.liveFollow", liveFollow: !(clientState.session?.liveFollow ?? true) })
     ),

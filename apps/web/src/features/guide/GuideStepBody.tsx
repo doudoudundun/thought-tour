@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { AlertTriangle, ArrowRight } from "lucide-react";
+import { AlertTriangle, ArrowRight, FileDiff } from "lucide-react";
 import type { StepActionKind, TourSession, TourStep } from "@thought-tour/shared";
 import { ChatMarkdownBody } from "../../components/ChatMarkdownBody.js";
 import { VerificationBadge, VerificationLocations } from "../../components/CommandVerification.js";
@@ -64,6 +64,7 @@ export interface GuideStepBodyProps {
   onSelect: (index: number) => void;
   onPauseAutoPlay: () => void;
   onInspectFile: (relPath: string, line?: number) => void;
+  onOpenNativeDiff?: (stepIndex?: number, relPath?: string) => void;
   onPinTarget?: (target: CodeHoverTarget) => void;
   onUnpinNote?: (noteId: string) => void;
   onOpenContextPopover: () => void;
@@ -109,6 +110,7 @@ export function GuideStepBody({
   onSelect,
   onPauseAutoPlay,
   onInspectFile,
+  onOpenNativeDiff,
   onPinTarget,
   onUnpinNote,
   onOpenContextPopover
@@ -205,6 +207,22 @@ export function GuideStepBody({
                   {action.symbolLabel}
                 </span>
               )}
+              {isVsCodeEmbed && onOpenNativeDiff && hasStepDiff && (
+                <button
+                  type="button"
+                  className="guide-native-diff-btn"
+                  onClick={() =>
+                    onOpenNativeDiff(
+                      activeStep.index,
+                      activeStep.primaryFile ?? activeStep.editDiff?.files[0]?.filePath
+                    )
+                  }
+                  title="在左侧 VS Code 编辑器打开本步原生左右 Diff 对比视图"
+                >
+                  <FileDiff size={12} />
+                  <span>原生 Diff</span>
+                </button>
+              )}
             </div>
           ) : action.queryText ? (
             <div className="guide-action-query-wrap">
@@ -238,9 +256,22 @@ export function GuideStepBody({
               )}
             </div>
           ) : action.commandText ? (
-            <code className="guide-action-command" title={action.commandText}>
-              $ {action.commandText}
-            </code>
+            <div className="guide-action-target-row">
+              <code className="guide-action-command" title={action.commandText}>
+                $ {action.commandText}
+              </code>
+              {isVsCodeEmbed && onOpenNativeDiff && hasStepDiff && (
+                <button
+                  type="button"
+                  className="guide-native-diff-btn"
+                  onClick={() => onOpenNativeDiff(activeStep.index)}
+                  title="在左侧 VS Code 编辑器打开本步原生左右 Diff 对比视图"
+                >
+                  <FileDiff size={12} />
+                  <span>原生 Diff</span>
+                </button>
+              )}
+            </div>
           ) : action.targetLabel ? (
             <div className="guide-action-target-row">
               <span className="guide-action-target" title={action.targetLabel}>
@@ -253,6 +284,22 @@ export function GuideStepBody({
                 <span className="guide-action-symbol input-mono" title={action.symbolLabel}>
                   {action.symbolLabel}
                 </span>
+              )}
+              {isVsCodeEmbed && onOpenNativeDiff && hasStepDiff && (
+                <button
+                  type="button"
+                  className="guide-native-diff-btn"
+                  onClick={() =>
+                    onOpenNativeDiff(
+                      activeStep.index,
+                      activeStep.primaryFile ?? activeStep.editDiff?.files[0]?.filePath
+                    )
+                  }
+                  title="在左侧 VS Code 编辑器打开本步原生左右 Diff 对比视图"
+                >
+                  <FileDiff size={12} />
+                  <span>原生 Diff</span>
+                </button>
               )}
             </div>
           ) : null}

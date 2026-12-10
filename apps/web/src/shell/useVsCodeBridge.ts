@@ -199,6 +199,18 @@ export function useVsCodeBridge({
     [isVsCodeEmbed]
   );
 
+  const openCodeDiff = useCallback(
+    (stepIndex?: number, relPath?: string): boolean => {
+      if (!isVsCodeEmbed || !window.parent || window.parent === window) return false;
+      window.parent.postMessage(
+        { type: "thought-tour:open-diff", stepIndex, relPath },
+        "*"
+      );
+      return true;
+    },
+    [isVsCodeEmbed]
+  );
+
   const requestVsCodePickAttachments = useCallback(
     (target: "narrator" | "actor", kind: "image" | "file" | "any" = "any"): boolean => {
       if (!isVsCodeEmbed || !window.parent || window.parent === window) return false;
@@ -208,5 +220,5 @@ export function useVsCodeBridge({
     [isVsCodeEmbed]
   );
 
-  return { focusCodeLocation, requestVsCodeLeftContext, requestVsCodePickAttachments };
+  return { focusCodeLocation, openCodeDiff, requestVsCodeLeftContext, requestVsCodePickAttachments };
 }

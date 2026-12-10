@@ -11,7 +11,17 @@ import {
   readBoundedTextFile,
   resolveSafeAttachmentPath
 } from "../src/attachment-utils.js";
-import { extractStepTermLinks, findTermMatchesInLines, safeRelativePath } from "../src/highlight.js";
+import {
+  buildCodeLensSpecs,
+  collectSameFileStepRanges,
+  extractExplanationLineRef,
+  extractStepBridgeBookmarks,
+  extractStepTermLinks,
+  findTermMatchesInLines,
+  safeRelativePath
+} from "../src/highlight.js";
+import { buildSidebarRenderState } from "../src/sidebar-state.js";
+import { buildStepDiffPair, pickStepFileDiff, stepHasNativeDiff } from "../src/step-diff-logic.js";
 import { reduceSessionEvent, type SessionClientState } from "../src/ws-client.js";
 
 const extensionRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -331,5 +341,278 @@ describe("VS Code companion helpers", () => {
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }
+  });
+
+  it("extracts bridge bookmarks, same-file step ranges, and CodeLens specs while skipping glob and cross-turn steps", () => {
+    const step0 = makeStep({
+      id: "s0",
+      index: 0,
+      turnIndex: 1,
+      primaryFile: "traceperf/cli.py",
+      focusRange: { startLine: 90, endLine: 110, symbolName: "cmd_skill" },
+      toolOutputPreview: [
+        "93: def cmd_skill(args):",
+        "94:     from traceperf.orchestrator import Orchestrator",
+        "95:     return Orchestrator(args).run()"
+      ].join("\n"),
+      narrator: {
+        source: "llm",
+        status: "ready",
+        title: "查看 CLI 入口",
+        why: "定位入口函数",
+        whatFound: "引入 Orchestrator",
+        nextStepUsage: "L94 引入 Orchestrator，下一步进入 orchestrator.py"
+      }
+    });
+    const step1 = makeStep({
+      id: "s1",
+      index: 1,
+      turnIndex: 1,
+      primaryFile: "traceperf/orchestrator.py",
+      focusRange: { startLine: 119, endLine: 180, symbolName: "Orchestrator" },
+      toolArgs: { symbol: "Orchestrator" },
+      narrator: {
+        source: "llm",
+        status: "ready",
+        title: "精读编排核心",
+        why: "查看 Orchestrator 实现",
+        whatFound: "初始化并执行"
+      }
+    });
+    const step2SameFile = makeStep({
+      id: "s2",
+      index: 2,
+      turnIndex: 1,
+      primaryFile: "traceperf/cli.py",
+      focusRange: { startLine: 210, endLine: 245, symbolName: "main" },
+      narrator: {
+        source: "llm",
+        status: "ready",
+        title: "查看 main 参数解析",
+        why: "核对命令行参数",
+        whatFound: "分发到 cmd_skill"
+      }
+    });
+    const step3Glob = makeStep({
+      id: "s3",
+      index: 3,
+      turnIndex: 1,
+      actionKind: "glob",
+      primaryFile: "traceperf/cli.py",
+      focusRange: { startLine: 1, endLine: 20 }
+    });
+    const step4Turn2 = makeStep({
+      id: "s4",
+      index: 4,
+      turnIndex: 2,
+      turnPrompt: "继续排查报告导出",
+      primaryFile: "traceperf/report.py",
+      focusRange: { startLine: 10, endLine: 40, symbolName: "write_reports" }
+    });
+
+    const session: TourSession = {
+      id: "sess-lens",
+      title: "Lens Demo",
+      task: "Trace CLI",
+      repoRoot: "/repo",
+      sourceKind: "agent-replay",
+      status: "stopped",
+      steps: [step0, step1, step2SameFile, step3Glob, step4Turn2],
+      activeStepIndex: 0,
+      liveFollow: false,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-10T00:00:00.000Z"
+    };
+
+    const bookmarks = extractStepBridgeBookmarks(session, step0, "traceperf/cli.py");
+    expect(bookmarks.length).toBeGreaterThanOrEqual(1);
+    expect(bookmarks[0]).toMatchObject({
+      line: 94,
+      nextStepIndex: 1
+    });
+
+    // Cross-turn step must not generate a bridge bookmark into turn 2
+    const crossTurnSession: TourSession = {
+      ...session,
+      steps: [step0, { ...step1, turnIndex: 2 }]
+    };
+    expect(extractStepBridgeBookmarks(crossTurnSession, step0, "traceperf/cli.py")).toEqual([]);
+
+    // Same-file ranges must exclude active step (0) and glob step (3), keeping step 2
+    const others = collectSameFileStepRanges(session, "traceperf/cli.py", 0);
+    expect(others).toHaveLength(1);
+    expect(others[0]).toMatchObject({ stepIndex: 2, startLine: 210, endLine: 245 });
+
+    // CodeLens specs combine active step, bridge bookmark, and other same-file step
+    const lenses = buildCodeLensSpecs(session, "traceperf/cli.py");
+    expect(lenses.some((l) => l.line1 === 90 && l.command === "thoughtTour.openWorkbench")).toBe(true);
+    expect(
+      lenses.some(
+        (l) => l.line1 === 94 && l.command === "thoughtTour.selectStep" && l.arguments?.[0] === 1
+      )
+    ).toBe(true);
+    expect(
+      lenses.some(
+        (l) => l.line1 === 210 && l.command === "thoughtTour.selectStep" && l.arguments?.[0] === 2
+      )
+    ).toBe(true);
+  });
+
+  it("reconstructs full-file and hunk-fallback native diff pairs for edit steps", () => {
+    const editStep = makeStep({
+      id: "s-edit",
+      index: 3,
+      phase: "edit",
+      actionKind: "edit",
+      primaryFile: "src/math.ts",
+      focusRange: { startLine: 2, endLine: 4 },
+      editDiff: {
+        totalAdditions: 1,
+        totalDeletions: 1,
+        files: [
+          {
+            filePath: "src/math.ts",
+            changeKind: "modify",
+            additions: 1,
+            deletions: 1,
+            hunks: [
+              {
+                oldStart: 1,
+                oldLines: 3,
+                newStart: 1,
+                newLines: 3,
+                lines: [
+                  { kind: "context", text: "export function add(a: number, b: number) {", oldLine: 1, newLine: 1 },
+                  { kind: "del", text: "  return a - b;", oldLine: 2 },
+                  { kind: "add", text: "  return a + b;", newLine: 2 },
+                  { kind: "context", text: "}", oldLine: 3, newLine: 3 }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    });
+
+    expect(stepHasNativeDiff(editStep, "src/math.ts")).toBe(true);
+    const fileDiff = pickStepFileDiff(editStep, "src/math.ts");
+    expect(fileDiff).toBeDefined();
+
+    const currentDisk = [
+      "export function add(a: number, b: number) {",
+      "  return a + b;",
+      "}",
+      "export const VERSION = 2;"
+    ].join("\n");
+    const fullPair = buildStepDiffPair(fileDiff!, currentDisk);
+    expect(fullPair.mode).toBe("full-file");
+    expect(fullPair.before).toContain("return a - b;");
+    expect(fullPair.before).toContain("export const VERSION = 2;");
+    expect(fullPair.after).toBe(currentDisk);
+    expect(fullPair.firstChangedLine).toBe(2);
+
+    // When disk diverged, falls back cleanly to hunk-scoped diff
+    const fallbackPair = buildStepDiffPair(fileDiff!, "completely unrelated content");
+    expect(fallbackPair.mode).toBe("hunks");
+    expect(fallbackPair.before).toContain("return a - b;");
+    expect(fallbackPair.after).toContain("return a + b;");
+
+    // Legacy edit step without structured editDiff falls back to toolArgs
+    const legacyStep = makeStep({
+      id: "s-legacy",
+      index: 4,
+      actionKind: "edit",
+      primaryFile: "src/app.ts",
+      toolArgs: { old_string: "const flag = false;", new_string: "const flag = true;" }
+    });
+    expect(stepHasNativeDiff(legacyStep)).toBe(true);
+    const legacyDiff = pickStepFileDiff(legacyStep)!;
+    const legacyPair = buildStepDiffPair(legacyDiff, "const x = 1;\nconst flag = true;\nexport { x };");
+    expect(legacyPair.mode).toBe("full-file");
+    expect(legacyPair.before).toBe("const x = 1;\nconst flag = false;\nexport { x };");
+  });
+
+  it("handles step.narration_partial streaming patches, deduplicates step.active, and builds rich sidebar state", () => {
+    const step0 = makeStep({
+      id: "s0",
+      index: 0,
+      turnIndex: 1,
+      primaryFile: "src/app.ts",
+      focusRange: { startLine: 10, endLine: 40 },
+      pinnedNotes: [
+        { id: "n1", question: "为什么这里加锁？", content: "防止并发刷新冲突", createdAt: "2026-12-10T00:00:00Z" }
+      ],
+      commandVerification: {
+        status: "failed",
+        kind: "test",
+        command: "pnpm test",
+        summary: "1 项断言失败",
+        failureLocations: [{ file: "src/app.test.ts", line: 42, message: "expected true" }]
+      },
+      narrator: {
+        source: "llm",
+        status: "pending",
+        title: "初版标题",
+        why: "排查入口",
+        whatFound: "初版发现",
+        codeExplanation: ["L12-28 (`initApp` 初始化)：读取配置并注册事件监听"]
+      }
+    });
+    const session: TourSession = {
+      id: "sess-side",
+      title: "Sidebar Demo",
+      task: "Check sidebar",
+      repoRoot: "/repo",
+      sourceKind: "agent-replay",
+      status: "running",
+      steps: [step0],
+      activeStepIndex: 0,
+      liveFollow: true,
+      createdAt: "2026-12-10T00:00:00Z",
+      updatedAt: "2026-12-10T00:00:00Z"
+    };
+
+    const partial = reduceSessionEvent(
+      { session },
+      {
+        type: "step.narration_partial",
+        stepIndex: 0,
+        patch: {
+          title: "流式更新标题",
+          codeExplanation: ["L12-28 (`initApp` 初始化)：读取配置并挂载总线", "L30-40：启动守护监听"]
+        }
+      }
+    );
+    expect(partial.shouldRevealEditor).toBe(false);
+    expect(partial.state.session?.steps[0].narrator.title).toBe("流式更新标题");
+    expect(partial.state.session?.steps[0].narrator.codeExplanation).toHaveLength(2);
+
+    // Duplicate step.active echo should not trigger redundant editor reveal
+    const echo = reduceSessionEvent(partial.state, {
+      type: "step.active",
+      activeStepIndex: 0,
+      liveFollow: true
+    });
+    expect(echo.shouldRevealEditor).toBe(false);
+
+    // Line ref parser extracts line range and identifier term from codeExplanation
+    expect(extractExplanationLineRef("L12-28 (`initApp` 初始化)：读取配置")).toEqual({
+      line: 12,
+      endLine: 28,
+      term: "initApp"
+    });
+
+    const renderState = buildSidebarRenderState(true, partial.state.session, false, "detail");
+    expect(renderState.detail?.narrationStatus).toBe("pending");
+    expect(renderState.detail?.codeExplanation).toEqual([
+      { text: "L12-28 (`initApp` 初始化)：读取配置并挂载总线", line: 12, endLine: 28, term: "initApp" },
+      { text: "L30-40：启动守护监听", line: 30, endLine: 40 }
+    ]);
+    expect(renderState.detail?.pinnedNotes).toHaveLength(1);
+    expect(renderState.detail?.verification?.status).toBe("failed");
+    expect(renderState.detail?.verification?.locations[0]).toMatchObject({
+      file: "src/app.test.ts",
+      line: 42
+    });
   });
 });

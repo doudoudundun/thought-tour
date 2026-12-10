@@ -99,6 +99,28 @@ export function reduceSessionEvent(state: SessionClientState, evt: ServerWsEvent
         },
         shouldRevealEditor: false
       };
+    case "step.narration_partial":
+      if (!session) return { state, shouldRevealEditor: false };
+      return {
+        state: {
+          ...state,
+          session: {
+            ...session,
+            steps: session.steps.map((s, idx) =>
+              idx === evt.stepIndex
+                ? {
+                    ...s,
+                    narrator: {
+                      ...s.narrator,
+                      ...evt.patch
+                    }
+                  }
+                : s
+            )
+          }
+        },
+        shouldRevealEditor: false
+      };
     case "step.notes":
       if (!session) return { state, shouldRevealEditor: false };
       return {
@@ -129,6 +151,9 @@ export function reduceSessionEvent(state: SessionClientState, evt: ServerWsEvent
       };
     case "step.active":
       if (!session) return { state, shouldRevealEditor: false };
+      if (session.activeStepIndex === evt.activeStepIndex && session.liveFollow === evt.liveFollow) {
+        return { state, shouldRevealEditor: false };
+      }
       return {
         state: {
           ...state,
@@ -138,7 +163,7 @@ export function reduceSessionEvent(state: SessionClientState, evt: ServerWsEvent
             liveFollow: evt.liveFollow
           }
         },
-        shouldRevealEditor: true
+        shouldRevealEditor: session.activeStepIndex !== evt.activeStepIndex
       };
     case "session.status":
       if (!session) return { state, shouldRevealEditor: false };

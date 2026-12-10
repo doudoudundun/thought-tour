@@ -392,6 +392,180 @@ export function buildSidebarShellHtml(initialState: unknown): string {
   }
   .term-chip:hover { border-color: var(--tt-accent); }
   .term-line { opacity: 0.8; font-variant-numeric: tabular-nums; }
+  .bridge-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    border: 1px solid color-mix(in srgb, var(--tt-warn) 50%, transparent);
+    background: color-mix(in srgb, var(--tt-warn) 12%, transparent);
+    color: var(--tt-warn);
+    font-family: var(--vscode-editor-font-family);
+    font-size: 11px;
+  }
+  .bridge-chip:hover { border-color: var(--tt-warn); }
+  .status-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-bottom: 5px;
+  }
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    border: 1px solid var(--vscode-panel-border);
+    color: var(--vscode-descriptionForeground);
+    background: color-mix(in srgb, var(--vscode-foreground) 6%, transparent);
+  }
+  .status-pill.is-pending {
+    color: var(--tt-warn);
+    border-color: color-mix(in srgb, var(--tt-warn) 46%, transparent);
+  }
+  .status-pill.is-turn {
+    color: var(--tt-accent);
+    border-color: var(--tt-accent-border);
+  }
+  .turn-divider {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 7px 0 3px;
+    padding: 3px 6px;
+    border-radius: 4px;
+    border-left: 2px solid var(--tt-accent);
+    background: var(--tt-accent-muted);
+    font-size: 10.5px;
+    color: var(--vscode-foreground);
+  }
+  .turn-divider-label {
+    flex: none;
+    font-weight: 700;
+    color: var(--tt-accent);
+  }
+  .turn-divider-prompt {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--vscode-descriptionForeground);
+  }
+  .file-action-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    margin-top: 6px;
+  }
+  .file-action-row .file-link-btn {
+    margin-top: 0;
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .diff-open-btn {
+    flex: none;
+    padding: 4px 8px;
+    border: 1px solid var(--tt-accent-border);
+    background: var(--tt-accent-muted);
+    color: var(--tt-accent);
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .diff-open-btn:hover { border-color: var(--tt-accent); }
+  .diff-file-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 4px;
+  }
+  .diff-file-btn {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    width: 100%;
+    padding: 3px 7px;
+    border: 1px solid var(--vscode-panel-border);
+    background: var(--vscode-editor-background);
+    font-family: var(--vscode-editor-font-family);
+    font-size: 11px;
+    text-align: left;
+  }
+  .diff-file-btn:hover { border-color: var(--tt-accent); }
+  .diff-file-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .diff-stat-add { color: var(--tt-ok); font-variant-numeric: tabular-nums; }
+  .diff-stat-del { color: var(--vscode-charts-red, #f87171); font-variant-numeric: tabular-nums; margin-left: 4px; }
+  .explain-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 4px;
+  }
+  .explain-item,
+  .explain-item-btn {
+    display: block;
+    width: 100%;
+    text-align: left;
+    padding: 4px 7px;
+    border-radius: 4px;
+    border: 1px solid transparent;
+    background: color-mix(in srgb, var(--vscode-foreground) 4%, transparent);
+    font-size: 11.5px;
+    line-height: 1.46;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .explain-item-btn {
+    border-color: color-mix(in srgb, var(--vscode-panel-border) 75%, transparent);
+  }
+  .explain-item-btn:hover {
+    border-color: var(--tt-accent);
+    background: var(--tt-accent-muted);
+  }
+  .callout.verify-pass { border-left-color: var(--tt-ok); }
+  .callout.verify-fail { border-left-color: var(--vscode-charts-red, #f87171); }
+  .callout.notes { border-left-color: var(--vscode-charts-blue, #60a5fa); }
+  .note-item + .note-item {
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--vscode-panel-border);
+  }
+  .note-q {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--vscode-descriptionForeground);
+    margin-bottom: 2px;
+  }
+  .subagent-item {
+    padding: 4px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--vscode-panel-border);
+    background: var(--vscode-editor-background);
+    font-size: 11px;
+  }
+  .subagent-item + .subagent-item { margin-top: 4px; }
+  .subagent-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-weight: 600;
+  }
+  .subagent-meta {
+    color: var(--vscode-descriptionForeground);
+    font-size: 10.5px;
+  }
   .raw-details summary {
     cursor: pointer;
     font-size: 11px;
@@ -546,10 +720,13 @@ export function buildSidebarShellHtml(initialState: unknown): string {
 
   function renderStepRow(item, activeIndex) {
     const cls = item.index === activeIndex ? "active" : item.index < activeIndex ? "visited" : "";
-    const pivotHtml = item.isPivot ? '<span class="pivot-mark">转折</span>' : "";
+    const tags = [];
+    if (item.hasDiff) tags.push('<span class="diff-stat-add">Diff</span>');
+    if (item.isPivot) tags.push('<span class="pivot-mark">转折</span>');
+    const tagStr = tags.join(" · ");
     const combinedMeta = item.meta
-      ? esc(item.meta) + (item.isPivot ? " · " + pivotHtml : "")
-      : pivotHtml;
+      ? esc(item.meta) + (tagStr ? " · " + tagStr : "")
+      : tagStr;
     return '<button type="button" class="step-item ' + cls + '" data-action="selectStep" data-index="' + item.index + '" title="' + esc(item.title) + '">' +
       '<span class="step-num">#' + (item.index + 1) + '</span>' +
       '<span class="step-main">' +
@@ -557,6 +734,29 @@ export function buildSidebarShellHtml(initialState: unknown): string {
         (combinedMeta ? '<span class="step-meta" title="' + esc(item.metaTitle) + '">' + combinedMeta + '</span>' : '') +
       '</span>' +
     '</button>';
+  }
+
+  function renderStepsWithTurnDividers(items, activeIndex, allSteps) {
+    const parts = [];
+    let lastTurn = null;
+    for (const item of items) {
+      const prevStep = item.index > 0 ? allSteps[item.index - 1] : null;
+      const isNewTurn =
+        typeof item.turnIndex === "number" &&
+        item.turnIndex > 1 &&
+        ((prevStep && prevStep.turnIndex !== item.turnIndex) || (lastTurn !== null && lastTurn !== item.turnIndex));
+      if (isNewTurn) {
+        parts.push(
+          '<div class="turn-divider" role="note">' +
+            '<span class="turn-divider-label">第 ' + item.turnIndex + ' 轮</span>' +
+            (item.turnPrompt ? '<span class="turn-divider-prompt" title="' + esc(item.turnPrompt) + '">' + esc(item.turnPrompt) + '</span>' : '') +
+          '</div>'
+        );
+      }
+      if (typeof item.turnIndex === "number") lastTurn = item.turnIndex;
+      parts.push(renderStepRow(item, activeIndex));
+    }
+    return parts.join("");
   }
 
   function renderOutlineHtml(state) {
@@ -573,9 +773,9 @@ export function buildSidebarShellHtml(initialState: unknown): string {
     };
 
     if (!state.phases.length) {
-      const rows = state.steps.filter(matchStep).map((item) => renderStepRow(item, state.activeIndex));
-      return rows.length
-        ? '<div class="step-list" role="list" aria-label="探索步骤目录">' + rows.join("") + '</div>'
+      const filtered = state.steps.filter(matchStep);
+      return filtered.length
+        ? '<div class="step-list" role="list" aria-label="探索步骤目录">' + renderStepsWithTurnDividers(filtered, state.activeIndex, state.steps) + '</div>'
         : '<div class="empty">没有匹配当前筛选条件的步骤。</div>';
     }
 
@@ -597,7 +797,7 @@ export function buildSidebarShellHtml(initialState: unknown): string {
             '<span class="phase-name">' + glyph + " 阶段 " + (pIdx + 1) + " · " + esc(phase.title) + '</span>' +
             '<span class="phase-range">' + esc(editPrefix + rangeStr) + '</span>' +
           '</button>' +
-          (isOpen ? slice.map((item) => renderStepRow(item, state.activeIndex)).join("") : "") +
+          (isOpen ? renderStepsWithTurnDividers(slice, state.activeIndex, state.steps) : "") +
         '</div>'
       );
     }
@@ -611,6 +811,81 @@ export function buildSidebarShellHtml(initialState: unknown): string {
     if (!d) {
       return '<div class="empty">连接工作台或在右侧导入 DSH / Claude Code / Codex / Gemini 日志后，这里会实时同步思维解说、契约关联与代码词级高亮。</div>';
     }
+    const pills = [];
+    if (d.narrationStatus === "pending") {
+      pills.push('<span class="status-pill is-pending">精讲生成中…</span>');
+    }
+    if (typeof d.turnIndex === "number" && d.turnIndex > 1) {
+      pills.push('<span class="status-pill is-turn" title="' + esc(d.turnPrompt || "") + '">第 ' + d.turnIndex + ' 轮对话</span>');
+    }
+    if (d.readingOrderRole === "clustered-continuation") {
+      pills.push('<span class="status-pill">同文件续读</span>');
+    } else if (d.readingOrderRole === "deferred-parallel") {
+      pills.push('<span class="status-pill">顺延并行</span>');
+    }
+
+    const fileActionHtml = (d.fileRangeText || d.hasNativeDiff)
+      ? '<div class="file-action-row">' +
+          (d.fileRangeText ? '<button type="button" class="file-link-btn" data-action="openFile" title="' + esc(d.fileRangeText) + '">' + esc(d.fileRangeText) + '</button>' : '') +
+          (d.hasNativeDiff ? '<button type="button" class="diff-open-btn" data-action="openDiff" data-index="' + d.stepIndex + '" title="在左侧 VS Code 编辑器打开原生左右 Diff 对比">原生 Diff</button>' : '') +
+        '</div>'
+      : "";
+
+    const diffFilesHtml = d.diffFiles && d.diffFiles.length
+      ? '<div class="section"><div class="section-label">本步改动文件（点击打开原生 Diff）</div><div class="diff-file-list">' +
+          d.diffFiles.map((f) =>
+            '<button type="button" class="diff-file-btn" data-action="openDiff" data-index="' + d.stepIndex + '" data-file="' + esc(f.filePath) + '" title="' + esc(f.filePath) + '">' +
+              '<span class="diff-file-name">' + esc(f.fileBase) + '</span>' +
+              '<span><span class="diff-stat-add">+' + f.additions + '</span><span class="diff-stat-del">-' + f.deletions + '</span></span>' +
+            '</button>'
+          ).join("") +
+        '</div></div>'
+      : "";
+
+    const verifyHtml = d.verification
+      ? '<div class="callout ' + (d.verification.status === "passed" ? "verify-pass" : "verify-fail") + '">' +
+          '<div class="callout-label">' + (d.verification.status === "passed" ? "命令验证通过" : "命令验证失败") + '</div>' +
+          '<div class="body">' + esc(d.verification.summary) + '</div>' +
+          (d.verification.locations.length
+            ? '<div class="term-row">' + d.verification.locations.map((loc) =>
+                '<button type="button" class="term-chip" data-action="inspectFile" data-file="' + esc(loc.file) + '"' + (loc.line ? ' data-line="' + loc.line + '"' : '') + ' title="' + esc(loc.message || loc.file) + '">' +
+                  esc(loc.fileBase) + (loc.line ? '<span class="term-line">L' + loc.line + '</span>' : '') +
+                '</button>'
+              ).join("") + '</div>'
+            : '') +
+        '</div>'
+      : "";
+
+    const explainHtml = d.codeExplanation && d.codeExplanation.length
+      ? '<div class="section"><div class="section-label">' + (d.hasNativeDiff ? "改动释义" : "代码释义") + '（点击带行号条目可定位）</div><div class="explain-list">' +
+          d.codeExplanation.map((item) => {
+            if (item.line) {
+              const endAttr = item.endLine ? ' data-end-line="' + item.endLine + '"' : "";
+              const termAttr = item.term ? ' data-term="' + esc(item.term) + '"' : "";
+              return '<button type="button" class="explain-item-btn" data-action="openTerm" data-line="' + item.line + '"' + endAttr + termAttr + '>' + esc(item.text) + '</button>';
+            }
+            return '<div class="explain-item">' + esc(item.text) + '</div>';
+          }).join("") +
+        '</div></div>'
+      : "";
+
+    const subagentsHtml = d.subagents && d.subagents.length
+      ? '<div class="section"><div class="section-label">委派子任务</div>' +
+          d.subagents.map((sub) =>
+            '<div class="subagent-item">' +
+              '<div class="subagent-head"><span>' + esc(sub.label) + '</span><span class="subagent-meta">' + esc(sub.status) + (sub.stepCount ? ' · ' + sub.stepCount + '步' : '') + '</span></div>' +
+              (sub.summary ? '<div class="body">' + esc(sub.summary) + '</div>' : '') +
+            '</div>'
+          ).join("") +
+        '</div>'
+      : "";
+
+    const bridgeHtml = d.bridgeBookmarks && d.bridgeBookmarks.length
+      ? '<div class="term-row">' + d.bridgeBookmarks.map((bm) =>
+          '<button type="button" class="bridge-chip" data-action="selectStep" data-index="' + bm.nextStepIndex + '" title="L' + bm.line + '：' + esc(bm.snippet) + '">→ #' + (bm.nextStepIndex + 1) + ' ' + esc(bm.nextLabel) + '<span class="term-line">L' + bm.line + '</span></button>'
+        ).join("") + '</div>'
+      : "";
+
     const termsHtml = d.termLinks.length
       ? '<div class="term-row">' + d.termLinks.map((link) => {
           const lineAttr = link.line ? ' data-line="' + link.line + '"' : "";
@@ -618,17 +893,41 @@ export function buildSidebarShellHtml(initialState: unknown): string {
           return '<button type="button" class="term-chip" data-action="openTerm" data-term="' + esc(link.label) + '"' + lineAttr + '>' + esc(link.label) + lineLabel + '</button>';
         }).join("") + '</div>'
       : "";
+
+    const notesHtml = d.pinnedNotes && d.pinnedNotes.length
+      ? '<div class="callout notes"><div class="callout-label">钉选笔记（' + d.pinnedNotes.length + '）</div>' +
+          d.pinnedNotes.map((note) =>
+            '<div class="note-item">' +
+              (note.question ? '<div class="note-q">问：' + esc(note.question) + '</div>' : '') +
+              '<div class="body">' + esc(note.content) + '</div>' +
+            '</div>'
+          ).join("") +
+        '</div>'
+      : "";
+
     return '<div class="detail-sections">' +
       '<div class="section">' +
+        (pills.length ? '<div class="status-pills">' + pills.join("") + '</div>' : '') +
         '<div class="section-label">' + (d.phaseTitle ? "阶段 · " + esc(d.phaseTitle) + " · " : "") + "为什么这样探索 · " + esc(d.toolSummary) + '</div>' +
         '<div class="detail-title">' + esc(d.title) + '</div>' +
         '<div class="body">' + esc(d.why) + '</div>' +
-        (d.fileRangeText ? '<button type="button" class="file-link-btn" data-action="openFile" title="' + esc(d.fileRangeText) + '">' + esc(d.fileRangeText) + '</button>' : '') +
+        fileActionHtml +
       '</div>' +
+      verifyHtml +
+      diffFilesHtml +
       (d.discardedHypothesis ? '<div class="callout pitfall"><div class="callout-label">排除 / 转向思路</div><div class="body">' + esc(d.discardedHypothesis) + '</div></div>' : '') +
       (d.focusHint ? '<div class="callout hint"><div class="callout-label">重点关注</div><div class="body">' + esc(d.focusHint) + '</div></div>' : '') +
       '<div class="section"><div class="section-label">这一步得到了什么</div><div class="body">' + esc(d.whatFound) + '</div></div>' +
-      ((d.nextStepUsage || d.termLinks.length) ? '<div class="callout contract"><div class="callout-label">下一步契约与引用</div>' + (d.nextStepUsage ? '<div class="body">' + esc(d.nextStepUsage) + '</div>' : '') + termsHtml + '</div>' : '') +
+      explainHtml +
+      subagentsHtml +
+      ((d.nextStepUsage || d.termLinks.length || (d.bridgeBookmarks && d.bridgeBookmarks.length))
+        ? '<div class="callout contract"><div class="callout-label">下一步契约与跳转书签</div>' +
+            (d.nextStepUsage ? '<div class="body">' + esc(d.nextStepUsage) + '</div>' : '') +
+            bridgeHtml +
+            termsHtml +
+          '</div>'
+        : '') +
+      notesHtml +
       (d.pitfalls.length ? '<div class="callout pitfall"><div class="callout-label">需要注意的坑</div><ul>' + d.pitfalls.map((p) => '<li>' + esc(p) + '</li>').join("") + '</ul></div>' : '') +
       (d.rawReasoning ? '<details class="section raw-details"><summary>原始开放思维链（' + d.rawReasoning.length + ' 字符）</summary><pre>' + esc(d.rawReasoning) + '</pre></details>' : '') +
     '</div>';
@@ -816,11 +1115,12 @@ export function buildSidebarShellHtml(initialState: unknown): string {
     const type = target.dataset.action;
     if (!type) return;
     const line = target.dataset.line ? Number(target.dataset.line) : undefined;
+    const endLine = target.dataset.endLine ? Number(target.dataset.endLine) : undefined;
     const term = target.dataset.term || undefined;
     const file = target.dataset.file || undefined;
     const index = target.dataset.index !== undefined ? Number(target.dataset.index) : undefined;
     const tab = target.dataset.tab === "outline" || target.dataset.tab === "detail" ? target.dataset.tab : undefined;
-    vscode.postMessage({ type, line, term, file, index, tab });
+    vscode.postMessage({ type, line, endLine, term, file, index, tab });
   });
 
   document.getElementById("step-search")?.addEventListener("input", (event) => {

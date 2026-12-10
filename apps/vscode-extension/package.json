@@ -55,6 +55,14 @@
         "title": "ThoughtTour: 上一步 (Previous Step)"
       },
       {
+        "command": "thoughtTour.selectStep",
+        "title": "ThoughtTour: 跳转到指定步骤 (Jump to Step)"
+      },
+      {
+        "command": "thoughtTour.openStepDiff",
+        "title": "ThoughtTour: 查看当前步骤原生 Diff (Open Step Diff)"
+      },
+      {
         "command": "thoughtTour.toggleLiveFollow",
         "title": "ThoughtTour: 切换 Live 跟随"
       }

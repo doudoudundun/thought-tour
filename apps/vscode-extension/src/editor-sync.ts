@@ -1,8 +1,13 @@
 import { realpath } from "node:fs/promises";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import type { TourStep } from "@thought-tour/shared";
-import { findTermMatchesInLines, safeRelativePath } from "./highlight";
+import type { TourSession, TourStep } from "@thought-tour/shared";
+import {
+  collectSameFileStepRanges,
+  extractStepBridgeBookmarks,
+  findTermMatchesInLines,
+  safeRelativePath
+} from "./highlight";
 import { cleanStepTitle } from "./sidebar-webview";
 import type { HoverTarget, OpenFile } from "./workbench";
 
@@ -22,53 +27,240 @@ function documentLines(doc: vscode.TextDocument): string[] {
 export interface EditorSyncHost {
   isDisposed(): boolean;
   isWorkbenchOpen(): boolean;
+  getSession(): TourSession | null;
   getSessionRoot(): string | undefined;
   getCurrentRoot(): string | undefined;
 }
 
 /**
- * Synchronizes active ThoughtTour steps and interactive symbol hover previews
- * to native VS Code editor selections, decorations, and inline CodeLens-like hints.
+ * Synchronizes active ThoughtTour steps, bridge bookmarks, same-file step ranges,
+ * Overview Ruler markers, and interactive symbol hover previews to native VS Code editors.
  */
 export class EditorSyncController implements vscode.Disposable {
   private decoratedEditor: vscode.TextEditor | undefined;
   private hoverEditor: vscode.TextEditor | undefined;
+  private readonly sessionMarkedEditors = new Set<vscode.TextEditor>();
   private revealVersion = 0;
   private hoverVersion = 0;
+  private visibleRefreshVersion = 0;
 
   private readonly focusBoxDecoration = vscode.window.createTextEditorDecorationType({
     isWholeLine: true,
     borderWidth: "0 0 0 3px",
     borderStyle: "solid",
-    dark: { backgroundColor: "rgba(138, 218, 195, 0.11)", borderColor: "#8adac3" },
-    light: { backgroundColor: "rgba(20, 123, 102, 0.10)", borderColor: "#147b66" }
+    overviewRulerLane: vscode.OverviewRulerLane.Center,
+    dark: {
+      backgroundColor: "rgba(138, 218, 195, 0.11)",
+      borderColor: "#8adac3",
+      overviewRulerColor: "rgba(52, 211, 153, 0.90)"
+    },
+    light: {
+      backgroundColor: "rgba(20, 123, 102, 0.10)",
+      borderColor: "#147b66",
+      overviewRulerColor: "rgba(5, 150, 105, 0.85)"
+    }
   });
 
   private readonly wideFocusDecoration = vscode.window.createTextEditorDecorationType({
     isWholeLine: true,
     borderWidth: "0 0 0 2px",
     borderStyle: "solid",
-    dark: { backgroundColor: "rgba(138, 218, 195, 0.04)", borderColor: "rgba(138, 218, 195, 0.55)" },
-    light: { backgroundColor: "rgba(20, 123, 102, 0.045)", borderColor: "rgba(20, 123, 102, 0.52)" }
+    overviewRulerLane: vscode.OverviewRulerLane.Center,
+    dark: {
+      backgroundColor: "rgba(138, 218, 195, 0.04)",
+      borderColor: "rgba(138, 218, 195, 0.55)",
+      overviewRulerColor: "rgba(52, 211, 153, 0.50)"
+    },
+    light: {
+      backgroundColor: "rgba(20, 123, 102, 0.045)",
+      borderColor: "rgba(20, 123, 102, 0.52)",
+      overviewRulerColor: "rgba(5, 150, 105, 0.48)"
+    }
+  });
+
+  private readonly otherStepDecoration = vscode.window.createTextEditorDecorationType({
+    isWholeLine: true,
+    borderWidth: "0 0 0 2px",
+    borderStyle: "dotted",
+    overviewRulerLane: vscode.OverviewRulerLane.Left,
+    dark: {
+      borderColor: "rgba(148, 163, 184, 0.36)",
+      overviewRulerColor: "rgba(148, 163, 184, 0.42)"
+    },
+    light: {
+      borderColor: "rgba(100, 116, 139, 0.34)",
+      overviewRulerColor: "rgba(100, 116, 139, 0.40)"
+    }
+  });
+
+  private readonly bridgeBookmarkDecoration = vscode.window.createTextEditorDecorationType({
+    isWholeLine: true,
+    borderWidth: "0 0 0 3px",
+    borderStyle: "solid",
+    overviewRulerLane: vscode.OverviewRulerLane.Right,
+    dark: {
+      backgroundColor: "rgba(251, 191, 36, 0.08)",
+      borderColor: "rgba(251, 191, 36, 0.78)",
+      overviewRulerColor: "rgba(251, 191, 36, 0.90)"
+    },
+    light: {
+      backgroundColor: "rgba(217, 119, 6, 0.08)",
+      borderColor: "rgba(217, 119, 6, 0.72)",
+      overviewRulerColor: "rgba(217, 119, 6, 0.85)"
+    }
   });
 
   private readonly hoverLineDecoration = vscode.window.createTextEditorDecorationType({
     isWholeLine: true,
     borderWidth: "0 0 0 2px",
     borderStyle: "solid",
-    dark: { backgroundColor: "rgba(45, 212, 191, 0.10)", borderColor: "rgba(45, 212, 191, 0.72)" },
-    light: { backgroundColor: "rgba(13, 148, 136, 0.09)", borderColor: "rgba(13, 148, 136, 0.68)" }
+    overviewRulerLane: vscode.OverviewRulerLane.Right,
+    dark: {
+      backgroundColor: "rgba(45, 212, 191, 0.10)",
+      borderColor: "rgba(45, 212, 191, 0.72)",
+      overviewRulerColor: "rgba(45, 212, 191, 0.72)"
+    },
+    light: {
+      backgroundColor: "rgba(13, 148, 136, 0.09)",
+      borderColor: "rgba(13, 148, 136, 0.68)",
+      overviewRulerColor: "rgba(13, 148, 136, 0.68)"
+    }
   });
 
   private readonly termHighlightDecoration = vscode.window.createTextEditorDecorationType({
     borderRadius: "3px",
-    dark: { backgroundColor: "rgba(45, 212, 191, 0.24)", border: "1px solid rgba(45, 212, 191, 0.72)" },
-    light: { backgroundColor: "rgba(13, 148, 136, 0.18)", border: "1px solid rgba(13, 148, 136, 0.64)" }
+    overviewRulerLane: vscode.OverviewRulerLane.Right,
+    dark: {
+      backgroundColor: "rgba(45, 212, 191, 0.24)",
+      border: "1px solid rgba(45, 212, 191, 0.72)",
+      overviewRulerColor: "rgba(45, 212, 191, 0.92)"
+    },
+    light: {
+      backgroundColor: "rgba(13, 148, 136, 0.18)",
+      border: "1px solid rgba(13, 148, 136, 0.64)",
+      overviewRulerColor: "rgba(13, 148, 136, 0.88)"
+    }
   });
 
   private readonly inlineHintDecoration = vscode.window.createTextEditorDecorationType({});
 
   constructor(private readonly host: EditorSyncHost) {}
+
+  private applySessionFileMarkers(
+    editor: vscode.TextEditor,
+    relPath: string,
+    session: TourSession | null
+  ): void {
+    if (!session || session.steps.length === 0) {
+      editor.setDecorations(this.otherStepDecoration, []);
+      editor.setDecorations(this.bridgeBookmarkDecoration, []);
+      this.sessionMarkedEditors.delete(editor);
+      return;
+    }
+
+    const doc = editor.document;
+    const activeIndex = Math.max(0, Math.min(session.activeStepIndex, session.steps.length - 1));
+    const activeStep = session.steps[activeIndex] ?? null;
+
+    const otherRanges = collectSameFileStepRanges(session, relPath, activeIndex);
+    const otherDecorations: vscode.DecorationOptions[] = [];
+    for (const item of otherRanges) {
+      if (item.startLine > doc.lineCount) continue;
+      const start0 = Math.max(0, item.startLine - 1);
+      const end0 = Math.max(start0, Math.min(doc.lineCount - 1, item.endLine - 1));
+      const hover = new vscode.MarkdownString(
+        `**ThoughtTour #${item.stepIndex + 1}** ${item.title}${
+          item.symbolName ? ` (\`${item.symbolName}\`)` : ""
+        }\n\n同文件其它步骤 · L${item.startLine}-${item.endLine}`
+      );
+      hover.isTrusted = false;
+      otherDecorations.push({
+        range: new vscode.Range(start0, 0, end0, doc.lineAt(end0).text.length),
+        hoverMessage: hover
+      });
+    }
+
+    const bridgeDecorations: vscode.DecorationOptions[] = [];
+    if (activeStep && activeStep.actionKind === "read" && activeStep.primaryFile === relPath) {
+      const bookmarks = extractStepBridgeBookmarks(
+        session,
+        activeStep,
+        relPath,
+        documentLines(doc)
+      );
+      for (const bm of bookmarks) {
+        if (bm.line < 1 || bm.line > doc.lineCount) continue;
+        const line0 = bm.line - 1;
+        const lineLen = doc.lineAt(line0).text.length;
+        const hover = new vscode.MarkdownString(
+          `**接线书签 → #${bm.nextStepIndex + 1}** ${bm.nextLabel}\n\n点击该行上方的 CodeLens \`→ #${bm.nextStepIndex + 1}\` 可直接跳转到下一步。`
+        );
+        hover.isTrusted = false;
+        bridgeDecorations.push({
+          range: new vscode.Range(line0, 0, line0, lineLen),
+          hoverMessage: hover,
+          renderOptions: {
+            after: {
+              contentText: `  → #${bm.nextStepIndex + 1} ${bm.nextLabel}`,
+              color: new vscode.ThemeColor("charts.yellow"),
+              fontStyle: "italic",
+              margin: "0 0 0 12px"
+            }
+          }
+        });
+      }
+    }
+
+    editor.setDecorations(this.otherStepDecoration, otherDecorations);
+    editor.setDecorations(this.bridgeBookmarkDecoration, bridgeDecorations);
+    if (otherDecorations.length > 0 || bridgeDecorations.length > 0) {
+      this.sessionMarkedEditors.add(editor);
+    } else {
+      this.sessionMarkedEditors.delete(editor);
+    }
+  }
+
+  /** Refreshes same-file step ranges and bridge bookmark markers across all visible workspace editors. */
+  async refreshVisibleEditors(): Promise<void> {
+    const version = ++this.visibleRefreshVersion;
+    const session = this.host.getSession();
+    const root = session?.repoRoot ?? this.host.getCurrentRoot();
+
+    if (!session || !root || !path.isAbsolute(root) || session.steps.length === 0) {
+      for (const editor of this.sessionMarkedEditors) {
+        try {
+          editor.setDecorations(this.otherStepDecoration, []);
+          editor.setDecorations(this.bridgeBookmarkDecoration, []);
+        } catch {
+          // Editor may already be disposed.
+        }
+      }
+      this.sessionMarkedEditors.clear();
+      return;
+    }
+
+    const canonicalRoot = await realpath(root).catch(() => undefined);
+    if (!canonicalRoot || version !== this.visibleRefreshVersion || this.host.isDisposed()) return;
+
+    const visibleSet = new Set(vscode.window.visibleTextEditors);
+    for (const editor of [...this.sessionMarkedEditors]) {
+      if (!visibleSet.has(editor)) this.sessionMarkedEditors.delete(editor);
+    }
+
+    for (const editor of vscode.window.visibleTextEditors) {
+      if (editor.document.uri.scheme !== "file") continue;
+      const canonicalFile = await realpath(editor.document.uri.fsPath).catch(() => undefined);
+      if (version !== this.visibleRefreshVersion || this.host.isDisposed()) return;
+      const relPath = canonicalFile ? repositoryRelative(canonicalRoot, canonicalFile) : undefined;
+      if (!relPath) {
+        editor.setDecorations(this.otherStepDecoration, []);
+        editor.setDecorations(this.bridgeBookmarkDecoration, []);
+        this.sessionMarkedEditors.delete(editor);
+        continue;
+      }
+      this.applySessionFileMarkers(editor, relPath, session);
+    }
+  }
 
   private applyTermHighlight(
     editor: vscode.TextEditor,
@@ -143,6 +335,7 @@ export class EditorSyncController implements vscode.Disposable {
         this.decoratedEditor.setDecorations(this.wideFocusDecoration, []);
         this.decoratedEditor.setDecorations(this.inlineHintDecoration, []);
         this.decoratedEditor.setDecorations(this.termHighlightDecoration, []);
+        this.decoratedEditor.setDecorations(this.bridgeBookmarkDecoration, []);
       }
 
       this.decoratedEditor = editor;
@@ -159,6 +352,9 @@ export class EditorSyncController implements vscode.Disposable {
       }
       editor.setDecorations(this.hoverLineDecoration, []);
       this.applyTermHighlight(editor, first1, last1, term);
+      if (typeof relPath === "string") {
+        this.applySessionFileMarkers(editor, relPath, this.host.getSession());
+      }
 
       if (!step) {
         editor.setDecorations(this.inlineHintDecoration, []);
@@ -278,8 +474,11 @@ export class EditorSyncController implements vscode.Disposable {
   dispose(): void {
     this.focusBoxDecoration.dispose();
     this.wideFocusDecoration.dispose();
+    this.otherStepDecoration.dispose();
+    this.bridgeBookmarkDecoration.dispose();
     this.hoverLineDecoration.dispose();
     this.termHighlightDecoration.dispose();
     this.inlineHintDecoration.dispose();
+    this.sessionMarkedEditors.clear();
   }
 }

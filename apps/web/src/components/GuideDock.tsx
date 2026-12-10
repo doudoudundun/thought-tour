@@ -111,6 +111,7 @@ interface GuideDockProps {
   onRefreshDossier: () => void;
   onUnpinStepNote: (stepIndex: number, noteId: string) => void;
   onInspectFile: (relPath: string, line?: number) => void;
+  onOpenNativeDiff?: (stepIndex?: number, relPath?: string) => void;
   onHoverTarget?: (target: CodeHoverTarget | null) => void;
   onPinTarget?: (target: CodeHoverTarget) => void;
   onAskStep?: () => void;
@@ -177,6 +178,7 @@ export const GuideDock = memo(function GuideDock({
   onRefreshDossier,
   onUnpinStepNote,
   onInspectFile,
+  onOpenNativeDiff,
   onHoverTarget,
   onPinTarget,
   onAskStep,
@@ -867,6 +869,7 @@ export const GuideDock = memo(function GuideDock({
               onSelect={onSelect}
               onPauseAutoPlay={() => setAutoPlaying(false)}
               onInspectFile={onInspectFile}
+              onOpenNativeDiff={onOpenNativeDiff}
               onPinTarget={onPinTarget}
               onUnpinNote={(noteId) => onUnpinStepNote(activeStep.index, noteId)}
               onOpenContextPopover={() => togglePopover("context")}

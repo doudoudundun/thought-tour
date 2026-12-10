@@ -671,6 +671,28 @@
   color: var(--text-muted);
 }
 
+.guide-native-diff-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--accent) 48%, var(--border-subtle));
+  background: color-mix(in srgb, var(--accent-soft) 72%, transparent);
+  color: var(--accent-text, var(--accent));
+  font-size: var(--text-meta);
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.guide-native-diff-btn:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
 .guide-action-body .verification-locations {
   padding-top: 3px;
 }

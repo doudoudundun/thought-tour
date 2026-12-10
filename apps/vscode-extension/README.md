@@ -7,7 +7,8 @@ Self-contained VS Code companion for the ThoughtTour open-CoT code-reading & arc
 - **Synchronized Split Workbench (`ThoughtTour: 打开右侧导读工作台`)**: Opens the ThoughtTour graph, exploration steps, and chat workbench beside your VS Code editor and follows the active VS Code light/dark theme.
 - **Multi-Agent Log Import (`ThoughtTour: 导入本地 Agent 日志`)**: Automatically discovers and replays/follows local traces from **DSH**, **Claude Code**, **Codex CLI**, and **Gemini CLI**.
 - **Multi-Source Model & Credential Configuration (`ThoughtTour: 模型与资源设置`)**: Aggregates endpoints from local agent configs (DSH / Codex), environment variables, and built-in presets, keeping plaintext secrets on the local server.
-- **Word-Level Code Highlight & Contract Bridge**: Hovering or pinning symbols in the workbench highlights exact identifier occurrences in the left editor group and jumps to the matching line; the sidebar card surfaces why, what was found, clickable contract links, and pitfalls.
+- **Word-Level Code Highlight, CodeLens & Overview Ruler**: Hovering or pinning symbols in the workbench highlights exact identifier occurrences in the left editor group and jumps to the matching line; native VS Code CodeLenses and Overview Ruler lanes surface active/other step ranges on the same file as well as clickable `→ #N` bridge bookmarks.
+- **Native Side-by-Side Step Diff (`ThoughtTour: 查看当前步骤原生 Diff`)**: Open structured edit/diff steps directly inside VS Code's built-in `vscode.diff` editor from CodeLens, the embedded workbench, or the Activity Bar sidebar.
 - **Ask Selection (`ThoughtTour: 问拆解助手这段代码`)**: Select any code snippet in the editor and open the editor context menu to ask the Narrator assistant directly with file path and line context.
 
 ## Local Server & Settings

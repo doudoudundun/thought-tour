@@ -246,7 +246,7 @@ export function App() {
     }
   }, []);
 
-  const { focusCodeLocation, requestVsCodeLeftContext, requestVsCodePickAttachments } = useVsCodeBridge({
+  const { focusCodeLocation, openCodeDiff, requestVsCodeLeftContext, requestVsCodePickAttachments } = useVsCodeBridge({
     isVsCodeEmbed: embedParams.isVsCodeEmbed,
     vscodeClients: wb.clients.vscode,
     hoverTarget,
@@ -672,6 +672,7 @@ export function App() {
                 onRefreshDossier={wb.refreshDossier}
                 onUnpinStepNote={wb.unpinStepNote}
                 onInspectFile={handleInspectFile}
+                onOpenNativeDiff={embedParams.isVsCodeEmbed ? openCodeDiff : undefined}
                 onHoverTarget={setHoverTarget}
                 onPinTarget={handlePinTarget}
                 onAskStep={handleAskStep}
@@ -861,6 +862,7 @@ export function App() {
       knownFiles,
       layoutCtrl,
       nextDirection,
+      openCodeDiff,
       overlays.activeDrawer,
       pinBlast,
       pinnedTarget,

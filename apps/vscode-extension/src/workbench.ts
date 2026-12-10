@@ -5,6 +5,7 @@ import type { LocalEndpoint } from "./local-server";
 
 type Theme = "light" | "dark";
 export type OpenFile = { relPath: string; line?: number; endLine?: number; term?: string };
+export type OpenDiffRequest = { stepIndex?: number; relPath?: string };
 export type HoverTarget = {
   clear?: boolean;
   relPath?: string;
@@ -109,6 +110,7 @@ function shell(httpBase: string, theme: Theme, windowId?: string): string {
       if (from === origin && (
         data.type === 'thought-tour:ready'
         || data.type === 'thought-tour:open-file'
+        || data.type === 'thought-tour:open-diff'
         || data.type === 'thought-tour:hover-target'
         || data.type === 'thought-tour:capture-left'
         || data.type === 'thought-tour:pick-attachments'
@@ -166,7 +168,8 @@ export class WorkbenchPanel implements vscode.Disposable {
     private readonly onHoverTarget?: (message: HoverTarget) => void,
     private readonly onOpenChange?: (isOpen: boolean) => void,
     private readonly onCaptureLeft?: (message: CaptureLeftRequest) => void,
-    private readonly onPickAttachments?: (message: PickAttachmentsRequest) => void
+    private readonly onPickAttachments?: (message: PickAttachmentsRequest) => void,
+    private readonly onOpenDiff?: (message: OpenDiffRequest) => void
   ) {
     this.themeListener = vscode.window.onDidChangeActiveColorTheme((theme) => this.postTheme(themeKind(theme)));
   }
@@ -213,6 +216,14 @@ export class WorkbenchPanel implements vscode.Disposable {
           this.flush();
         } else if (received?.type === "thought-tour:open-file") {
           this.openFile(received);
+        } else if (received?.type === "thought-tour:open-diff") {
+          this.onOpenDiff?.({
+            stepIndex:
+              typeof received.stepIndex === "number" && Number.isSafeInteger(received.stepIndex)
+                ? received.stepIndex
+                : undefined,
+            relPath: typeof received.relPath === "string" ? received.relPath : undefined
+          });
         } else if (received?.type === "thought-tour:hover-target") {
           this.onHoverTarget?.(received);
         } else if (received?.type === "thought-tour:capture-left") {

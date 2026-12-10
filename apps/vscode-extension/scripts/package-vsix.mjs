@@ -1,7 +1,7 @@
-import { execFileSync } from "node:child_process";
-import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, extname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
+import { deflateRawSync } from "node:zlib";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const {
@@ -36,6 +36,100 @@ const CONTENT_TYPES = {
   woff2: "font/woff2",
   txt: "text/plain"
 };
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) !== 0 ? (0xedb88320 ^ (c >>> 1)) >>> 0 : c >>> 1;
+    }
+    table[i] = c;
+  }
+  return table;
+})();
+
+function crc32(buf) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    crc = CRC_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * Deterministic, cross-platform ZIP/OPC archive builder (no external `/usr/bin/zip` needed).
+ * Guarantees POSIX `/` entry paths and fixed 2000-01-01 timestamps required for clean `.vsix` packages.
+ */
+function buildDeterministicZip(entries) {
+  const dosTime = 0x0000;
+  const dosDate = ((2000 - 1980) << 9) | (1 << 5) | 1; // 2000-01-01
+  const utf8Flag = 0x0800;
+  const unixFileAttrs = (0o100644 << 16) >>> 0;
+
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const { name, data } of entries) {
+    const normalizedName = name.replace(/\\/g, "/");
+    const nameBuf = Buffer.from(normalizedName, "utf8");
+    const crc = crc32(data);
+    const deflated = deflateRawSync(data, { level: 9 });
+    const useDeflate = deflated.length < data.length;
+    const method = useDeflate ? 8 : 0;
+    const payload = useDeflate ? deflated : data;
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4); // version needed
+    localHeader.writeUInt16LE(utf8Flag, 6);
+    localHeader.writeUInt16LE(method, 8);
+    localHeader.writeUInt16LE(dosTime, 10);
+    localHeader.writeUInt16LE(dosDate, 12);
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(payload.length, 18);
+    localHeader.writeUInt32LE(data.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28); // extra len
+    localParts.push(localHeader, nameBuf, payload);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE((3 << 8) | 20, 4); // version made by (UNIX, 2.0)
+    centralHeader.writeUInt16LE(20, 6); // version needed
+    centralHeader.writeUInt16LE(utf8Flag, 8);
+    centralHeader.writeUInt16LE(method, 10);
+    centralHeader.writeUInt16LE(dosTime, 12);
+    centralHeader.writeUInt16LE(dosDate, 14);
+    centralHeader.writeUInt32LE(crc, 16);
+    centralHeader.writeUInt32LE(payload.length, 20);
+    centralHeader.writeUInt32LE(data.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30); // extra len
+    centralHeader.writeUInt16LE(0, 32); // comment len
+    centralHeader.writeUInt16LE(0, 34); // disk number start
+    centralHeader.writeUInt16LE(0, 36); // internal attrs
+    centralHeader.writeUInt32LE(unixFileAttrs, 38); // external attrs
+    centralHeader.writeUInt32LE(offset, 42);
+    centralParts.push(centralHeader, nameBuf);
+
+    offset += localHeader.length + nameBuf.length + payload.length;
+  }
+
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4); // disk number
+  eocd.writeUInt16LE(0, 6); // central dir start disk
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20); // comment len
+
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
 
 for (const required of ["dist/extension.js", "dist/server/cli.cjs", "dist/web/index.html"]) {
   const full = join(root, required);
@@ -126,22 +220,18 @@ try {
     })
   );
 
-  const timestamp = new Date("2000-01-01T00:00:00Z");
-  await Promise.all(
-    allStagedPaths.map(async (relPath) => {
-      const target = join(stage, relPath);
-      await chmod(target, 0o644);
-      await utimes(target, timestamp, timestamp);
-    })
+  const zipEntries = await Promise.all(
+    allStagedPaths.map(async (relPath) => ({
+      name: relPath,
+      data: await readFile(join(stage, relPath))
+    }))
   );
 
-  execFileSync("/usr/bin/zip", ["-q", "-X", archiveName, ...allStagedPaths], {
-    cwd: stage,
-    env: { ...process.env, TZ: "UTC", ZIPOPT: "" },
-    stdio: "inherit"
-  });
+  const zipBuffer = buildDeterministicZip(zipEntries);
+  const stagedArchive = join(stage, archiveName);
+  await writeFile(stagedArchive, zipBuffer);
   const finalPath = join(root, archiveName);
-  await rename(join(stage, archiveName), finalPath);
+  await rename(stagedArchive, finalPath);
   const vsixStat = await stat(finalPath);
   console.log(`Packaged ${archiveName} (${allStagedPaths.length} files, ${(vsixStat.size / 1024 / 1024).toFixed(2)} MiB)`);
 } finally {
