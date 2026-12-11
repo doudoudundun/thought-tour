@@ -1,6 +1,6 @@
 [package]
 name = "thought-tour-desktop"
-version = "0.3.0"
+version = "0.3.1"
 description = "ThoughtTour lightweight desktop workbench powered by Tauri v2"
 authors = ["ThoughtTour"]
 edition = "2021"
