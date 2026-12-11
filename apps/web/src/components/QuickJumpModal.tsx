@@ -4,6 +4,7 @@ import {
   Braces,
   Compass,
   FileCode2,
+  Flag,
   Search,
   X
 } from "lucide-react";
@@ -19,7 +20,8 @@ const CATEGORIES: Array<{ id: QuickJumpCategory; label: string }> = [
   { id: "step", label: "步骤" },
   { id: "file", label: "文件" },
   { id: "symbol", label: "符号" },
-  { id: "note", label: "笔记" }
+  { id: "note", label: "笔记" },
+  { id: "review", label: "批注" }
 ];
 
 interface QuickJumpModalProps {
@@ -88,7 +90,7 @@ export function QuickJumpModal({
       if (item.stepIndex !== undefined) onSelectStep(item.stepIndex);
     } else if (item.category === "file" && item.file) {
       onSelectFile(item.file);
-    } else if (item.category === "symbol" && item.file) {
+    } else if ((item.category === "symbol" || item.category === "review") && item.file) {
       onSelectFile(item.file, item.line);
     }
     onClose();
@@ -131,6 +133,8 @@ export function QuickJumpModal({
         return <Compass size={13} />;
       case "note":
         return <Bookmark size={13} />;
+      case "review":
+        return <Flag size={13} />;
       case "file":
         return <FileCode2 size={13} />;
       case "symbol":
@@ -158,8 +162,8 @@ export function QuickJumpModal({
             className="quick-jump-input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索步骤 (#8)、文件、符号或钉选笔记…  (↑↓ 选择 · Tab 切分类 · Enter 跳转)"
-            aria-label="搜索步骤、文件、符号或笔记"
+            placeholder="搜索步骤 (#8)、文件、符号、钉选笔记或 Review 批注…  (↑↓ 选择 · Tab 切分类 · Enter 跳转)"
+            aria-label="搜索步骤、文件、符号、笔记或批注"
           />
           {query && (
             <button

@@ -23,6 +23,7 @@ import {
 import { TrailLayer } from "../features/graph/TrailLayer.js";
 import { buildBlueprintGraph } from "../lib/blueprintGraph.js";
 import { buildExplorationGraph, type ExplorationRevealScope } from "../lib/explorationGraph.js";
+import { downloadGraphPng, downloadGraphSvg } from "../lib/exportGraphImage.js";
 import { useGraphSteps } from "../lib/graphSession.js";
 
 const EMPTY_TRAIL = { nodes: [], edges: [], domains: [], hiddenCandidates: [], excludedCandidates: [] };
@@ -69,6 +70,8 @@ export const CodeGraphView = memo(function CodeGraphView({
   const [focusedFile, setFocusedFile] = useState<string | null>(null);
   const [showCandidates, setShowCandidates] = useState(false);
   const [showExcluded, setShowExcluded] = useState(false);
+  const [collapsedModules, setCollapsedModules] = useState<Set<string>>(() => new Set());
+  const [exportingImage, setExportingImage] = useState(false);
   const [internalRevealScope, setInternalRevealScope] = useState<ExplorationRevealScope>("built");
   const revealScope = controlledRevealScope ?? internalRevealScope;
   const setRevealScope = (next: ExplorationRevealScope) => {
@@ -120,9 +123,10 @@ export const CodeGraphView = memo(function CodeGraphView({
         showBlast,
         showCandidates,
         showExcluded,
-        revealScope: effectiveRevealScope
+        revealScope: effectiveRevealScope,
+        collapsedModules: collapsedModules.size > 0 ? collapsedModules : undefined
       }),
-    [activeStepIndex, effectiveRevealScope, graph, isBlueprintLens, phases, repoRoot, sessionId,
+    [activeStepIndex, collapsedModules, effectiveRevealScope, graph, isBlueprintLens, phases, repoRoot, sessionId,
       showBlast, showCandidates, showExcluded, structuredPivots, trailSteps]
   );
   const blueprintGraph = useMemo(
@@ -246,11 +250,65 @@ export const CodeGraphView = memo(function CodeGraphView({
   }, []);
 
   useEffect(() => {
+    setCollapsedModules(new Set());
+  }, [session?.id]);
+
+  useEffect(() => {
     setManualCamera(null);
     setHoveredFile(null);
     setHoveredEdgeId(null);
     setHoveredBlueprintFlowId(null);
   }, [session?.id, session?.activeStepIndex, showBlast, showCandidates, revealScope, graphLens]);
+
+  const handleToggleModuleCollapse = useCallback((moduleId: string) => {
+    setCollapsedModules((prev) => {
+      const next = new Set(prev);
+      if (next.has(moduleId)) next.delete(moduleId);
+      else next.add(moduleId);
+      return next;
+    });
+  }, []);
+
+  const handleToggleCollapseAllModules = useCallback(() => {
+    setCollapsedModules((prev) => {
+      const allIds = domains.map((d) => d.id);
+      if (!allIds.length) return new Set();
+      const allCollapsed = allIds.every((id) => prev.has(id));
+      return allCollapsed ? new Set() : new Set(allIds);
+    });
+  }, [domains]);
+
+  const resolveExportTheme = (): "dark" | "light" =>
+    typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "light"
+      ? "light"
+      : "dark";
+
+  const exportDiagramTitle =
+    session?.title || graph?.repoName || (isBlueprintLens ? "project-blueprint" : "thought-tour-graph");
+
+  const handleExportSvg = useCallback(() => {
+    const svg = canvas.current?.querySelector("svg");
+    if (!svg) return;
+    downloadGraphSvg(svg, {
+      bounds: graphBounds,
+      title: exportDiagramTitle,
+      theme: resolveExportTheme()
+    });
+  }, [exportDiagramTitle, graphBounds]);
+
+  const handleExportPng = useCallback(() => {
+    const svg = canvas.current?.querySelector("svg");
+    if (!svg) return;
+    setExportingImage(true);
+    void downloadGraphPng(svg, {
+      bounds: graphBounds,
+      title: exportDiagramTitle,
+      theme: resolveExportTheme(),
+      scale: 2
+    })
+      .catch(() => undefined)
+      .finally(() => setExportingImage(false));
+  }, [exportDiagramTitle, graphBounds]);
 
   useEffect(() => {
     const sessionId = session?.id;
@@ -365,7 +423,7 @@ export const CodeGraphView = memo(function CodeGraphView({
   );
 
   function startPan(event: PointerEvent<SVGSVGElement>) {
-    if (event.button !== 0 || (event.target as Element).closest("[data-file], [data-blueprint-module]")) return;
+    if (event.button !== 0 || (event.target as Element).closest("[data-file], [data-blueprint-module], [data-domain-toggle]")) return;
     event.currentTarget.setPointerCapture(event.pointerId);
     setHoveredEdgeId(null);
     setHoveredBlueprintFlowId(null);
@@ -440,9 +498,14 @@ export const CodeGraphView = memo(function CodeGraphView({
           hasMultiplePhases={hasMultiplePhases}
           hasSession={Boolean(session)}
           canClearSession={Boolean(onClearSession)}
+          collapsedModuleCount={domains.filter((d) => d.collapsed).length}
+          exportingImage={exportingImage}
           onChangeLens={setGraphLens}
           onToggleCandidates={() => setShowCandidates((v) => !v)}
           onToggleExcluded={() => setShowExcluded((v) => !v)}
+          onToggleCollapseAllModules={handleToggleCollapseAllModules}
+          onExportSvg={handleExportSvg}
+          onExportPng={handleExportPng}
           onChangeRevealScope={setRevealScope}
           onClearSession={onClearSession}
         />
@@ -555,6 +618,7 @@ export const CodeGraphView = memo(function CodeGraphView({
             onSetManualCamera={setManualCamera}
             onSelectFile={onSelectFile}
             onSelectStep={onSelectStep}
+            onToggleModuleCollapse={handleToggleModuleCollapse}
           />
         )}
 

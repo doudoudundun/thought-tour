@@ -2360,6 +2360,89 @@
   z-index: 4;
 }
 
+.code-overview-marker.is-review {
+  left: 0;
+  right: 0;
+  min-height: 3.5px;
+  background: var(--rose);
+  z-index: 5;
+}
+
+/* Inline Review Annotation gutter flags & line highlight */
+.code-line.has-review {
+  box-shadow: inset 2px 0 0 var(--amber);
+  background-color: rgba(251, 191, 36, 0.06);
+}
+
+.code-line.has-review.is-review-bug {
+  box-shadow: inset 2px 0 0 var(--rose);
+  background-color: rgba(251, 113, 133, 0.075);
+}
+
+.code-line.has-review.is-review-suggestion {
+  box-shadow: inset 2px 0 0 var(--accent);
+  background-color: rgba(138, 218, 195, 0.055);
+}
+
+.code-line.has-review.is-review-question {
+  box-shadow: inset 2px 0 0 var(--teal);
+  background-color: rgba(45, 212, 191, 0.055);
+}
+
+.code-line.has-review-flag:not(.bridge-line) .code-src {
+  padding-left: 26px;
+}
+
+.code-line.has-review-flag.bridge-line .code-src {
+  padding-left: 72px;
+}
+
+.code-review-gutter-pill {
+  position: absolute;
+  z-index: 2;
+  top: 2px;
+  left: 53px;
+  height: 18px;
+  min-width: 18px;
+  padding: 0 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  border: 1px solid var(--amber-border);
+  border-radius: 5px;
+  background: var(--bg-panel-elevated);
+  color: var(--amber);
+  font: 700 10px/16px var(--font-mono);
+  cursor: pointer;
+}
+
+.code-review-gutter-pill.is-beside-bridge {
+  left: 98px;
+}
+
+.code-review-gutter-pill.is-bug {
+  border-color: rgba(251, 113, 133, 0.52);
+  color: var(--rose);
+}
+
+.code-review-gutter-pill.is-suggestion {
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.code-review-gutter-pill.is-question {
+  border-color: var(--term-symbol-border);
+  color: var(--teal);
+}
+
+.code-review-gutter-pill:hover,
+.code-review-gutter-pill:focus-visible {
+  background: var(--amber-soft);
+  color: var(--text-strong);
+  outline: none;
+}
+
 .code-selection-ask-pill.is-definition {
   border-color: var(--teal);
   color: var(--teal);

@@ -436,10 +436,12 @@ export function buildCodeLensSpecs(
   relPath: string | null,
   docLines?: readonly string[]
 ): TourCodeLensSpec[] {
-  if (!session || !relPath || session.steps.length === 0) return [];
-  const activeIndex = Math.max(0, Math.min(session.activeStepIndex, session.steps.length - 1));
-  const activeStep = session.steps[activeIndex] ?? null;
+  if (!session || !relPath) return [];
   const specs: TourCodeLensSpec[] = [];
+  const activeIndex = session.steps.length > 0
+    ? Math.max(0, Math.min(session.activeStepIndex, session.steps.length - 1))
+    : -1;
+  const activeStep = activeIndex >= 0 ? (session.steps[activeIndex] ?? null) : null;
   const activeStartLine =
     activeStep && activeStep.primaryFile === relPath && activeStep.actionKind !== "glob"
       ? Math.max(1, activeStep.focusRange?.startLine ?? 1)
@@ -512,6 +514,27 @@ export function buildCodeLensSpecs(
       tooltip: `点击切换到第 #${other.stepIndex + 1} 步（L${other.startLine}-${other.endLine}）`,
       command: "thoughtTour.selectStep",
       arguments: [other.stepIndex]
+    });
+  }
+
+  const REVIEW_LABELS: Record<string, string> = {
+    bug: "缺陷",
+    risk: "风险",
+    suggestion: "建议",
+    question: "疑问"
+  };
+  let emittedReviews = 0;
+  for (const rev of session.reviewAnnotations ?? []) {
+    if (emittedReviews >= 20) break;
+    if (rev.resolved || rev.file !== relPath) continue;
+    emittedReviews += 1;
+    const label = REVIEW_LABELS[rev.kind] ?? rev.kind;
+    const rangeTag = rev.endLine > rev.startLine ? `L${rev.startLine}-${rev.endLine}` : `L${rev.startLine}`;
+    specs.push({
+      line1: Math.max(1, rev.startLine),
+      title: `$(comment-discussion) Review [${label}] · ${shortLensLabel(rev.comment, 34)}`,
+      tooltip: `[${label}] ${rangeTag}: ${rev.comment}\n点击打开 ThoughtTour 工作台查看与派发修复`,
+      command: "thoughtTour.openWorkbench"
     });
   }
 

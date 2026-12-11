@@ -318,6 +318,39 @@ describe("VS Code companion helpers", () => {
     expect(noise.shouldRevealEditor).toBe(false);
     expect(noise.state.session?.filteredNoiseCount).toBe(2);
     expect(noise.state.session?.filteredNoiseBreakdown).toEqual({ "loop-repeat": 2 });
+
+    const reviews = reduceSessionEvent(noise.state, {
+      type: "session.reviews",
+      reviewAnnotations: [
+        {
+          id: "rev-1",
+          file: "src/index.ts",
+          startLine: 12,
+          endLine: 15,
+          kind: "bug",
+          comment: "缺少空值保护",
+          createdAt: "2026-12-11T00:00:00Z"
+        },
+        {
+          id: "rev-2",
+          file: "src/index.ts",
+          startLine: 20,
+          endLine: 20,
+          kind: "suggestion",
+          comment: "已解决批注不应展示 CodeLens",
+          resolved: true,
+          createdAt: "2026-12-11T00:00:00Z"
+        }
+      ]
+    });
+    expect(reviews.shouldRevealEditor).toBe(false);
+    expect(reviews.state.session?.reviewAnnotations).toHaveLength(2);
+
+    const reviewLenses = buildCodeLensSpecs(reviews.state.session, "src/index.ts");
+    const matchingReviewLenses = reviewLenses.filter((spec) => spec.title.includes("Review [缺陷]"));
+    expect(matchingReviewLenses).toHaveLength(1);
+    expect(matchingReviewLenses[0]?.line1).toBe(12);
+    expect(reviewLenses.some((spec) => spec.title.includes("已解决批注"))).toBe(false);
   });
 
   it("blocks symlinks pointing to sensitive dotfiles and bounds large text file reads accurately", async () => {

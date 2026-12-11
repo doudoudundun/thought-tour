@@ -20,10 +20,11 @@ export type DiffLayout = "unified" | "split";
 const DIFF_LANGUAGES: Record<string, LanguageKind> = {
   ts: "typescript", tsx: "typescript", mts: "typescript", cts: "typescript",
   js: "javascript", jsx: "javascript", mjs: "javascript", cjs: "javascript",
-  py: "python", pyi: "python", go: "go",
+  py: "python", pyi: "python", go: "go", rs: "rust",
   kt: "kotlin", kts: "kotlin", java: "java", c: "c", h: "c",
   cc: "cpp", cpp: "cpp", cxx: "cpp", hpp: "cpp", hh: "cpp", hxx: "cpp", inl: "cpp", ipp: "cpp",
-  cs: "csharp", json: "json", jsonc: "json", md: "markdown", mdx: "markdown",
+  cs: "csharp", swift: "swift", dart: "dart", php: "php", phtml: "php", rb: "ruby", rake: "ruby",
+  json: "json", jsonc: "json", md: "markdown", mdx: "markdown",
   css: "css", html: "html", htm: "html", xml: "html", yml: "yaml", yaml: "yaml"
 };
 

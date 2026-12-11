@@ -11,7 +11,19 @@ import {
 
 export const explorationNodeWidth = 308;
 export const explorationNodeHeight = 78;
+export const collapsedModuleNodeHeight = 58;
+export const COLLAPSED_MODULE_PREFIX = "__module__:";
 export const activeFocusWidth = 308;
+
+export function isCollapsedModuleFile(file: string): boolean {
+  return file.startsWith(COLLAPSED_MODULE_PREFIX);
+}
+
+export function extractCollapsedModuleId(file: string): string | null {
+  return file.startsWith(COLLAPSED_MODULE_PREFIX)
+    ? file.slice(COLLAPSED_MODULE_PREFIX.length)
+    : null;
+}
 export const activeFocusHeight = 78;
 export const satelliteNodeWidth = 204;
 export const satelliteNodeHeight = 46;
@@ -57,6 +69,7 @@ export interface ExplorationDomain {
   col: number;
   active: boolean;
   upcoming: boolean;
+  collapsed?: boolean;
 }
 
 export interface ExplorationCandidateSummary {
@@ -107,6 +120,9 @@ export interface ExplorationNode {
   outDegree: number;
   lineCount?: number;
   isEntryPoint?: boolean;
+  isCollapsedCluster?: boolean;
+  collapsedFileCount?: number;
+  collapsedFiles?: string[];
 }
 
 export interface ExplorationEdge {
@@ -152,6 +168,7 @@ export interface BuildExplorationOptions {
   showCandidates?: boolean;
   showExcluded?: boolean;
   revealScope?: ExplorationRevealScope;
+  collapsedModules?: ReadonlySet<string>;
 }
 
 const KIND_PRIORITY: Record<ExplorationNodeKind, number> = {
@@ -927,6 +944,8 @@ export function buildExplorationGraph(
   const nodes: ExplorationNode[] = [];
   const domains: ExplorationDomain[] = [];
   const nodeByFile = new Map<string, ExplorationNode>();
+  const fileToVisibleId = new Map<string, string>();
+  const collapsedModules = typeof options === "object" && options ? options.collapsedModules : undefined;
   let cursorY = 0;
 
   moduleOrder.forEach((moduleId, rowIdx) => {
@@ -942,6 +961,127 @@ export function buildExplorationGraph(
     let maxBottom = domainY + DOMAIN_PAD_TOP;
     const domainNodes: ExplorationNode[] = [];
     const uniqueSteps = new Set<number>();
+
+    if (collapsedModules?.has(moduleId) && items.length > 0) {
+      const clusterFile = `${COLLAPSED_MODULE_PREFIX}${moduleId}`;
+      const stepSet = new Set<number>();
+      const primaryStepSet = new Set<number>();
+      let bestKind: ExplorationNodeKind = items[0].kind;
+      let firstStep = Infinity;
+      let latestStep = -1;
+      let visitedAt: number | undefined;
+      let isActive = false;
+      let isActiveRelated = false;
+      let isAffected = false;
+      let hasPivot = false;
+      let isFrontier = false;
+      let newlyDiscovered = false;
+      const symSet = new Set<string>();
+      let totalIn = 0;
+      let totalOut = 0;
+
+      for (const item of items) {
+        fileToVisibleId.set(item.file, clusterFile);
+        for (const s of item.steps) {
+          stepSet.add(s);
+          uniqueSteps.add(s);
+          if (pivotSteps.has(s)) hasPivot = true;
+        }
+        for (const ps of item.primarySteps) primaryStepSet.add(ps);
+        if (KIND_PRIORITY[item.kind] > KIND_PRIORITY[bestKind]) bestKind = item.kind;
+        if (item.firstStep < firstStep) firstStep = item.firstStep;
+        if (item.latestStep > latestStep) latestStep = item.latestStep;
+        if (item.visitedAt !== undefined && (visitedAt === undefined || item.visitedAt < visitedAt)) {
+          visitedAt = item.visitedAt;
+        }
+        if (item.file === activePrimary && item.kind !== "blast") isActive = true;
+        if (activeStepFiles.has(item.file) && item.kind !== "blast") isActiveRelated = true;
+        if (affectedSet.has(item.file)) isAffected = true;
+        if (item.kind !== "blast" && item.latestStep === session.steps.length - 1) isFrontier = true;
+        if (item.kind === "blast" || item.firstStep === maxBuildIndex) newlyDiscovered = true;
+        for (const sym of item.focusedSymbols) {
+          if (symSet.size < 2) symSet.add(sym);
+        }
+        const gn = graphNodeByFile.get(item.file);
+        if (gn) {
+          totalIn += gn.inDegree;
+          totalOut += gn.outDegree;
+        }
+      }
+
+      const sortedSteps = [...stepSet].sort((a, b) => a - b);
+      const sortedPrimarySteps = [...primaryStepSet].sort((a, b) => a - b);
+      const previewNames = items
+        .slice(0, 2)
+        .map((it) => basename(it.file))
+        .join("、");
+      const summary = `已折叠 ${items.length} 个文件：${previewNames}${items.length > 2 ? " 等" : ""}`;
+      const upcoming = items.every((it) => it.kind !== "blast" && it.firstStep > activeIndex);
+
+      const clusterNode: ExplorationNode = {
+        file: clusterFile,
+        x: domainX + DOMAIN_PAD_X,
+        y: domainY + DOMAIN_PAD_TOP,
+        width: explorationNodeWidth,
+        height: collapsedModuleNodeHeight,
+        lane: "spine",
+        moduleId,
+        moduleColor: meta.color,
+        kind: bestKind,
+        steps: sortedSteps,
+        primarySteps: sortedPrimarySteps,
+        firstStep: Number.isFinite(firstStep) ? firstStep : activeIndex,
+        latestStep: latestStep >= 0 ? latestStep : activeIndex,
+        visitedAt,
+        newlyDiscovered,
+        isFrontier,
+        active: isActive,
+        activeRelated: !isActive && isActiveRelated,
+        upcoming,
+        affected: isAffected,
+        summary,
+        focusedSymbols: [...symSet],
+        hasPivot,
+        phaseTitle: phaseTitleForStep(isActive ? activeIndex : Math.max(0, latestStep)),
+        inDegree: totalIn,
+        outDegree: totalOut,
+        isCollapsedCluster: true,
+        collapsedFileCount: items.length,
+        collapsedFiles: items.map((it) => it.file)
+      };
+
+      nodes.push(clusterNode);
+      domainNodes.push(clusterNode);
+      nodeByFile.set(clusterFile, clusterNode);
+      maxRight = Math.max(maxRight, clusterNode.x + clusterNode.width);
+      maxBottom = Math.max(maxBottom, clusterNode.y + clusterNode.height);
+
+      const domainWidth = Math.max(
+        explorationNodeWidth + DOMAIN_PAD_X * 2,
+        maxRight - domainX + DOMAIN_PAD_X
+      );
+      const domainHeight = maxBottom - domainY + DOMAIN_PAD_BOTTOM;
+
+      domains.push({
+        id: moduleId,
+        name: meta.name,
+        color: meta.color,
+        x: domainX,
+        y: domainY,
+        width: domainWidth,
+        height: domainHeight,
+        fileCount: items.length,
+        stepCount: uniqueSteps.size,
+        row: rowIdx,
+        col: 0,
+        active: clusterNode.active || clusterNode.activeRelated,
+        upcoming: clusterNode.upcoming,
+        collapsed: true
+      });
+
+      cursorY = domainY + domainHeight + DOMAIN_GAP_Y;
+      return;
+    }
 
     const buildNode = (
       item: RawDiscovery,
@@ -1012,6 +1152,7 @@ export function buildExplorationGraph(
       nodes.push(node);
       domainNodes.push(node);
       nodeByFile.set(item.file, node);
+      fileToVisibleId.set(item.file, item.file);
       return node;
     };
 
@@ -1070,56 +1211,78 @@ export function buildExplorationGraph(
     cursorY = domainY + domainHeight + DOMAIN_GAP_Y;
   });
 
-  // Edges only between currently visible nodes
+  // Edges only between currently visible nodes (re-routing through collapsed module clusters)
   const edges: ExplorationEdge[] = [];
   const connectedPairs = new Set<string>();
+  const emittedEdgeKeys = new Set<string>();
   const markConnected = (a: string, b: string) => {
     connectedPairs.add(`${a}=>${b}`);
     connectedPairs.add(`${b}=>${a}`);
   };
+  const resolveVisible = (file: string): string | undefined => {
+    const mapped = fileToVisibleId.get(file);
+    return mapped && nodeByFile.has(mapped) ? mapped : undefined;
+  };
 
   for (const edge of graph?.edges ?? []) {
-    const fromNode = nodeByFile.get(edge.source);
-    const toNode = nodeByFile.get(edge.target);
-    if (fromNode && toNode) {
-      const upcoming = fromNode.upcoming || toNode.upcoming;
-      edges.push({
-        id: `dependency:${edge.id}`,
-        from: edge.source,
-        to: edge.target,
-        kind: "dependency",
-        relationship: edge.kind,
-        ...(edge.symbols?.length ? { symbols: edge.symbols } : {}),
-        activeRelated: Boolean(
-          activePrimary && (edge.source === activePrimary || edge.target === activePrimary)
-        ),
-        upcoming,
-        reached: !upcoming
-      });
-      markConnected(edge.source, edge.target);
-    }
+    const fromId = resolveVisible(edge.source);
+    const toId = resolveVisible(edge.target);
+    if (!fromId || !toId || fromId === toId) continue;
+    const dedupeKey = `dependency:${fromId}=>${toId}`;
+    if (emittedEdgeKeys.has(dedupeKey)) continue;
+    emittedEdgeKeys.add(dedupeKey);
+    const fromNode = nodeByFile.get(fromId)!;
+    const toNode = nodeByFile.get(toId)!;
+    const upcoming = fromNode.upcoming || toNode.upcoming;
+    edges.push({
+      id: `dependency:${fromId}=>${toId}`,
+      from: fromId,
+      to: toId,
+      kind: "dependency",
+      relationship: edge.kind,
+      ...(edge.symbols?.length ? { symbols: edge.symbols } : {}),
+      activeRelated: Boolean(
+        activePrimary && (edge.source === activePrimary || edge.target === activePrimary)
+      ),
+      upcoming,
+      reached: !upcoming
+    });
+    markConnected(fromId, toId);
   }
 
   for (const trail of trails.values()) {
     const { edge, earliestStep } = trail;
-    if (!nodeByFile.has(edge.from) || !nodeByFile.has(edge.to)) continue;
+    const fromId = resolveVisible(edge.from);
+    const toId = resolveVisible(edge.to);
+    if (!fromId || !toId || fromId === toId) continue;
+    const dedupeKey = `trail:${fromId}=>${toId}`;
+    if (emittedEdgeKeys.has(dedupeKey)) continue;
+    emittedEdgeKeys.add(dedupeKey);
     const upcoming = earliestStep > activeIndex;
     edges.push({
       ...edge,
+      id: fromId === edge.from && toId === edge.to ? edge.id : `trail:${JSON.stringify([fromId, toId])}`,
+      from: fromId,
+      to: toId,
       reached: earliestStep <= activeIndex,
       upcoming
     });
-    markConnected(edge.from, edge.to);
+    markConnected(fromId, toId);
   }
 
   for (const clue of clues.values()) {
-    if (!nodeByFile.has(clue.from) || !nodeByFile.has(clue.to)) continue;
-    if (connectedPairs.has(`${clue.from}=>${clue.to}`)) continue;
+    const fromId = resolveVisible(clue.from);
+    const toId = resolveVisible(clue.to);
+    if (!fromId || !toId || fromId === toId) continue;
+    if (connectedPairs.has(`${fromId}=>${toId}`)) continue;
+    const dedupeKey = `clue:${fromId}=>${toId}`;
+    if (emittedEdgeKeys.has(dedupeKey)) continue;
+    emittedEdgeKeys.add(dedupeKey);
     const upcoming = clue.stepIndex > activeIndex;
     edges.push({
-      id: `clue:${JSON.stringify([clue.from, clue.to])}`,
-      from: clue.from,
-      to: clue.to,
+      id: `clue:${JSON.stringify([fromId, toId])}`,
+      from: fromId,
+      to: toId,
       kind: "clue",
       stepIndex: clue.stepIndex,
       summary: clue.reason,
@@ -1130,12 +1293,17 @@ export function buildExplorationGraph(
   }
 
   if (showBlast && activeRaw) {
+    const activeVisibleId = resolveVisible(activeRaw.file);
     for (const file of affectedSet) {
-      if (!nodeByFile.has(file)) continue;
+      const targetVisibleId = resolveVisible(file);
+      if (!activeVisibleId || !targetVisibleId || activeVisibleId === targetVisibleId) continue;
+      const dedupeKey = `blast:${activeVisibleId}=>${targetVisibleId}`;
+      if (emittedEdgeKeys.has(dedupeKey)) continue;
+      emittedEdgeKeys.add(dedupeKey);
       edges.push({
-        id: `blast:${JSON.stringify([activeRaw.file, file])}`,
-        from: activeRaw.file,
-        to: file,
+        id: `blast:${JSON.stringify([activeVisibleId, targetVisibleId])}`,
+        from: activeVisibleId,
+        to: targetVisibleId,
         kind: "blast",
         active: true,
         reached: true,

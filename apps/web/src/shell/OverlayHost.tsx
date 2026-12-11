@@ -149,6 +149,7 @@ export function OverlayHost({
           onDeleteSaved={wb.deleteSavedSession}
           onOpenHandoffDrawer={onOpenHandoffDrawer}
           onExportInteractiveHtml={(target) => wb.exportInteractiveHtml(target, theme)}
+          onImportInteractiveHtml={(html, filename) => wb.importInteractiveHtml(html, filename)}
         />
       </Suspense>
     );

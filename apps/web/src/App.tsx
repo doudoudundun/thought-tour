@@ -55,6 +55,7 @@ const MAX_STEPS_STORAGE_KEY = "thought-tour:actor-max-steps";
 declare global {
   interface Window {
     __THOUGHT_TOUR_SURFACE__?: string;
+    __THOUGHT_TOUR_DESKTOP__?: boolean;
   }
 }
 
@@ -113,6 +114,9 @@ export function App() {
   const [folderBrowser, setFolderBrowser] = useState<{ initialDir?: string; notice?: string } | null>(null);
   const [quickJumpOpen, setQuickJumpOpen] = useState(false);
   const [reviewQueueOpen, setReviewQueueOpen] = useState(false);
+  const [htmlDropActive, setHtmlDropActive] = useState(false);
+  const htmlImportInputRef = useRef<HTMLInputElement | null>(null);
+  const htmlDragDepthRef = useRef(0);
   const codePaneRef = useRef<HTMLDivElement | null>(null);
   const onPaneDockedRef = useRef<(pane: WorkbenchPaneId) => void>(() => {});
 
@@ -557,6 +561,31 @@ export function App() {
     setFolderBrowser({ initialDir, notice });
   }, []);
 
+  useEffect(() => {
+    const onOpenFolder = () => {
+      setFolderBrowser({ initialDir: wb.graph?.repoRoot });
+    };
+    const onImportHtmlPrompt = () => {
+      htmlImportInputRef.current?.click();
+    };
+    window.addEventListener("thought-tour:open-folder-picker", onOpenFolder);
+    window.addEventListener("thought-tour:import-html-prompt", onImportHtmlPrompt);
+    return () => {
+      window.removeEventListener("thought-tour:open-folder-picker", onOpenFolder);
+      window.removeEventListener("thought-tour:import-html-prompt", onImportHtmlPrompt);
+    };
+  }, [wb.graph?.repoRoot]);
+
+  const isHtmlFileDrag = useCallback((dt: DataTransfer | null): boolean => {
+    if (!dt || !dt.types.includes("Files")) return false;
+    if (dt.items && dt.items.length > 0) {
+      return Array.from(dt.items).some(
+        (item) => item.kind === "file" && (item.type === "text/html" || item.type === "")
+      );
+    }
+    return true;
+  }, []);
+
   const handleOpenHandoffDrawer = useCallback(() => overlays.openDrawer("handoff"), [overlays]);
   const handleOpenDshDrawer = useCallback(() => overlays.openDrawer("dsh"), [overlays]);
   const handleOpenConfigDrawer = useCallback(() => overlays.openDrawer("config"), [overlays]);
@@ -957,7 +986,63 @@ export function App() {
   );
 
   return (
-    <div className={`app-stage${embedParams.isVsCodeEmbed ? " is-vscode-embed" : ""}`}>
+    <div
+      className={`app-stage${embedParams.isVsCodeEmbed ? " is-vscode-embed" : ""}`}
+      onDragEnter={(e) => {
+        if ((e.target as HTMLElement | null)?.closest(".chat-panel")) return;
+        if (!isHtmlFileDrag(e.dataTransfer)) return;
+        htmlDragDepthRef.current += 1;
+        setHtmlDropActive(true);
+      }}
+      onDragOver={(e) => {
+        if ((e.target as HTMLElement | null)?.closest(".chat-panel")) return;
+        if (!isHtmlFileDrag(e.dataTransfer)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+      }}
+      onDragLeave={(e) => {
+        if ((e.target as HTMLElement | null)?.closest(".chat-panel")) return;
+        if (!htmlDropActive) return;
+        htmlDragDepthRef.current = Math.max(0, htmlDragDepthRef.current - 1);
+        if (htmlDragDepthRef.current === 0) setHtmlDropActive(false);
+      }}
+      onDrop={(e) => {
+        htmlDragDepthRef.current = 0;
+        setHtmlDropActive(false);
+        if ((e.target as HTMLElement | null)?.closest(".chat-panel")) return;
+        const files = Array.from(e.dataTransfer?.files ?? []);
+        const htmlFile = files.find((f) => /\.html?$/i.test(f.name) || f.type === "text/html");
+        if (!htmlFile) return;
+        e.preventDefault();
+        void htmlFile
+          .text()
+          .then((html) => wb.importInteractiveHtml(html, htmlFile.name))
+          .catch(() => undefined);
+      }}
+    >
+      <input
+        ref={htmlImportInputRef}
+        type="file"
+        accept=".html,.htm,text/html"
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (!file) return;
+          void file
+            .text()
+            .then((html) => wb.importInteractiveHtml(html, file.name))
+            .catch(() => undefined);
+        }}
+      />
+      {htmlDropActive && (
+        <div className="html-drop-overlay" aria-live="polite">
+          <div className="html-drop-card">
+            <strong>松开即可将静态 HTML 导览回导为动态会话</strong>
+            <span>自动关联当前本地代码库，恢复迷雾图、完整源码、追问解说与 Review 批注</span>
+          </div>
+        </div>
+      )}
       <TopBar
         windowId={wb.windowId}
         windows={wb.windows}

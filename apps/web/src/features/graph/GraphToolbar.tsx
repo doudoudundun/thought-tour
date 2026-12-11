@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { FilterX, Layers, RotateCcw, SlidersHorizontal } from "lucide-react";
+import { Download, FilterX, FoldVertical, Image as ImageIcon, Layers, RotateCcw, SlidersHorizontal, UnfoldVertical } from "lucide-react";
 import type {
   ExplorationExcludedCandidate,
   ExplorationRevealScope
@@ -27,9 +27,14 @@ export interface GraphToolbarProps {
   hasMultiplePhases: boolean;
   hasSession: boolean;
   canClearSession: boolean;
+  collapsedModuleCount?: number;
+  exportingImage?: boolean;
   onChangeLens: (lens: "trail" | "blueprint") => void;
   onToggleCandidates: () => void;
   onToggleExcluded?: () => void;
+  onToggleCollapseAllModules?: () => void;
+  onExportSvg?: () => void;
+  onExportPng?: () => void;
   onChangeRevealScope: (scope: ExplorationRevealScope) => void;
   onClearSession?: () => void;
 }
@@ -61,9 +66,14 @@ export function GraphToolbar({
   hasMultiplePhases,
   hasSession,
   canClearSession,
+  collapsedModuleCount = 0,
+  exportingImage = false,
   onChangeLens,
   onToggleCandidates,
   onToggleExcluded,
+  onToggleCollapseAllModules,
+  onExportSvg,
+  onExportPng,
   onChangeRevealScope,
   onClearSession
 }: GraphToolbarProps) {
@@ -87,24 +97,22 @@ export function GraphToolbar({
     }
     window.addEventListener("mousedown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
-    const excludedTooltipList = excludedCandidates
-    .slice(0, 6)
-    .map((c) => `#${c.stepIndex + 1} ${c.file}`)
-    .join(" · ");
-  const excludedTooltip = excludedCandidates.length
-    ? `${showExcluded ? "点击收起已排噪分支" : "点击展开已排噪分支"}：${excludedTooltipList}${
-        excludedCandidates.length > 6 ? ` 等 ${excludedCandidates.length} 处` : ""
-      }`
-    : undefined;
-
-  return () => {
+    return () => {
       window.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [optionsOpen]);
 
+  const canExportGraph =
+    Boolean(onExportSvg || onExportPng) &&
+    (isBlueprintLens ? blueprintModuleCount > 0 : nodeCount > 0);
+  const canToggleFold = !isBlueprintLens && domainCount > 1 && Boolean(onToggleCollapseAllModules);
+  const allModulesCollapsed = domainCount > 0 && collapsedModuleCount >= domainCount;
+
   const showOptionsBtn =
     (!isBlueprintLens && (nodeCount > 0 || revealScope !== "built" || hasHiddenOrShownCandidates)) ||
+    canExportGraph ||
+    canToggleFold ||
     (hasSession && canClearSession);
 
   const badgeParts: string[] = [];
@@ -167,6 +175,28 @@ export function GraphToolbar({
       </div>
 
       <div className="exploration-hud-right">
+        {canToggleFold && (
+          <button
+            type="button"
+            className={`exploration-toolbar-btn${collapsedModuleCount > 0 ? " active" : ""}`}
+            onClick={onToggleCollapseAllModules}
+            title={
+              allModulesCollapsed
+                ? "展开全部模块域（也可点击单个模块标题栏独立折叠/展开）"
+                : "一键折叠全部模块域，仅保留模块级拓扑依赖（点击单个模块标题栏可单独展开）"
+            }
+          >
+            {allModulesCollapsed ? <UnfoldVertical size={12} /> : <FoldVertical size={12} />}
+            <span className="exploration-btn-label">
+              {allModulesCollapsed
+                ? "展开模块"
+                : collapsedModuleCount > 0
+                  ? `已折叠 ${collapsedModuleCount}/${domainCount}`
+                  : "折叠模块"}
+            </span>
+          </button>
+        )}
+
         {!isBlueprintLens && excludedCandidates.length > 0 && onToggleExcluded && (
           <button
             type="button"
@@ -240,7 +270,7 @@ export function GraphToolbar({
                   </div>
                 )}
 
-                {(!isBlueprintLens && hasHiddenOrShownCandidates) || (hasSession && onClearSession) ? (
+                {(!isBlueprintLens && hasHiddenOrShownCandidates) || canExportGraph || (hasSession && onClearSession) ? (
                   <div className="graph-options-actions">
                     {!isBlueprintLens && hasHiddenOrShownCandidates && (
                       <button
@@ -261,6 +291,38 @@ export function GraphToolbar({
                             ? `收起搜索线索 (${visibleCandidateCount})`
                             : `展开 +${hiddenCandidateCount} 线索`}
                         </span>
+                      </button>
+                    )}
+
+                    {canExportGraph && onExportSvg && (
+                      <button
+                        type="button"
+                        className="exploration-toolbar-btn"
+                        disabled={exportingImage}
+                        onClick={() => {
+                          setOptionsOpen(false);
+                          onExportSvg();
+                        }}
+                        title="导出高清矢量 SVG 架构图（可直接放入文档、Figma 或 PR 评论）"
+                      >
+                        <Download size={12} />
+                        <span>导出 SVG</span>
+                      </button>
+                    )}
+
+                    {canExportGraph && onExportPng && (
+                      <button
+                        type="button"
+                        className="exploration-toolbar-btn"
+                        disabled={exportingImage}
+                        onClick={() => {
+                          setOptionsOpen(false);
+                          onExportPng();
+                        }}
+                        title="导出 2x 高清 PNG 架构图"
+                      >
+                        <ImageIcon size={12} />
+                        <span>{exportingImage ? "导出 PNG…" : "导出 PNG"}</span>
                       </button>
                     )}
 

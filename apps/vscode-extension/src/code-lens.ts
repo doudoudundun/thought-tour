@@ -57,7 +57,10 @@ export class TourCodeLensProvider implements vscode.CodeLensProvider, vscode.Dis
     const hasMatchingStep = session.steps.some(
       (step) => step.actionKind !== "glob" && step.primaryFile === relPath
     );
-    if (!hasMatchingStep) return [];
+    const hasMatchingReview = (session.reviewAnnotations ?? []).some(
+      (rev) => !rev.resolved && rev.file === relPath
+    );
+    if (!hasMatchingStep && !hasMatchingReview) return [];
 
     const activeIndex = Math.max(0, Math.min(session.activeStepIndex, session.steps.length - 1));
     const activeStep = session.steps[activeIndex];

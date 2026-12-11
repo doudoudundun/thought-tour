@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import * as path from "node:path";
 import * as vscode from "vscode";
-import type { ChatAttachment, ChatAttachmentSource, TourStep } from "@thought-tour/shared";
+import type { ChatAttachment, ChatAttachmentSource, ReviewAnnotationKind, TourStep } from "@thought-tour/shared";
 import {
   BINARY_EXT_RE,
   IMAGE_EXT_MIME,
@@ -463,6 +463,87 @@ export function activate(context: vscode.ExtensionContext): void {
     return workbench.workspaceRoot ?? vscode.workspace.workspaceFolders?.find(({ uri }) => uri.scheme === "file")?.uri.fsPath;
   }
 
+  async function addReviewAnnotationCommand(editor = vscode.window.activeTextEditor): Promise<void> {
+    if (!editor || editor.document.uri.scheme !== "file" || editor.selection.isEmpty) {
+      void vscode.window.showWarningMessage("请先在本地代码文件中选中需要批注的代码行。");
+      return;
+    }
+    const kindPick = await vscode.window.showQuickPick<
+      vscode.QuickPickItem & { value: ReviewAnnotationKind }
+    >(
+      [
+        { label: "$(warning) 风险 (Risk)", description: "边界条件、并发、性能或安全隐患", value: "risk" },
+        { label: "$(bug) 缺陷 (Bug)", description: "明确的逻辑错误或崩溃问题", value: "bug" },
+        { label: "$(lightbulb) 建议 (Suggestion)", description: "架构解耦、命名或可读性改进", value: "suggestion" },
+        { label: "$(question) 疑问 (Question)", description: "需要作者或 Agent 澄清的设计意图", value: "question" }
+      ],
+      { placeHolder: "选择 Review 批注类型" }
+    );
+    if (!kindPick) return;
+
+    const comment = await vscode.window.showInputBox({
+      prompt: "输入 Review 批注内容（将同步到 ThoughtTour Review 清单，可一键生成 Fix Prompt）",
+      placeHolder: "例如：这里缺少空值校验，建议在入口提前返回 400",
+      validateInput: (val) => (val.trim() ? undefined : "批注内容不能为空")
+    });
+    if (!comment?.trim()) return;
+
+    try {
+      const endpoint = localEndpoint();
+      const activeRoot = workspaceRootFor(editor, true);
+      const attached = await localServer.attach(endpoint, activeRoot);
+      const root = attached.root;
+      activeWindowId = attached.windowId;
+
+      const [canonicalRoot, canonicalFile] = await Promise.all([
+        root && realpath(root).catch(() => undefined),
+        realpath(editor.document.uri.fsPath).catch(() => undefined)
+      ]);
+      const relPath = canonicalRoot && canonicalFile && repositoryRelative(canonicalRoot, canonicalFile);
+      if (!relPath) {
+        void vscode.window.showErrorMessage("选中的代码需要位于 ThoughtTour 当前工作区内的非敏感文件中。");
+        return;
+      }
+
+      const startLine = editor.selection.start.line + 1;
+      const endLine = Math.max(
+        startLine,
+        editor.selection.end.line + (editor.selection.end.character === 0 ? 0 : 1)
+      );
+      const codeSnippet = editor.document.getText(editor.selection).slice(0, 1200);
+      const query = activeWindowId && activeWindowId !== "default"
+        ? `?win=${encodeURIComponent(activeWindowId)}`
+        : "";
+      const res = await fetch(`${endpoint.httpBase}/api/session/reviews${query}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          file: relPath,
+          startLine,
+          endLine,
+          kind: kindPick.value,
+          comment: comment.trim(),
+          codeSnippet,
+          stepIndex: getActiveStep()?.index
+        }),
+        redirect: "error",
+        signal: AbortSignal.timeout(8_000)
+      });
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || `保存批注失败（HTTP ${res.status}），请先在工作台打开或导入会话。`);
+      }
+      wsClient.connect(wsUrlWithWindow(endpoint, activeWindowId));
+      void vscode.window.showInformationMessage(
+        `已添加 ThoughtTour Review 批注：${relPath}:L${startLine}${endLine > startLine ? `–${endLine}` : ""}`
+      );
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : "添加 Review 批注失败。";
+      output.appendLine(`[ThoughtTour] ${msg}`);
+      void vscode.window.showErrorMessage(msg);
+    }
+  }
+
   function showWorkbench(
     editor = vscode.window.activeTextEditor,
     ask = false,
@@ -609,6 +690,9 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("thoughtTour.restartServer", () => restartServer()),
     vscode.commands.registerCommand("thoughtTour.askSelection", () =>
       showWorkbench(vscode.window.activeTextEditor, true)
+    ),
+    vscode.commands.registerCommand("thoughtTour.addReviewAnnotation", () =>
+      addReviewAnnotationCommand(vscode.window.activeTextEditor)
     ),
     vscode.commands.registerCommand("thoughtTour.nextStep", () => wsClient.send({ type: "nav.next" })),
     vscode.commands.registerCommand("thoughtTour.prevStep", () => wsClient.send({ type: "nav.prev" })),

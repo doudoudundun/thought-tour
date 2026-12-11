@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
   Download,
@@ -53,6 +53,7 @@ interface DshDrawerProps {
   onDeleteSaved: (sessionId: string) => Promise<void>;
   onOpenHandoffDrawer?: () => void;
   onExportInteractiveHtml?: (session: TourSession) => Promise<void> | void;
+  onImportInteractiveHtml?: (html: string, filename?: string) => Promise<unknown>;
 }
 
 const SOURCE_LABELS: Record<SavedSessionSummary["sourceKind"], string> = {
@@ -63,7 +64,8 @@ const SOURCE_LABELS: Record<SavedSessionSummary["sourceKind"], string> = {
   "dsh-live": "DSH Live",
   "agent-replay": "Agent 回放",
   "agent-live": "Agent Live",
-  "git-diff": "Git/PR 导览"
+  "git-diff": "Git/PR 导览",
+  "html-import": "HTML 回导"
 };
 
 const SEARCH_FIELD_LABELS: Record<string, string> = {
@@ -111,8 +113,11 @@ export function DshDrawer({
   onFocusWindow,
   onDeleteSaved,
   onOpenHandoffDrawer,
-  onExportInteractiveHtml
+  onExportInteractiveHtml,
+  onImportInteractiveHtml
 }: DshDrawerProps) {
+  const htmlInputRef = useRef<HTMLInputElement | null>(null);
+  const [importingHtml, setImportingHtml] = useState(false);
   const [tab, setTab] = useState<"saved" | "dsh">("saved");
   const [query, setQuery] = useState("");
   const [repoFilter, setRepoFilter] = useState<"all" | "current">("all");
@@ -343,6 +348,38 @@ export function DshDrawer({
             </p>
           </div>
           <div className="drawer-header-actions">
+            {onImportInteractiveHtml && (
+              <>
+                <input
+                  ref={htmlInputRef}
+                  type="file"
+                  accept=".html,.htm,text/html"
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = "";
+                    if (!file) return;
+                    setImportingHtml(true);
+                    void file
+                      .text()
+                      .then((html) => onImportInteractiveHtml(html, file.name))
+                      .then(() => onClose())
+                      .catch(() => undefined)
+                      .finally(() => setImportingHtml(false));
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={importingHtml}
+                  onClick={() => htmlInputRef.current?.click()}
+                  title="将 ThoughtTour 导出的离线静态 HTML 导览回导为可交互、可追问、可续跑的动态会话"
+                >
+                  <FileCode2 size={13} />
+                  <span>{importingHtml ? "回导中…" : "导入静态 HTML"}</span>
+                </button>
+              </>
+            )}
             {onOpenHandoffDrawer && (
               <button
                 type="button"

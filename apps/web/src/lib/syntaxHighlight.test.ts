@@ -196,4 +196,32 @@ describe("syntaxHighlight tokenizer", () => {
     expect(pairs(rsLines[2])).toContain('str:r#"hi"#');
     expect(pairs(rsLines[2])).toContain("str:'x'");
   });
+
+  it("tokenizes Swift, Dart, PHP, and Ruby keywords, comments, and types", () => {
+    const swiftLines = tokenizeDocument("public actor AuthActor { func verify() async -> Bool { return true } }", "swift");
+    expect(pairs(swiftLines[0])).toContain("kw:public");
+    expect(pairs(swiftLines[0])).toContain("kw:actor");
+    expect(pairs(swiftLines[0])).toContain("type:AuthActor");
+    expect(pairs(swiftLines[0])).toContain("fn:verify");
+    expect(pairs(swiftLines[0])).toContain("type:Bool");
+
+    const dartLines = tokenizeDocument("Future<String> fetchUser() async => 'ok'; // note", "dart");
+    expect(pairs(dartLines[0])).toContain("type:Future");
+    expect(pairs(dartLines[0])).toContain("type:String");
+    expect(pairs(dartLines[0])).toContain("fn:fetchUser");
+    expect(pairs(dartLines[0])).toContain("com:// note");
+
+    const phpLines = tokenizeDocument("namespace App\\Auth; function check(): bool { # ok\n return true; }", "php");
+    expect(pairs(phpLines[0])).toContain("kw:namespace");
+    expect(pairs(phpLines[0])).toContain("kw:function");
+    expect(pairs(phpLines[0])).toContain("fn:check");
+    expect(pairs(phpLines[0])).toContain("com:# ok");
+
+    const rbLines = tokenizeDocument("module Auth\n  def verify(token) # check\n    true\n  end\nend", "ruby");
+    expect(pairs(rbLines[0])).toContain("kw:module");
+    expect(pairs(rbLines[0])).toContain("type:Auth");
+    expect(pairs(rbLines[1])).toContain("kw:def");
+    expect(pairs(rbLines[1])).toContain("fn:verify");
+    expect(pairs(rbLines[1])).toContain("com:# check");
+  });
 });

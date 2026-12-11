@@ -220,5 +220,47 @@ describe("codeNavigation", () => {
     const findTicks = markers.filter((m) => m.kind === "find");
     expect(findTicks.length).toBeGreaterThan(20);
     expect(findTicks.length).toBeLessThan(120);
+
+    const markersWithReviews = buildOverviewRulerMarkers({
+      totalLines: 1200,
+      displayedFile: "traceperf/orchestrator.py",
+      session,
+      activeStep: s8,
+      reviewAnnotations: [
+        {
+          id: "r1",
+          file: "traceperf/orchestrator.py",
+          startLine: 140,
+          endLine: 145,
+          kind: "bug",
+          comment: "空指针风险",
+          createdAt: "2026-12-11T00:00:00Z"
+        },
+        {
+          id: "r2",
+          file: "traceperf/orchestrator.py",
+          startLine: 200,
+          endLine: 202,
+          kind: "suggestion",
+          comment: "已处理",
+          resolved: true,
+          createdAt: "2026-12-11T00:00:00Z"
+        },
+        {
+          id: "r3",
+          file: "other.py",
+          startLine: 10,
+          endLine: 10,
+          kind: "risk",
+          comment: "其他文件",
+          createdAt: "2026-12-11T00:00:00Z"
+        }
+      ]
+    });
+    const reviewMarkers = markersWithReviews.filter((m) => m.kind === "review");
+    expect(reviewMarkers).toHaveLength(1);
+    expect(reviewMarkers[0]?.startLine).toBe(140);
+    expect(reviewMarkers[0]?.endLine).toBe(145);
+    expect(reviewMarkers[0]?.label).toContain("[缺陷 Bug]");
   });
 });

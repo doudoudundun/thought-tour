@@ -1954,13 +1954,60 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
           }
         })
       );
-      downloadInteractiveTourHtml(targetSession, {
+      const result = await downloadInteractiveTourHtml(targetSession, {
         graph,
         fileSnippets: snippets,
         theme
       });
+      if (result.savedPath) {
+        setWindowNotice(`已导出离线交互式 HTML 至 ${result.savedPath}`);
+      }
     },
     [graph, session]
+  );
+
+  const importInteractiveHtml = useCallback(
+    async (html: string, filename?: string) => {
+      const epoch = windowEpochRef.current;
+      setError(null);
+      try {
+        const res = await apiFetch<{
+          session: TourSession;
+          workspaceMatch: {
+            repoRoot: string | null;
+            repoName: string;
+            matchedFiles: string[];
+            missingFiles: string[];
+            totalFiles: number;
+          };
+          skippedSecretFiles: string[];
+        }>("/api/session/import-html", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ html, ...(filename ? { filename } : {}) })
+        });
+        if (windowEpochRef.current !== epoch) return null;
+        replaceSession(res.session);
+        void fetchSavedSessions().catch(() => undefined);
+        const { matchedFiles, missingFiles, totalFiles, repoName } = res.workspaceMatch;
+        const matchSummary =
+          totalFiles === 0
+            ? `已回导为动态会话（${res.session.steps.length} 步）`
+            : missingFiles.length === 0
+              ? `已回导为动态会话（已关联本地 ${matchedFiles.length}/${totalFiles} 个源码文件）`
+              : matchedFiles.length > 0
+                ? `已回导为动态会话（已关联 ${matchedFiles.length}/${totalFiles} 个本地文件，其余 ${missingFiles.length} 个使用内嵌快照）`
+                : `已回导为动态会话（使用内嵌源码快照；打开本地仓库「${repoName}」后可自动关联完整代码与调用链）`;
+        setWindowNotice(matchSummary);
+        return res;
+      } catch (err) {
+        if (windowEpochRef.current !== epoch) return null;
+        const message = err instanceof Error ? err.message : "导入静态 HTML 导览失败";
+        setError(message);
+        throw err;
+      }
+    },
+    [fetchSavedSessions, replaceSession]
   );
 
   const inspectFile = useCallback((relPath: string, line?: number) => {
@@ -2054,6 +2101,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
     createGitWalkthrough,
     creatingGitWalkthrough,
     exportInteractiveHtml,
+    importInteractiveHtml,
     releaseUpdate,
     dismissReleaseUpdate,
     refreshDossier,

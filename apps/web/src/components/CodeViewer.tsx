@@ -60,6 +60,7 @@ import {
   shouldAutoJumpDefinition,
   type SymbolDefinitionCandidate
 } from "../features/code/codeNavigation.js";
+import { REVIEW_KIND_LABELS } from "../lib/reviewPrompt.js";
 import { tokenizeDocumentCached } from "../lib/syntaxHighlight.js";
 import { findMatchesInDiff, type DiffLayout } from "../lib/diffPresentation.js";
 import {
@@ -1785,6 +1786,38 @@ export const CodeViewer = memo(function CodeViewer({
     [isVirtualized, tokenizedLines.length]
   );
 
+  const fileReviewState = useMemo(() => {
+    const byStartLine = new Map<number, ReviewAnnotation[]>();
+    const coveredKind = new Map<number, ReviewAnnotationKind>();
+    const fileItems: ReviewAnnotation[] = [];
+    if (!displayedFile || !reviewAnnotations.length) {
+      return { fileItems, byStartLine, coveredKind };
+    }
+    const severity: Record<ReviewAnnotationKind, number> = {
+      bug: 4,
+      risk: 3,
+      suggestion: 2,
+      question: 1
+    };
+    for (const item of reviewAnnotations) {
+      if (item.file !== displayedFile) continue;
+      fileItems.push(item);
+      if (item.resolved) continue;
+      const list = byStartLine.get(item.startLine);
+      if (list) list.push(item);
+      else byStartLine.set(item.startLine, [item]);
+      const start = Math.max(1, item.startLine);
+      const end = Math.max(start, Math.min(start + 200, item.endLine));
+      for (let ln = start; ln <= end; ln++) {
+        const cur = coveredKind.get(ln);
+        if (!cur || severity[item.kind] > severity[cur]) {
+          coveredKind.set(ln, item.kind);
+        }
+      }
+    }
+    return { fileItems, byStartLine, coveredKind };
+  }, [displayedFile, reviewAnnotations]);
+
   const overviewMarkers = useMemo(() => {
     if (showDiff || tokenizedLines.length === 0) return [];
     const bridgeLines = bridgeBookmarks.map((b) => b.line);
@@ -1799,12 +1832,14 @@ export const CodeViewer = memo(function CodeViewer({
       bridgeLines,
       hitLines: sortedHitLines,
       findMatchLines: findLineList,
-      selectionMatchLines: selLineList
+      selectionMatchLines: selLineList,
+      reviewAnnotations: fileReviewState.fileItems
     });
   }, [
     activeStep,
     bridgeBookmarks,
     displayedFile,
+    fileReviewState.fileItems,
     findMatchLines,
     findOpen,
     selectionOccurrenceLines,
@@ -2558,6 +2593,8 @@ export const CodeViewer = memo(function CodeViewer({
             const isFindMatchLine = findOpen && findMatchLines.has(ln);
             const isActiveFindLine = findOpen && activeFindMatch?.line === ln;
             const isSelectionOccLine = selectionOccurrenceLines.has(ln);
+            const reviewKind = fileReviewState.coveredKind.get(ln);
+            const lineReviews = fileReviewState.byStartLine.get(ln);
             const dim =
               focusMode &&
               anchorLine !== undefined &&
@@ -2566,6 +2603,7 @@ export const CodeViewer = memo(function CodeViewer({
               !isFindMatchLine &&
               !isSelectionOccLine &&
               !bridgeBookmark &&
+              !reviewKind &&
               !inHoverContext &&
               Math.abs(ln - anchorLine) > 4;
             const hoverHighlighted =
@@ -2598,11 +2636,29 @@ export const CodeViewer = memo(function CodeViewer({
                   isHoverTargetLine ? " hover-target" : ""
                 }${isActiveFindLine ? " find-active-line" : ""}${
                   bridgeBookmark ? " bridge-line" : ""
+                }${reviewKind ? ` has-review is-review-${reviewKind}` : ""}${
+                  lineReviews?.length ? " has-review-flag" : ""
                 }${dim ? " dim" : ""}`}
               >
                 <span className="code-ln" aria-hidden="true">
                   {ln}
                 </span>
+                {lineReviews && lineReviews.length > 0 && (
+                  <button
+                    type="button"
+                    className={`code-review-gutter-pill is-${reviewKind ?? lineReviews[0].kind}${
+                      bridgeBookmark ? " is-beside-bridge" : ""
+                    }`}
+                    onClick={() => onOpenReviewQueue?.()}
+                    title={lineReviews
+                      .map((r) => `[${REVIEW_KIND_LABELS[r.kind]}] L${r.startLine}${r.endLine > r.startLine ? `–${r.endLine}` : ""}: ${r.comment}`)
+                      .join("\n")}
+                    aria-label={`查看第 ${ln} 行的 ${lineReviews.length} 条 Review 批注`}
+                  >
+                    <Flag size={10} />
+                    {lineReviews.length > 1 && <span>{lineReviews.length}</span>}
+                  </button>
+                )}
                 {bridgeBookmark && (
                   <button
                     type="button"

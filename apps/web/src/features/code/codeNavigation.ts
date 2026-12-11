@@ -1,16 +1,19 @@
 import {
   isNoisePath,
   type CodeGraph,
+  type ReviewAnnotation,
   type SymbolKind,
   type TourSession,
   type TourStep
 } from "@thought-tour/shared";
 import { isIdentChar } from "../../lib/textHelpers.js";
+import { REVIEW_KIND_LABELS } from "../../lib/reviewPrompt.js";
 
 export type OverviewMarkerKind =
   | "other-step"
   | "active-focus"
   | "bridge"
+  | "review"
   | "hit"
   | "find"
   | "selection";
@@ -36,6 +39,7 @@ export interface BuildOverviewRulerInput {
   hitLines?: readonly number[];
   findMatchLines?: readonly number[];
   selectionMatchLines?: readonly number[];
+  reviewAnnotations?: readonly ReviewAnnotation[];
 }
 
 function clampPct(value: number): number {
@@ -163,6 +167,26 @@ export function buildOverviewRulerMarkers(input: BuildOverviewRulerInput): Overv
       heightPct: toHeight(ln, ln),
       label: `相同变量 L${ln}`
     });
+  }
+
+  // 7. Unresolved inline Review Annotations on this file
+  if (displayedFile && input.reviewAnnotations?.length) {
+    for (const item of input.reviewAnnotations) {
+      if (item.resolved || item.file !== displayedFile) continue;
+      const start = Math.max(1, Math.min(totalLines, item.startLine));
+      const end = Math.max(start, Math.min(totalLines, item.endLine));
+      const rangeText = end > start ? `L${start}–${end}` : `L${start}`;
+      const preview = item.comment.replace(/\s+/g, " ").trim().slice(0, 48);
+      markers.push({
+        id: `review-${item.id}`,
+        kind: "review",
+        startLine: start,
+        endLine: end,
+        topPct: toTop(start),
+        heightPct: toHeight(start, end),
+        label: `[${REVIEW_KIND_LABELS[item.kind]}] ${rangeText}${preview ? ` · ${preview}` : ""}`
+      });
+    }
   }
 
   return markers;

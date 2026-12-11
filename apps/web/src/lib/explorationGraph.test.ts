@@ -772,4 +772,34 @@ describe("exploration graph", () => {
     expect(hop.label).toContain("第 2 轮");
     expect(describeExplorationEdge(hop, graph).badge).toContain("新轮次 · 第 2 轮");
   });
+
+  it("collapses modules into cluster nodes, suppresses internal self-loops, and re-routes cross-module edges", () => {
+    const collapsed = buildExplorationGraph(graph, session(4, steps), {
+      collapsedModules: new Set(["apps/server"])
+    });
+
+    const serverDomain = collapsed.domains.find((d) => d.id === "apps/server")!;
+    expect(serverDomain.collapsed).toBe(true);
+    expect(serverDomain.fileCount).toBe(2);
+
+    const clusterNode = collapsed.nodes.find((n) => n.isCollapsedCluster && n.moduleId === "apps/server")!;
+    expect(clusterNode).toBeDefined();
+    expect(clusterNode.collapsedFileCount).toBe(2);
+    expect(clusterNode.collapsedFiles).toEqual([serverEntry, loader]);
+    expect(clusterNode.active).toBe(true);
+    expect(clusterNode.kind).toBe("edited");
+
+    // Individual nodes inside apps/server are collapsed away
+    expect(collapsed.nodes.some((n) => n.file === serverEntry)).toBe(false);
+    expect(collapsed.nodes.some((n) => n.file === loader)).toBe(false);
+    // Narrator module remains expanded
+    expect(collapsed.nodes.some((n) => n.file === narratorCore)).toBe(true);
+
+    // Internal edges within apps/server must NOT become self-loops
+    expect(collapsed.edges.some((e) => e.from === clusterNode.file && e.to === clusterNode.file)).toBe(false);
+    // Cross-module dependency & trail edges are re-routed cleanly to/from cluster node
+    expect(
+      collapsed.edges.some((e) => e.from === clusterNode.file && e.to === narratorCore)
+    ).toBe(true);
+  });
 });

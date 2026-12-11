@@ -166,4 +166,46 @@ describe("quickJump", () => {
     expect(categories.has("file")).toBe(true);
     expect(categories.has("symbol")).toBe(true);
   });
+
+  it("indexes and searches inline Review Annotations with unresolved prioritized", () => {
+    const withReviews: TourSession = {
+      ...session,
+      reviewAnnotations: [
+        {
+          id: "rev-1",
+          file: "traceperf/orchestrator.py",
+          startLine: 130,
+          endLine: 136,
+          kind: "bug",
+          comment: "cancel_requested 竞态条件未加锁",
+          createdAt: "2026-12-11T00:00:00Z"
+        },
+        {
+          id: "rev-2",
+          file: "traceperf/constants.py",
+          startLine: 5,
+          endLine: 5,
+          kind: "suggestion",
+          comment: "cancel_requested 常量命名已解决",
+          resolved: true,
+          createdAt: "2026-12-11T00:00:00Z"
+        }
+      ]
+    };
+
+    const hits = searchQuickJumpItems({
+      query: "cancel_requested",
+      category: "review",
+      session: withReviews,
+      graph,
+      workspaceFiles: []
+    });
+    expect(hits).toHaveLength(2);
+    expect(hits[0]?.id).toBe("review:rev-1");
+    expect(hits[0]?.file).toBe("traceperf/orchestrator.py");
+    expect(hits[0]?.line).toBe(130);
+    expect(hits[0]?.badge).toContain("缺陷");
+    expect(hits[1]?.badge).toContain("建议");
+    expect(hits[1]?.badge).toContain("✓");
+  });
 });

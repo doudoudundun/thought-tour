@@ -56,6 +56,7 @@ export interface TrailLayerProps {
   onSetManualCamera: (camera: Camera) => void;
   onSelectFile: (relPath: string) => void;
   onSelectStep?: (stepIndex: number) => void;
+  onToggleModuleCollapse?: (moduleId: string) => void;
 }
 
 /**
@@ -91,7 +92,8 @@ export function TrailLayer({
   onHoverEdge,
   onSetManualCamera,
   onSelectFile,
-  onSelectStep
+  onSelectStep,
+  onToggleModuleCollapse
 }: TrailLayerProps) {
   const metadata = useMemo(() => new Map(graph?.nodes.map((node) => [node.id, node])), [graph]);
   const inspectKey = hoveredFile ?? focusedFile;
@@ -158,15 +160,16 @@ export function TrailLayer({
             transform: `translate(${camera.x}px, ${camera.y}px) scale(${camera.scale})`
           }}
         >
-          <g className="exploration-domains" aria-hidden="true">
+          <g className="exploration-domains">
             {domains.map((domain) => {
               const metaText = `${domain.fileCount} 文件${domain.stepCount ? ` · ${domain.stepCount} 步` : ""}`;
               const metaWidth = Math.ceil(estimateTextWidth(metaText, 6.2, 10.2)) + 16;
-              const titleAvailW = Math.max(80, domain.width - 38 - metaWidth);
+              const titleAvailW = Math.max(80, domain.width - 52 - metaWidth);
+              const chevron = domain.collapsed ? "▸" : "▾";
               return (
                 <g
                   key={domain.id}
-                  className={`exploration-domain-wrap${domain.active ? " is-active" : ""}${domain.upcoming ? " is-upcoming" : ""}`}
+                  className={`exploration-domain-wrap${domain.active ? " is-active" : ""}${domain.upcoming ? " is-upcoming" : ""}${domain.collapsed ? " is-collapsed" : ""}`}
                   style={{
                     transform: `translate(${domain.x}px, ${domain.y}px)`,
                     "--domain-color": domain.color
@@ -178,24 +181,65 @@ export function TrailLayer({
                     height={domain.height}
                     rx={13}
                   />
-                  <circle cx={14} cy={15} r={3.5} fill={domain.color} fillOpacity={0.9} />
-                  <text
-                    x={24}
-                    y={15}
-                    dominantBaseline="central"
-                    className="domain-title"
+                  <g
+                    className="domain-header-toggle"
+                    data-domain-toggle={domain.id}
+                    role={onToggleModuleCollapse ? "button" : undefined}
+                    tabIndex={onToggleModuleCollapse ? 0 : undefined}
+                    aria-label={
+                      domain.collapsed
+                        ? `展开模块 ${domain.name}（${domain.fileCount} 个文件）`
+                        : `折叠模块 ${domain.name}（${domain.fileCount} 个文件）`
+                    }
+                    aria-expanded={!domain.collapsed}
+                    onClick={() => onToggleModuleCollapse?.(domain.id)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        onToggleModuleCollapse?.(domain.id);
+                      }
+                    }}
                   >
-                    {clipTextByWidth(domain.name, titleAvailW, 6.8, 11)}
-                  </text>
-                  <text
-                    x={domain.width - 12}
-                    y={15}
-                    textAnchor="end"
-                    dominantBaseline="central"
-                    className="domain-meta"
-                  >
-                    {metaText}
-                  </text>
+                    <title>
+                      {domain.collapsed
+                        ? `点击展开模块 ${domain.name}`
+                        : `点击折叠模块 ${domain.name}`}
+                    </title>
+                    <rect
+                      x={2}
+                      y={2}
+                      width={Math.max(40, domain.width - 4)}
+                      height={26}
+                      rx={10}
+                      fill="transparent"
+                    />
+                    <text
+                      x={12}
+                      y={15}
+                      dominantBaseline="central"
+                      className="domain-chevron"
+                    >
+                      {chevron}
+                    </text>
+                    <circle cx={26} cy={15} r={3.5} fill={domain.color} fillOpacity={0.9} />
+                    <text
+                      x={36}
+                      y={15}
+                      dominantBaseline="central"
+                      className="domain-title"
+                    >
+                      {clipTextByWidth(domain.name, titleAvailW, 6.8, 11)}
+                    </text>
+                    <text
+                      x={domain.width - 12}
+                      y={15}
+                      textAnchor="end"
+                      dominantBaseline="central"
+                      className="domain-meta"
+                    >
+                      {metaText}
+                    </text>
+                  </g>
                 </g>
               );
             })}
@@ -327,7 +371,90 @@ export function TrailLayer({
               hoveredEdge !== null &&
               (hoveredEdge.from === entry.file || hoveredEdge.to === entry.file);
             const isEdgeDim = hoveredEdge !== null && !isEdgeEndpoint;
-            const baseNodeClass = `exploration-node ${entry.kind} is-${entry.lane}${entry.excluded ? " is-excluded" : ""}${entry.active ? " is-current" : ""}${entry.activeRelated ? " is-step-related" : ""}${entry.upcoming ? " is-upcoming" : ""}${entry.affected ? " is-affected" : ""}${displayedFile === entry.file ? " is-open" : ""}${entry.newlyDiscovered ? " is-new" : ""}${entry.hasPivot ? " has-pivot" : ""}${isEdgeEndpoint ? " is-edge-endpoint" : ""}${isEdgeDim ? " is-edge-dim" : ""}`;
+            const baseNodeClass = `exploration-node ${entry.kind} is-${entry.lane}${entry.isCollapsedCluster ? " is-collapsed-cluster" : ""}${entry.excluded ? " is-excluded" : ""}${entry.active ? " is-current" : ""}${entry.activeRelated ? " is-step-related" : ""}${entry.upcoming ? " is-upcoming" : ""}${entry.affected ? " is-affected" : ""}${displayedFile === entry.file ? " is-open" : ""}${entry.newlyDiscovered ? " is-new" : ""}${entry.hasPivot ? " has-pivot" : ""}${isEdgeEndpoint ? " is-edge-endpoint" : ""}${isEdgeDim ? " is-edge-dim" : ""}`;
+
+            if (entry.isCollapsedCluster) {
+              const fileCount = entry.collapsedFileCount ?? entry.collapsedFiles?.length ?? 0;
+              const badgeText = `展开 ${fileCount} 文件`;
+              const badgeW = Math.max(66, Math.ceil(estimateTextWidth(badgeText, 6.2, 10.2)) + 16);
+              const titleAvail = Math.max(80, entry.width - 28 - badgeW - 8);
+              const clusterTitle =
+                domains.find((d) => d.id === entry.moduleId)?.name ?? entry.moduleId;
+              return (
+                <g
+                  key={entry.file}
+                  className="exploration-node-wrap"
+                  style={{ transform: `translate(${entry.x}px, ${entry.y}px)` }}
+                >
+                  <g
+                    data-file={entry.file}
+                    data-domain-toggle={entry.moduleId}
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`展开已折叠模块 ${clusterTitle}（${fileCount} 个文件）`}
+                    className={baseNodeClass}
+                    onMouseEnter={() => {
+                      onHoverEdge(null);
+                      onHoverFile(entry.file);
+                    }}
+                    onMouseLeave={() => onHoverFile(null)}
+                    onClick={() => onToggleModuleCollapse?.(entry.moduleId)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        onToggleModuleCollapse?.(entry.moduleId);
+                      }
+                    }}
+                  >
+                    <rect
+                      className="node-halo"
+                      x="-4"
+                      y="-4"
+                      width={entry.width + 8}
+                      height={entry.height + 8}
+                      rx="13"
+                    />
+                    <rect
+                      className="node-body"
+                      width={entry.width}
+                      height={entry.height}
+                      rx="9"
+                    />
+                    <rect
+                      x="1.5"
+                      y="7"
+                      width="3.5"
+                      height={entry.height - 14}
+                      rx="1.75"
+                      fill={entry.moduleColor}
+                      opacity={0.95}
+                    />
+                    <circle className="node-indicator" cx="15" cy="18" r="3" />
+                    <svg x="23" y="5" width={titleAvail} height="24" overflow="hidden">
+                      <text y="13" dominantBaseline="central" className="node-name">
+                        {clipTextByWidth(clusterTitle, titleAvail, 7.0, 11.4)}
+                      </text>
+                    </svg>
+                    <g className="node-action-tag is-deps">
+                      <rect x={entry.width - badgeW - 10} y="10" width={badgeW} height="16" rx="4" />
+                      <text
+                        x={entry.width - badgeW / 2 - 10}
+                        y="18"
+                        textAnchor="middle"
+                        dominantBaseline="central"
+                      >
+                        {badgeText}
+                      </text>
+                    </g>
+                    <svg x="14" y="33" width={entry.width - 24} height="18" overflow="hidden">
+                      <text y="9" dominantBaseline="central" className="node-sublabel">
+                        {clipTextByWidth(entry.summary || `${fileCount} 个文件已折叠`, entry.width - 26, 6.0, 10.2)}
+                      </text>
+                    </svg>
+                  </g>
+                </g>
+              );
+            }
 
             if (entry.lane === "satellite") {
               const roleTag = entry.excluded ? "已排噪" : satelliteRoleLabel(entry);

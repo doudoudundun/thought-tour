@@ -1758,3 +1758,47 @@
   background: var(--amber-soft);
   color: var(--amber);
 }
+
+.quick-jump-cat-icon.is-review {
+  color: var(--rose);
+}
+
+.quick-jump-badge.is-review {
+  background: var(--rose-soft);
+  color: var(--rose);
+}
+
+.html-drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--bg-canvas) 78%, transparent);
+  backdrop-filter: blur(6px);
+  pointer-events: none;
+}
+
+.html-drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 28px 36px;
+  border-radius: 16px;
+  border: 2px dashed var(--accent);
+  background: var(--bg-panel);
+  color: var(--text-strong);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.32);
+  text-align: center;
+}
+
+.html-drop-card strong {
+  font-size: 16px;
+}
+
+.html-drop-card span {
+  font-size: 12.5px;
+  color: var(--text-muted);
+}

@@ -637,8 +637,76 @@ const RUST_BUILTIN_TYPES = new Set([
   "Instant", "Cow", "Pin", "Future", "Some", "None", "Ok", "Err"
 ]);
 
+const SWIFT_KEYWORDS = new Set([
+  "actor", "as", "associatedtype", "async", "await", "break", "case", "catch",
+  "class", "continue", "default", "defer", "deinit", "do", "else", "enum",
+  "extension", "fallthrough", "fileprivate", "final", "for", "func", "get",
+  "guard", "if", "import", "in", "indirect", "infix", "init", "inout",
+  "internal", "is", "lazy", "let", "mutating", "nonmutating", "open", "operator",
+  "optional", "override", "private", "protocol", "public", "repeat", "required",
+  "rethrows", "return", "self", "Self", "set", "some", "static", "struct",
+  "subscript", "super", "switch", "throw", "throws", "try", "typealias", "var",
+  "weak", "where", "while"
+]);
+const SWIFT_LITERALS = new Set(["true", "false", "nil"]);
+const SWIFT_BUILTIN_TYPES = new Set([
+  "Int", "Int8", "Int16", "Int32", "Int64", "UInt", "Double", "Float", "Bool",
+  "String", "Character", "Array", "Dictionary", "Set", "Optional", "Result",
+  "Error", "Void", "Any", "AnyObject", "Data", "URL", "Date", "UUID", "Task",
+  "AsyncSequence", "Codable", "Sendable", "Hashable", "Equatable"
+]);
+
+const DART_KEYWORDS = new Set([
+  "abstract", "as", "assert", "async", "await", "base", "break", "case", "catch",
+  "class", "const", "continue", "covariant", "default", "deferred", "do", "else",
+  "enum", "export", "extends", "extension", "external", "factory", "final",
+  "finally", "for", "get", "hide", "if", "implements", "import", "in", "interface",
+  "is", "late", "library", "mixin", "new", "on", "operator", "part", "required",
+  "rethrow", "return", "sealed", "set", "show", "static", "super", "switch",
+  "sync", "this", "throw", "try", "typedef", "var", "when", "while", "with", "yield"
+]);
+const DART_LITERALS = new Set(["true", "false", "null"]);
+const DART_BUILTIN_TYPES = new Set([
+  "int", "double", "num", "bool", "String", "List", "Map", "Set", "Iterable",
+  "Future", "Stream", "Object", "dynamic", "void", "Never", "Duration",
+  "DateTime", "Uri", "RegExp", "Widget", "BuildContext", "State", "StatelessWidget",
+  "StatefulWidget"
+]);
+
+const PHP_KEYWORDS = new Set([
+  "abstract", "and", "array", "as", "break", "callable", "case", "catch", "class",
+  "clone", "const", "continue", "declare", "default", "do", "echo", "else",
+  "elseif", "empty", "enum", "extends", "final", "finally", "fn", "for", "foreach",
+  "function", "global", "goto", "if", "implements", "include", "include_once",
+  "instanceof", "interface", "isset", "list", "match", "namespace", "new", "or",
+  "print", "private", "protected", "public", "readonly", "require", "require_once",
+  "return", "static", "switch", "throw", "trait", "try", "unset", "use", "var",
+  "while", "xor", "yield", "self", "parent"
+]);
+const PHP_LITERALS = new Set(["true", "false", "null", "TRUE", "FALSE", "NULL"]);
+const PHP_BUILTIN_TYPES = new Set([
+  "int", "float", "string", "bool", "array", "object", "mixed", "void", "never",
+  "iterable", "callable", "DateTime", "DateTimeImmutable", "Exception", "Throwable",
+  "PDO", "Generator", "Closure", "stdClass"
+]);
+
+const RUBY_KEYWORDS = new Set([
+  "alias", "and", "begin", "break", "case", "class", "def", "defined?", "do",
+  "else", "elsif", "end", "ensure", "for", "if", "in", "module", "next", "not",
+  "or", "redo", "rescue", "retry", "return", "self", "super", "then", "undef",
+  "unless", "until", "when", "while", "yield", "require", "require_relative",
+  "include", "extend", "prepend", "attr_reader", "attr_writer", "attr_accessor",
+  "private", "protected", "public", "raise"
+]);
+const RUBY_LITERALS = new Set(["true", "false", "nil"]);
+const RUBY_BUILTIN_TYPES = new Set([
+  "String", "Integer", "Float", "Array", "Hash", "Symbol", "Regexp", "Range",
+  "Struct", "Time", "Date", "File", "Dir", "IO", "Proc", "Method", "Module",
+  "Class", "Object", "BasicObject", "StandardError", "RuntimeError", "Enumerable"
+]);
+
 const FN_DECL_KWS = new Set(["function", "def", "func", "fun", "fn"]);
-const TYPE_DECL_KWS = new Set(["interface", "class", "type", "enum", "struct", "union", "object", "record", "typealias", "trait"]);
+const TYPE_DECL_KWS = new Set(["interface", "class", "type", "enum", "struct", "union", "object", "record", "typealias", "trait", "protocol", "actor", "extension", "mixin", "typedef", "module"]);
 const PROP_CTX_BEFORE = new Set(["", "{", ",", ";", "(", "readonly", "public", "private", "protected"]);
 const JSX_BEFORE = new Set(["", "return", "=>", "(", "[", "{", "}", ">", ",", "?", ":", "=", "&&", "||", "!", ";"]);
 
@@ -752,7 +820,7 @@ function lookaheadJsxOpen(line: string, ltIndex: number, prevSig: string): boole
 
 function scanScriptLine(
   line: string,
-  lang: "ts" | "py" | "go" | "rs" | "kt" | "java" | "cpp" | "cs" | "other",
+  lang: "ts" | "py" | "go" | "rs" | "kt" | "java" | "cpp" | "cs" | "swift" | "dart" | "php" | "rb" | "other",
   state: LexerState
 ): SyntaxToken[] {
   const out: SyntaxToken[] = [];
@@ -775,7 +843,15 @@ function scanScriptLine(
                 ? CPP_KEYWORDS
                 : lang === "cs"
                   ? CSHARP_KEYWORDS
-                  : TS_KEYWORDS;
+                  : lang === "swift"
+                    ? SWIFT_KEYWORDS
+                    : lang === "dart"
+                      ? DART_KEYWORDS
+                      : lang === "php"
+                        ? PHP_KEYWORDS
+                        : lang === "rb"
+                          ? RUBY_KEYWORDS
+                          : TS_KEYWORDS;
   const litSet =
     lang === "py"
       ? PY_LITERALS
@@ -791,7 +867,15 @@ function scanScriptLine(
                 ? CPP_LITERALS
                 : lang === "cs"
                   ? CSHARP_LITERALS
-                  : TS_LITERALS;
+                  : lang === "swift"
+                    ? SWIFT_LITERALS
+                    : lang === "dart"
+                      ? DART_LITERALS
+                      : lang === "php"
+                        ? PHP_LITERALS
+                        : lang === "rb"
+                          ? RUBY_LITERALS
+                          : TS_LITERALS;
   const builtinTypes =
     lang === "py"
       ? PY_BUILTIN_TYPES
@@ -807,7 +891,15 @@ function scanScriptLine(
                 ? CPP_BUILTIN_TYPES
                 : lang === "cs"
                   ? CSHARP_BUILTIN_TYPES
-                  : TS_BUILTIN_TYPES;
+                  : lang === "swift"
+                    ? SWIFT_BUILTIN_TYPES
+                    : lang === "dart"
+                      ? DART_BUILTIN_TYPES
+                      : lang === "php"
+                        ? PHP_BUILTIN_TYPES
+                        : lang === "rb"
+                          ? RUBY_BUILTIN_TYPES
+                          : TS_BUILTIN_TYPES;
 
   while (i < line.length) {
     if (state.blockComment === "c") {
@@ -970,15 +1062,15 @@ function scanScriptLine(
     }
 
     // Comments
-    if (lang === "py" && ch === "#") {
+    if ((lang === "py" || lang === "rb" || (lang === "php" && line[i + 1] !== "[")) && ch === "#") {
       pushToken(out, "com", line.slice(i));
       break;
     }
-    if (lang !== "py" && ch === "/" && line[i + 1] === "/") {
+    if (lang !== "py" && lang !== "rb" && ch === "/" && line[i + 1] === "/") {
       pushToken(out, "com", line.slice(i));
       break;
     }
-    if (lang !== "py" && ch === "/" && line[i + 1] === "*") {
+    if (lang !== "py" && lang !== "rb" && ch === "/" && line[i + 1] === "*") {
       const end = line.indexOf("*/", i + 2);
       if (end < 0) {
         pushToken(out, "com", line.slice(i));
@@ -990,10 +1082,10 @@ function scanScriptLine(
       continue;
     }
 
-    // Triple quotes (Python docstrings + Kotlin/Java/C# raw strings)
+    // Triple quotes (Python/Dart docstrings + Kotlin/Java/C#/Swift multiline strings)
     if (
-      (lang === "py" && (line.startsWith('"""', i) || line.startsWith("'''", i))) ||
-      ((lang === "kt" || lang === "java" || lang === "cs") && line.startsWith('"""', i))
+      ((lang === "py" || lang === "dart") && (line.startsWith('"""', i) || line.startsWith("'''", i))) ||
+      ((lang === "kt" || lang === "java" || lang === "cs" || lang === "swift") && line.startsWith('"""', i))
     ) {
       const q = line.slice(i, i + 3) as '"""' | "'''";
       const end = line.indexOf(q, i + 3);
@@ -1584,6 +1676,14 @@ export function tokenizeDocument(
         return scanScriptLine(line, "cpp", state);
       case "csharp":
         return scanScriptLine(line, "cs", state);
+      case "swift":
+        return scanScriptLine(line, "swift", state);
+      case "dart":
+        return scanScriptLine(line, "dart", state);
+      case "php":
+        return scanScriptLine(line, "php", state);
+      case "ruby":
+        return scanScriptLine(line, "rb", state);
       case "json":
       case "yaml":
         return scanDataLine(line, language);

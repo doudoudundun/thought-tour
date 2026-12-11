@@ -5,8 +5,9 @@ import {
   type WorkspaceFileEntry
 } from "@thought-tour/shared";
 import { basename } from "./textHelpers.js";
+import { REVIEW_KIND_LABELS } from "./reviewPrompt.js";
 
-export type QuickJumpCategory = "all" | "step" | "note" | "file" | "symbol";
+export type QuickJumpCategory = "all" | "step" | "note" | "review" | "file" | "symbol";
 
 export interface QuickJumpItem {
   id: string;
@@ -150,6 +151,30 @@ export function searchQuickJumpItems(input: SearchQuickJumpInput): QuickJumpItem
     });
   }
 
+  // 2.5 Review Annotations
+  if ((category === "all" || category === "review") && session?.reviewAnnotations?.length) {
+    for (const item of session.reviewAnnotations) {
+      const kindLabel = REVIEW_KIND_LABELS[item.kind] ?? item.kind;
+      const loc = `${item.file}:L${item.startLine}${item.endLine > item.startLine ? `–${item.endLine}` : ""}`;
+      const title = clipPreview(item.comment, 84);
+      const score = !tokens.length
+        ? (item.resolved ? 52 : 82)
+        : scoreTextMatch(tokens, title, loc, `${kindLabel} ${item.codeSnippet ?? ""}`);
+      if (score < 0) continue;
+      results.push({
+        id: `review:${item.id}`,
+        category: "review",
+        title,
+        subtitle: loc,
+        badge: item.resolved ? `${kindLabel} ✓` : kindLabel,
+        score: score + (item.resolved ? 4 : 30),
+        file: item.file,
+        line: item.startLine,
+        stepIndex: item.stepIndex
+      });
+    }
+  }
+
   // 3. Files
   if (category === "all" || category === "file") {
     const fileMap = new Map<string, { relPath: string; rank: number; symbols: number }>();
@@ -252,16 +277,18 @@ export function searchQuickJumpItems(input: SearchQuickJumpInput): QuickJumpItem
   });
 
   if (!tokens.length && category === "all") {
-    // Keep a balanced default preview when query is empty (steps + notes + files + symbols)
+    // Keep a balanced default preview when query is empty (steps + notes + reviews + files + symbols)
     const buckets: Record<Exclude<QuickJumpCategory, "all">, number> = {
       step: 0,
       note: 0,
+      review: 0,
       file: 0,
       symbol: 0
     };
     const caps: Record<Exclude<QuickJumpCategory, "all">, number> = {
       step: 8,
       note: 5,
+      review: 5,
       file: 6,
       symbol: 5
     };

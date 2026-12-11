@@ -149,6 +149,18 @@ export function reduceSessionEvent(state: SessionClientState, evt: ServerWsEvent
         },
         shouldRevealEditor: false
       };
+    case "session.reviews":
+      if (!session) return { state, shouldRevealEditor: false };
+      return {
+        state: {
+          ...state,
+          session: {
+            ...session,
+            reviewAnnotations: evt.reviewAnnotations
+          }
+        },
+        shouldRevealEditor: false
+      };
     case "step.active":
       if (!session) return { state, shouldRevealEditor: false };
       if (session.activeStepIndex === evt.activeStepIndex && session.liveFollow === evt.liveFollow) {
