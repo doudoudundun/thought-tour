@@ -355,5 +355,24 @@ describe("v0.3.0 E2E workflows (onboarding tour, offline HTML review merge, live
       await fetch(`${srv.url}/api/file?relPath=${encodeURIComponent("src/service.ts")}`)
     ).json()) as { content: string };
     expect(reloaded.content).toContain("refreshToken");
+
+    // 5. Verify review batch resolve & narrate-cancel endpoints cleanly
+    const resolveBatchRes = await fetch(`${srv.url}/api/session/reviews/resolve-batch`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids: ["offline-reviewer-note-1"], resolved: true })
+    });
+    expect(resolveBatchRes.status).toBe(200);
+    const resolveBatchBody = (await resolveBatchRes.json()) as {
+      updatedCount: number;
+      reviewAnnotations: Array<{ id: string; resolved?: boolean }>;
+    };
+    expect(resolveBatchBody.updatedCount).toBe(1);
+    expect(resolveBatchBody.reviewAnnotations.find((r) => r.id === "offline-reviewer-note-1")?.resolved).toBe(true);
+
+    const cancelNarRes = await fetch(`${srv.url}/api/steps/narrate-cancel`, { method: "POST" });
+    expect(cancelNarRes.status).toBe(200);
+    const cancelNarBody = (await cancelNarRes.json()) as { ok: boolean; resetCount: number };
+    expect(cancelNarBody.ok).toBe(true);
   }, 25_000);
 });

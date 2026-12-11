@@ -41,7 +41,9 @@ jobs:
           pnpm build
           pnpm typecheck
 
-      - name: Run unit, integration, and eval test suites
+      - name: Run unit, integration, browser E2E, and eval test suites
+        env:
+          THOUGHT_TOUR_REQUIRE_BROWSER_E2E: "1"
         run: |
           pnpm exec vitest run --root packages/shared
           pnpm --filter @thought-tour/code-graph test

@@ -104,8 +104,8 @@ ThoughtTour 把「**多语言静态 AST 代码图谱 + 实时轨迹流 + 双模�
 ### 4. 统一改动审查（Git/PR 拓扑导览 + 零 Prompt 仓入门导览 + 离线异步协同评审）
 - **零 Prompt 一键生成仓库入门导览**：空态探索图点击「一键生成仓库入门导览」或运行 `thought-tour onboard`，直接基于静态 AST 图谱与架构分层确定性编排「入口启动 → 核心契约 → 核心主干 → 界面集成」全仓入门路线，零 API Key 也能立刻建立陌生代码仓心理地图。
 - **Git Commit / GitHub PR 一步式拓扑导览与 CI Action**：支持 `thought-tour diff [main..HEAD]` 与 `thought-tour pr <编号|PR链接>` 一步生成按「契约/配置 → 上游优先 Kahn 拓扑核心逻辑 → 入口/UI → 测试/文档」分层编排的导览；内置可复用 GitHub Actions 工作流 [`.github/workflows/pr-walkthrough.yml`](.github/workflows/pr-walkthrough.yml)，自动在 PR 上产出离线交互式审阅包 Artifact 并更新摘要评论。
-- **行内 Review 批注 → Fix Prompt / GitHub PR 评论双导出**：在 Web 源码/Diff 或 VS Code 编辑器右键选区添加 `缺陷 / 风险 / 建议 / 疑问` 行内批注，支持行号旗标、Overview Ruler 缩略标记、VS Code CodeLens 与 `⌘K` 全局秒跳；顶栏「Review 清单」支持一键编译结构化 **Fix Prompt** 派发给干活模型修复，或一键复制按严重级别分组、带评审人署名的 **GitHub PR Review Markdown**。
-- **单文件离线 HTML 异步协同评审闭环**：导出的零外部依赖交互式 `.html` 现已内置**离线行内批注与草稿持久化**——同事无需安装 ThoughtTour，双击即可点击行号添加/勾选批注，点击「保存带批注 HTML」回传后，拖入工作台或 `thought-tour import` 若命中当前活动会话将**自动增量合并批注与状态**（不会覆盖当前对话与进度），实现「离线异步 Review → 本地自动合并 → 一键派发 Agent 修复」完整闭环。
+- **行内 Review 批注 → 改动自动核销 / Fix Prompt / GitHub PR 行内草稿三出口**：在 Web 源码/Diff 或 VS Code 编辑器右键选区添加 `缺陷 / 风险 / 建议 / 疑问` 行内批注，支持行号旗标、Overview Ruler 缩略标记、VS Code CodeLens 与 `⌘K` 全局秒跳；PR 二次推送后可在「Review 清单」一键「核对最新改动」自动标记 `改动已更新 / 同文件其他位置变更 / 仍未修改` 并批量核销；支持一键编译结构化 **Fix Prompt** 派发给干活模型修复，一键复制 **GitHub PR Review Markdown**，或通过「推送 PR 草稿」/ `thought-tour pr-review` 将行内批注安全创建为 GitHub PR **PENDING** 草稿评审（不会自动提交或发通知）。
+- **一键全量 LLM 精讲 + 单文件离线 HTML 异步协同评审闭环**：在步进导览顶栏支持实时查看精讲进度条、点击「一键全量精讲」/「取消」并一键导出交互式 `.html`。导出的零外部依赖 `.html` 内置 `⌘K` 全局秒跳、语法高亮与**离线行内批注/草稿持久化**——同事无需安装 ThoughtTour，双击即可点击行号添加/勾选批注，点击「保存带批注 HTML」回传后，拖入工作台或 `thought-tour import` 若命中当前活动会话将**自动增量合并批注与状态**（不会覆盖当前对话与进度），实现「离线异步 Review → 本地自动合并 → 自动核销或派发 Agent 修复」完整闭环。
 - **CodeViewer 单文件实时热刷新**：外置 IDE 或终端保存当前查看文件后，服务端通过单文件防抖监听即时推送 `file.changed` 并在后台增量更新代码图谱，CodeViewer 零闪烁热更新最新源码。
 
 ### 5. 时间旅行分叉、防过期仓记忆与开放协议
@@ -150,6 +150,9 @@ node apps/server/dist/cli.js pr 123 /path/to/your/repo
 node apps/server/dist/cli.js export --diff main..HEAD --repo /path/to/your/repo -o review.html
 node apps/server/dist/cli.js export --onboard --repo /path/to/your/repo -o onboarding.html
 node apps/server/dist/cli.js export --pr 123 --repo /path/to/your/repo -o pr-123.html
+
+# 将当前会话的未解决行内批注安全推送为 GitHub PR PENDING 草稿评审（支持 --dry-run 预演）
+node apps/server/dist/cli.js pr-review 123 --repo /path/to/your/repo --dry-run
 
 # 将同事分享或已离线批注的静态 HTML 一键回导（命中当前会话自动增量合并批注）
 node apps/server/dist/cli.js import review-reviewed.html /path/to/your/repo
