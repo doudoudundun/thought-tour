@@ -138,6 +138,21 @@ pub fn window_label_for_id(window_id: &str) -> String {
     }
 }
 
+/// Inverse of `window_label_for_id`: maps a Tauri window label back to a ThoughtTour window ID.
+pub fn window_id_from_label(label: &str) -> &str {
+    if label == "main" {
+        DEFAULT_WINDOW_ID
+    } else if let Some(rest) = label.strip_prefix("win-") {
+        if is_valid_window_id(rest) {
+            rest
+        } else {
+            DEFAULT_WINDOW_ID
+        }
+    } else {
+        DEFAULT_WINDOW_ID
+    }
+}
+
 /// Builds a loopback workbench URL for a server origin and optional window ID.
 pub fn build_window_url(origin: &str, window_id: &str) -> Result<Url, String> {
     let mut url = Url::parse(origin).map_err(|e| format!("无效服务地址: {e}"))?;
@@ -344,6 +359,30 @@ pub fn extract_repo_arg(args: &[String]) -> Option<PathBuf> {
     None
 }
 
+/// Returns true if a path points to a readable `.html` / `.htm` file.
+pub fn is_html_tour_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+}
+
+/// Extracts an optional existing `.html` walkthrough file passed on CLI arguments.
+pub fn extract_html_arg(args: &[String]) -> Option<PathBuf> {
+    for arg in args.iter().skip(1) {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            continue;
+        }
+        let path = normalize_fs_path(&PathBuf::from(trimmed));
+        if is_html_tour_file(&path) {
+            return Some(path);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,6 +398,9 @@ mod tests {
         assert_eq!(extract_window_id(&u1), "w-abc");
         assert_eq!(window_label_for_id("w-abc"), "win-w-abc");
         assert_eq!(window_label_for_id("default"), "main");
+        assert_eq!(window_id_from_label("main"), "default");
+        assert_eq!(window_id_from_label("win-w-abc"), "w-abc");
+        assert_eq!(window_id_from_label("win-../bad"), "default");
 
         let bad = Url::parse("http://127.0.0.1:4320/?win=../bad").unwrap();
         assert_eq!(extract_window_id(&bad), "default");

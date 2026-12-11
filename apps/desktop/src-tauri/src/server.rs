@@ -182,21 +182,37 @@ pub fn http_request(
     path: &str,
     json_body: Option<&str>,
 ) -> Result<(u16, String), String> {
+    http_request_with_options(port, method, path, json_body, None, Duration::from_secs(3))
+}
+
+/// Loopback HTTP/1.1 client with optional `X-Thought-Tour-Window` targeting and custom read timeout.
+pub fn http_request_with_options(
+    port: u16,
+    method: &str,
+    path: &str,
+    json_body: Option<&str>,
+    window_id: Option<&str>,
+    read_timeout: Duration,
+) -> Result<(u16, String), String> {
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500))
         .map_err(|e| format!("连接本地服务失败: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(read_timeout));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let win_header = window_id
+        .map(|id| format!("X-Thought-Tour-Window: {id}\r\n"))
+        .unwrap_or_default();
 
     let body = json_body.unwrap_or("");
     let req = if json_body.is_some() {
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{win_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
     } else {
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{win_header}Connection: close\r\n\r\n"
         )
     };
 
