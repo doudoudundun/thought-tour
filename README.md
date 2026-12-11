@@ -101,12 +101,12 @@ ThoughtTour 把「**多语言静态 AST 代码图谱 + 实时轨迹流 + 双模�
 - **可折叠 Subagent 轨迹卡片**：自动识别并按需懒加载子代理委托轨迹与解说，主线清晰不被子任务淹没。
 - **4 类探索反模式体检（Health Score）**：自动检测 `doom_loop`（重复空转）、`blind_paging`（无视符号盲翻整页）、`unverified_hub_edit`（改动高扇出枢纽文件未核查调用方）与 `tool_error_streak`，一键从问题步分叉重跑。
 
-### 4. 统一改动审查（Git/PR 拓扑导览 + 行内 Review 回写）与离线导出
-- **Git Commit / PR 拓扑导览模式**：在「改动总览 → 工作区 Git Diff」中一键将未提交 / 暂存 / 最近提交 / 自定义 `base..head` 差异按「契约/配置 → 上游优先 Kahn 拓扑核心逻辑 → 入口/UI → 测试/文档」分层编排为可步进导览，并自动标注改动符号与高扇入枢纽风险。
-- **行内 Review 批注 → 结构化 Fix Prompt 回写**：在 Web 源码/Diff 或 VS Code 编辑器右键选区即可添加 `缺陷 / 风险 / 建议 / 疑问` 行内批注，支持行号旗标、Overview Ruler 缩略标记、VS Code CodeLens 与 `⌘K` 全局秒跳；顶栏「Review 清单」一键编译结构化 Fix Prompt 复制，或直接派发给当前窗口的干活模型（Actor / ACP Agent）修复。
-- **全链路 Diff 与命令验证闭环**：CodeViewer 自动展示单步行内 / 分栏 Diff，并自动回填 Bash 中的 `git diff` 改动；自动抽取并关联测试、类型检查、构建命令的通过/失败状态。
-- **单文件离线交互式 HTML 导出 & 无损回导动态会话**：支持一键导出零外部依赖、严格 XSS 转义的单文件 **交互式 `.html` 导览**（内嵌迷雾探索 SVG 图谱、源码/Diff、解说卡片、置顶笔记、Review 批注与深浅主题），发给同事双击即可离线阅读；更支持**反向回导为动态会话**（拖入工作台、「导入静态 HTML」或 `thought-tour import <file.html>`），自动脱敏、关联本地代码库恢复完整源码/调用链/爆炸半径/追问/续跑（即使本地无该仓也自动通过内嵌快照行号对齐展示）。
-- **CLI 一步式审查与无头导出**：支持 `thought-tour diff [main..HEAD]` 一步生成 PR 拓扑导览、`thought-tour export --diff main..HEAD -o review.html` 在终端或 CI 无头生成离线 HTML 审阅包，以及 `thought-tour import review.html` 一步动态回导。
+### 4. 统一改动审查（Git/PR 拓扑导览 + 零 Prompt 仓入门导览 + 离线异步协同评审）
+- **零 Prompt 一键生成仓库入门导览**：空态探索图点击「一键生成仓库入门导览」或运行 `thought-tour onboard`，直接基于静态 AST 图谱与架构分层确定性编排「入口启动 → 核心契约 → 核心主干 → 界面集成」全仓入门路线，零 API Key 也能立刻建立陌生代码仓心理地图。
+- **Git Commit / GitHub PR 一步式拓扑导览与 CI Action**：支持 `thought-tour diff [main..HEAD]` 与 `thought-tour pr <编号|PR链接>` 一步生成按「契约/配置 → 上游优先 Kahn 拓扑核心逻辑 → 入口/UI → 测试/文档」分层编排的导览；内置可复用 GitHub Actions 工作流 [`.github/workflows/pr-walkthrough.yml`](.github/workflows/pr-walkthrough.yml)，自动在 PR 上产出离线交互式审阅包 Artifact 并更新摘要评论。
+- **行内 Review 批注 → Fix Prompt / GitHub PR 评论双导出**：在 Web 源码/Diff 或 VS Code 编辑器右键选区添加 `缺陷 / 风险 / 建议 / 疑问` 行内批注，支持行号旗标、Overview Ruler 缩略标记、VS Code CodeLens 与 `⌘K` 全局秒跳；顶栏「Review 清单」支持一键编译结构化 **Fix Prompt** 派发给干活模型修复，或一键复制按严重级别分组、带评审人署名的 **GitHub PR Review Markdown**。
+- **单文件离线 HTML 异步协同评审闭环**：导出的零外部依赖交互式 `.html` 现已内置**离线行内批注与草稿持久化**——同事无需安装 ThoughtTour，双击即可点击行号添加/勾选批注，点击「保存带批注 HTML」回传后，拖入工作台或 `thought-tour import` 若命中当前活动会话将**自动增量合并批注与状态**（不会覆盖当前对话与进度），实现「离线异步 Review → 本地自动合并 → 一键派发 Agent 修复」完整闭环。
+- **CodeViewer 单文件实时热刷新**：外置 IDE 或终端保存当前查看文件后，服务端通过单文件防抖监听即时推送 `file.changed` 并在后台增量更新代码图谱，CodeViewer 零闪烁热更新最新源码。
 
 ### 5. 时间旅行分叉、防过期仓记忆与开放协议
 - **Fork from Step #K**：冻结前 `K-1` 步证据与精讲，注入纠偏指令或更换模型/推理强度重跑，输出两版轨迹的定量对比报告。
@@ -139,14 +139,20 @@ pnpm build
 # 对任意本地代码仓启动工作台（默认自动打开浏览器）
 node apps/server/dist/cli.js open /path/to/your/repo
 
-# 一步打开当前改动或任意 Git/PR 提交范围的拓扑导览
+# 零 Prompt 一键生成陌生仓库架构入门导览
+node apps/server/dist/cli.js onboard /path/to/your/repo
+
+# 一步打开当前改动、Git 提交范围或 GitHub PR 拓扑导览
 node apps/server/dist/cli.js diff main..HEAD /path/to/your/repo
+node apps/server/dist/cli.js pr 123 /path/to/your/repo
 
 # 无头模式（无需浏览器，适合 CI / PR 归档）直接导出离线交互式 HTML 审阅包
 node apps/server/dist/cli.js export --diff main..HEAD --repo /path/to/your/repo -o review.html
+node apps/server/dist/cli.js export --onboard --repo /path/to/your/repo -o onboarding.html
+node apps/server/dist/cli.js export --pr 123 --repo /path/to/your/repo -o pr-123.html
 
-# 将同事分享的静态 HTML 导览一键回导为本地动态会话
-node apps/server/dist/cli.js import review.html /path/to/your/repo
+# 将同事分享或已离线批注的静态 HTML 一键回导（命中当前会话自动增量合并批注）
+node apps/server/dist/cli.js import review-reviewed.html /path/to/your/repo
 
 # 或者开发模式热更新运行服务端 + 前端
 pnpm dev

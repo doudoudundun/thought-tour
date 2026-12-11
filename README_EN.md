@@ -98,12 +98,12 @@ All three frontends share the same local-first daemon (`127.0.0.1:4318`) with mu
 - **Collapsible lazy Subagent cards**: inspect delegated subagent trajectories and narrations on demand without cluttering the main thread.
 - **Trajectory Health Score**: detects `doom_loop`, `blind_paging`, `unverified_hub_edit`, and `tool_error_streak`, with one-click forking from any problematic step.
 
-### 4. Git/PR Topological Walkthroughs, Inline Review Write-Back & Offline HTML Export
-- **Git Commit / PR Topological Walkthrough**: turn unstaged, staged, `HEAD`, or custom `base..head` diffs into a step-by-step architectural tour ordered by dependency topology (contracts/config → upstream-first core → entrypoints/UI → tests/docs) with changed-symbol and high-fan-in hub callouts.
-- **Inline Review Annotations → Structured Fix Prompt**: select lines in Web CodeViewer or VS Code editor context menu to attach `bug / risk / suggestion / question` annotations — surfaced as gutter flags, Overview Ruler markers, VS Code CodeLenses, and `⌘K` Quick Jump items; compile all unresolved items in the **Review Queue** into a structured Fix Prompt to copy or dispatch straight back to the active Actor / ACP Agent.
-- **Unified Diff & Command Verification**: inline/split diff rendering, automatic bash `git diff` backfill, Session Net Diff overview, and build/test/typecheck command verification pinned to the timeline.
-- **Single-File Offline Interactive HTML Export & Live Dynamic Round-Trip**: export a self-contained, zero-dependency, XSS-safe interactive `.html` walkthrough complete with Fog-of-War SVG graph, code/diff viewer, narrator cards, pinned notes, and review annotations — AND **re-import any exported `.html` back into a live dynamic session** (via drag-and-drop, "Import Static HTML", or `thought-tour import <file.html>`), hydrating local files, Call Hierarchy, Blast Radius, live Narrator Chat, and Review write-back (with line-aligned snapshot fallback even when the repo isn't cloned locally).
-- **One-Step CLI Workflows**: `thought-tour diff [main..HEAD]` launches straight into a PR topological walkthrough; headless `thought-tour export --diff main..HEAD -o review.html` builds an offline HTML review bundle for CI or PR comments without starting a browser; `thought-tour import review.html` restores any static HTML into a live session.
+### 4. Git/PR Walkthroughs, Zero-Prompt Onboarding, Async Offline Review & Live Hot-Refresh
+- **Zero-Prompt Repo Onboarding Tour**: click **"Generate Repo Onboarding Tour"** in the empty graph view or run `thought-tour onboard` to deterministically plan a 4-stage architectural tour (`Entrypoints → Core Contracts → Core Backbone → UI & Integrations`) straight from the static AST graph — zero API keys required.
+- **One-Step Git / GitHub PR Walkthroughs & CI Action**: run `thought-tour diff [main..HEAD]` or `thought-tour pr <num|url>` to layer changed files by dependency topology (`contracts → upstream-first core → entrypoints/UI → tests`); includes a reusable GitHub Actions workflow ([`.github/workflows/pr-walkthrough.yml`](.github/workflows/pr-walkthrough.yml)) that exports `pr-walkthrough.html` as a CI artifact and posts/updates a PR summary comment.
+- **Inline Review Annotations → Fix Prompt & GitHub PR Markdown**: attach `bug / risk / suggestion / question` annotations in Web CodeViewer or VS Code context menu (surfaced as gutter flags, Overview Ruler markers, VS Code CodeLenses, and `⌘K` Quick Jump items), then compile unresolved items into either a structured **Fix Prompt** dispatched directly to the active Actor/ACP Agent OR a severity-grouped **GitHub PR Review Markdown** comment with `@author` attribution.
+- **Async Offline HTML Collaborative Review Loop**: exported self-contained `.html` tours now support **offline inline review creation, toggling, deletion, and `localStorage` draft persistence** — teammates without ThoughtTour can double-click to review, click **Save Annotated HTML**, and send it back; dragging it into ThoughtTour (or running `thought-tour import`) **automatically merges new/updated annotations into the matching live session** without clobbering conversation state.
+- **Live Single-File CodeViewer Hot-Refresh**: editing the active file in an external IDE or terminal pushes a debounced `file.changed` WebSocket event (plus incremental CodeGraph refresh) so CodeViewer reloads cleanly without flicker.
 
 ### 5. Time-Travel Fork, Hash-Invalidated Repo Memory & Open Protocols
 - **Fork from Step #K**: freeze `[0 .. K-1]` evidence and narrations, steer with custom instructions or a different model/reasoning effort, and compare both runs quantitatively.
@@ -135,14 +135,20 @@ pnpm build
 # Open any local repository in ThoughtTour
 node apps/server/dist/cli.js open /path/to/your/repo
 
-# Launch straight into a topological Git/PR walkthrough
+# Generate a zero-prompt architectural onboarding tour for any repo
+node apps/server/dist/cli.js onboard /path/to/your/repo
+
+# Launch straight into a topological Git diff or GitHub PR walkthrough
 node apps/server/dist/cli.js diff main..HEAD /path/to/your/repo
+node apps/server/dist/cli.js pr 123 /path/to/your/repo
 
 # Headless CLI export (no browser / CI-ready)
 node apps/server/dist/cli.js export --diff main..HEAD --repo /path/to/your/repo -o review.html
+node apps/server/dist/cli.js export --onboard --repo /path/to/your/repo -o onboarding.html
+node apps/server/dist/cli.js export --pr 123 --repo /path/to/your/repo -o pr-123.html
 
-# Restore a shared static HTML walkthrough back into a live dynamic session
-node apps/server/dist/cli.js import review.html /path/to/your/repo
+# Restore a shared static HTML walkthrough (auto-merges offline annotations into a matching live session)
+node apps/server/dist/cli.js import review-reviewed.html /path/to/your/repo
 
 # Or run server + web in hot-reload dev mode
 pnpm dev
