@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { existsSync } from "node:fs";
-import { lstat, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
@@ -49,8 +49,10 @@ import {
   browseLocalDirectory,
   DirectoryPickerError,
   pickSystemDirectory,
+  pickSystemSaveFilePath,
   type PickDirectoryOptions,
-  type PickDirectoryResult
+  type PickDirectoryResult,
+  type PickSaveFileOptions
 } from "./directory-picker.js";
 import { dataObject, InputError, WorkbenchState, type EffectiveAcpEndpoint, type StateOptions } from "./state.js";
 import {
@@ -93,6 +95,7 @@ export interface ServerOptions extends WindowManagerOptions {
   repoRoot?: string;
   webDist?: string;
   pickDirectory?: (options: PickDirectoryOptions) => Promise<PickDirectoryResult>;
+  pickSaveFile?: (options: PickSaveFileOptions) => Promise<PickDirectoryResult>;
 }
 
 export interface ThoughtTourServer {
@@ -779,8 +782,23 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
     }
     if (method === "GET" && path === "/api/file") {
       const graph = state.graph;
-      if (!graph) throw new InputError("Select a workspace first", 409);
       const relPath = requiredText(url.searchParams.get("relPath"), "relPath");
+      const safeRelPath = relativeRepositoryPath(relPath);
+      if (!safeRelPath) throw new InputError("File is outside allowed workspace paths", 403);
+      if (!graph) {
+        const snap = state.getImportedFileSnapshot(safeRelPath);
+        if (snap) {
+          const response: FileContentResponse = {
+            relPath: safeRelPath,
+            absPath: safeRelPath,
+            language: detectLanguage(safeRelPath),
+            content: snap.content,
+            totalLines: snap.totalLines
+          };
+          return json(200, response);
+        }
+        throw new InputError("Select a workspace first", 409);
+      }
       try {
         await state.refreshProviders();
         const file = await readRepositoryText(graph.repoRoot, relPath);
@@ -791,6 +809,17 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         return json(200, response);
       } catch (error) {
         if (error instanceof RepositoryPathError) throw new InputError("File is outside allowed workspace paths", 403);
+        const snap = state.getImportedFileSnapshot(safeRelPath);
+        if (snap) {
+          const response: FileContentResponse = {
+            relPath: safeRelPath,
+            absPath: safeRelPath,
+            language: detectLanguage(safeRelPath),
+            content: snap.content,
+            totalLines: snap.totalLines
+          };
+          return json(200, response);
+        }
         throw new InputError("File is unavailable or is not supported text", 404);
       }
     }
@@ -920,6 +949,66 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         return json(200, { session, summary: plan.summary });
       } finally {
         slot.workspaceBusy = false;
+      }
+    }
+    if (method === "POST" && path === "/api/session/import-html") {
+      if (slot.workspaceBusy || slot.startingTask || state.session?.status === "running") {
+        throw new InputError("An operation is already running", 409);
+      }
+      slot.workspaceBusy = true;
+      try {
+        const body = await readJson(req, CHAT_BODY_LIMIT);
+        const html = requiredText(body.html, "html", CHAT_BODY_LIMIT);
+        const filename = optionalText(body.filename, "filename", 260);
+        await state.refreshProviders();
+        const result = await state.importInteractiveHtml(html, { filename });
+        return json(200, result);
+      } finally {
+        slot.workspaceBusy = false;
+      }
+    }
+    if (method === "POST" && path === "/api/export/save-html") {
+      if (activePickerAbort) {
+        throw new InputError("系统文件对话框已打开，请先在弹窗中完成或取消操作", 409);
+      }
+      const body = await readJson(req, CHAT_BODY_LIMIT);
+      const html = requiredText(body.html, "html", CHAT_BODY_LIMIT);
+      const rawFilename = optionalText(body.filename, "filename", 200) ?? "thought-tour-walkthrough.html";
+      const safeName = basename(rawFilename).replace(/[\\/:*?"<>|\0]/g, "-") || "thought-tour-walkthrough.html";
+      const defaultFilename = /\.html?$/i.test(safeName) ? safeName : `${safeName}.html`;
+      const abortController = new AbortController();
+      activePickerAbort = abortController;
+      req.setTimeout(0);
+      res.setTimeout(0);
+      const onClose = () => {
+        if (!res.writableEnded) abortController.abort();
+      };
+      req.once("aborted", onClose);
+      res.once("close", onClose);
+      try {
+        const picker = options.pickSaveFile ?? pickSystemSaveFilePath;
+        const picked = await picker({
+          defaultFilename,
+          initialDir: state.graph?.repoRoot,
+          title: "导出离线交互式 HTML 导览",
+          signal: abortController.signal
+        });
+        if (closing || res.writableEnded) return;
+        if (picked.canceled || !picked.path) {
+          return json(200, { canceled: true });
+        }
+        const targetPath = /\.html?$/i.test(picked.path) ? picked.path : `${picked.path}.html`;
+        await writeFile(targetPath, html, "utf8");
+        return json(200, { savedPath: targetPath, canceled: false });
+      } catch (err) {
+        if (err instanceof DirectoryPickerError) {
+          return json(err.statusCode, { error: err.message, ...(err.code ? { code: err.code } : {}) });
+        }
+        throw err;
+      } finally {
+        req.off("aborted", onClose);
+        res.off("close", onClose);
+        if (activePickerAbort === abortController) activePickerAbort = null;
       }
     }
     if (method === "POST" && path === "/api/session/reviews") {

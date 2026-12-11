@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { realpath } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { WebSocket } from "ws";
 import {
@@ -58,6 +58,7 @@ import {
   extractStepEditDiff,
   isInjectedUserPrompt,
   isNoisePath,
+  parseInteractiveTourHtml,
   pruneNoiseSteps,
   reorderStepsForReading,
   resolveStepCommandVerification,
@@ -1029,6 +1030,244 @@ export class WorkbenchState {
       await this.archiveSession();
       return this.createSession(options, steps, importedPrompts);
     });
+  }
+
+  /**
+   * Restores an exported ThoughtTour offline interactive HTML file back into a live,
+   * dynamic TourSession (secret-redacted, persisted to history/search index, linked to
+   * the active workspace's live CodeGraph & Blast Radius, with restored dossier & reviews).
+   */
+  async importInteractiveHtml(
+    html: string,
+    options: { filename?: string; repoRoot?: string } = {}
+  ): Promise<{
+    session: TourSession;
+    workspaceMatch: {
+      repoRoot: string | null;
+      repoName: string;
+      matchedFiles: string[];
+      missingFiles: string[];
+      totalFiles: number;
+    };
+    skippedSecretFiles: string[];
+  }> {
+    let parsed;
+    try {
+      parsed = parseInteractiveTourHtml(html, { fallbackTitle: options.filename });
+    } catch (error) {
+      throw new InputError(error instanceof Error ? error.message : "无法解析导入的 HTML 导览文件", 400);
+    }
+
+    const redactOpt = (value?: string): string | undefined => (value ? this.redact(value) : undefined);
+    const activeGraph = this.graph;
+    const effectiveRepoRoot = options.repoRoot?.trim() || activeGraph?.repoRoot || "";
+
+    const matchedFiles: string[] = [];
+    const missingFiles: string[] = [];
+    const graphNodeIds = new Set((activeGraph?.nodes ?? []).map((n) => n.id));
+    for (const relPath of parsed.referencedFiles) {
+      if (graphNodeIds.has(relPath)) {
+        matchedFiles.push(relPath);
+        continue;
+      }
+      if (effectiveRepoRoot) {
+        const exists = await stat(join(effectiveRepoRoot, relPath))
+          .then((st) => st.isFile())
+          .catch(() => false);
+        if (exists) {
+          matchedFiles.push(relPath);
+          continue;
+        }
+      }
+      missingFiles.push(relPath);
+    }
+
+    const sanitizedSteps: TourStep[] = parsed.steps.map((step) => {
+      const blastRadiusFiles =
+        activeGraph && step.primaryFile && graphNodeIds.has(step.primaryFile)
+          ? computeBlastRadius(activeGraph, step.primaryFile, 2).directDownstream.slice(0, 12)
+          : [];
+      return {
+        ...step,
+        toolSummary: this.redact(step.toolSummary),
+        ...(step.toolOutputPreview ? { toolOutputPreview: this.redact(step.toolOutputPreview) } : {}),
+        ...(step.turnPrompt ? { turnPrompt: this.redact(step.turnPrompt) } : {}),
+        blastRadiusFiles,
+        ...(step.editDiff
+          ? {
+              editDiff: {
+                ...step.editDiff,
+                ...(step.editDiff.unifiedDiff ? { unifiedDiff: this.redact(step.editDiff.unifiedDiff) } : {}),
+                files: step.editDiff.files.map((f) => ({
+                  ...f,
+                  hunks: f.hunks.map((h) => ({
+                    ...h,
+                    ...(h.header ? { header: this.redact(h.header) } : {}),
+                    lines: h.lines.map((l) => ({ ...l, text: this.redact(l.text) }))
+                  }))
+                }))
+              }
+            }
+          : {}),
+        ...(step.commandVerification
+          ? {
+              commandVerification: {
+                ...step.commandVerification,
+                command: this.redact(step.commandVerification.command),
+                summary: this.redact(step.commandVerification.summary),
+                ...(step.commandVerification.failureLocations
+                  ? {
+                      failureLocations: step.commandVerification.failureLocations.map((loc) => ({
+                        ...loc,
+                        ...(loc.message ? { message: this.redact(loc.message) } : {})
+                      }))
+                    }
+                  : {})
+              }
+            }
+          : {}),
+        ...(step.pinnedNotes?.length
+          ? {
+              pinnedNotes: step.pinnedNotes.map((n) => ({
+                ...n,
+                ...(n.question ? { question: this.redact(n.question) } : {}),
+                content: this.redact(n.content)
+              }))
+            }
+          : {}),
+        narrator: {
+          ...step.narrator,
+          title: this.redact(step.narrator.title),
+          why: this.redact(step.narrator.why),
+          whatFound: this.redact(step.narrator.whatFound),
+          ...(step.narrator.codeExplanation?.length
+            ? { codeExplanation: step.narrator.codeExplanation.map((line) => this.redact(line)) }
+            : {}),
+          ...(step.narrator.nextStepUsage ? { nextStepUsage: this.redact(step.narrator.nextStepUsage) } : {}),
+          ...(step.narrator.pitfalls?.length
+            ? { pitfalls: step.narrator.pitfalls.map((line) => this.redact(line)) }
+            : {}),
+          ...(step.narrator.focusHint ? { focusHint: redactOpt(step.narrator.focusHint) } : {}),
+          ...(step.narrator.architectureNote ? { architectureNote: redactOpt(step.narrator.architectureNote) } : {}),
+          ...(step.narrator.discardedHypothesis
+            ? { discardedHypothesis: redactOpt(step.narrator.discardedHypothesis) }
+            : {}),
+          ...(step.narrator.socraticQuestion ? { socraticQuestion: redactOpt(step.narrator.socraticQuestion) } : {}),
+          ...(step.narrator.socraticHint ? { socraticHint: redactOpt(step.narrator.socraticHint) } : {})
+        }
+      };
+    });
+
+    const sanitizedReviews: ReviewAnnotation[] = parsed.reviewAnnotations.map((r) => ({
+      ...r,
+      comment: this.redact(r.comment),
+      ...(r.codeSnippet ? { codeSnippet: this.redact(r.codeSnippet) } : {})
+    }));
+
+    const session = await this.newSession(
+      {
+        title: this.redact(parsed.title),
+        task: this.redact(parsed.task),
+        repoRoot: effectiveRepoRoot,
+        sourceKind: "html-import",
+        status: "completed",
+        ...(parsed.actorModel ? { actorModel: this.redact(parsed.actorModel) } : {})
+      },
+      sanitizedSteps
+    );
+
+    if (parsed.dossier) {
+      const redactedDossier: SessionDossier = {
+        ...parsed.dossier,
+        goal: this.redact(parsed.dossier.goal),
+        summary: this.redact(parsed.dossier.summary),
+        phases: parsed.dossier.phases.map((p) => ({
+          ...p,
+          title: this.redact(p.title),
+          summary: this.redact(p.summary)
+        })),
+        pivots: parsed.dossier.pivots.map((p) => this.redact(p)),
+        keyFiles: parsed.dossier.keyFiles.map((kf) => ({
+          ...kf,
+          role: this.redact(kf.role)
+        })),
+        ...(parsed.dossier.subGoals?.length
+          ? {
+              subGoals: parsed.dossier.subGoals.map((g) => ({
+                ...g,
+                title: this.redact(g.title),
+                ...(g.summary ? { summary: this.redact(g.summary) } : {})
+              }))
+            }
+          : {})
+      };
+      session.dossier = session.steps.length
+        ? enrichDossierWithHeuristics(redactedDossier, this.dossierInput(session))
+        : redactedDossier;
+    }
+
+    if (sanitizedReviews.length) {
+      session.reviewAnnotations = sanitizedReviews;
+    }
+    session.updatedAt = new Date().toISOString();
+    this.scheduleSessionSave();
+    this.broadcast(this.sessionEvent());
+    if (sanitizedReviews.length) {
+      this.broadcast({
+        type: "session.reviews",
+        reviewAnnotations: sanitizedReviews
+      });
+    }
+
+    return {
+      session: this.safe(session),
+      workspaceMatch: {
+        repoRoot: effectiveRepoRoot || null,
+        repoName: parsed.repoName,
+        matchedFiles,
+        missingFiles,
+        totalFiles: parsed.referencedFiles.length
+      },
+      skippedSecretFiles: parsed.skippedSecretFiles
+    };
+  }
+
+  /**
+   * Returns a line-aligned read-only code snapshot from an active HTML-imported session
+   * when the referenced file does not exist in the currently open local workspace.
+   */
+  getImportedFileSnapshot(relPath: string): { content: string; totalLines: number } | null {
+    const session = this.session;
+    if (!session || session.sourceKind !== "html-import") return null;
+    const step = session.steps.find((s) => s.primaryFile === relPath && s.toolOutputPreview);
+    if (!step?.toolOutputPreview) return null;
+
+    const rawLines = step.toolOutputPreview.split(/\r?\n/);
+    const numbered: Array<{ line: number; text: string }> = [];
+    for (const raw of rawLines) {
+      const m = /^(\d+)\|\s?(.*)$/.exec(raw);
+      if (m) {
+        const lineNum = Number(m[1]);
+        if (Number.isInteger(lineNum) && lineNum >= 1 && lineNum <= 20_000) {
+          numbered.push({ line: lineNum, text: m[2] });
+        }
+      }
+    }
+
+    if (!numbered.length) {
+      return { content: step.toolOutputPreview, totalLines: rawLines.length };
+    }
+
+    const minLine = Math.min(...numbered.map((n) => n.line));
+    const maxLine = Math.max(...numbered.map((n) => n.line));
+    const out = new Array<string>(maxLine).fill("");
+    if (minLine > 1) {
+      out[minLine - 2] = `// [离线 HTML 回导快照：本地工作区未匹配到 ${relPath}，以下展示内嵌第 ${minLine}–${maxLine} 行片段]`;
+    }
+    for (const item of numbered) {
+      out[item.line - 1] = item.text;
+    }
+    return { content: out.join("\n"), totalLines: out.length };
   }
 
   private createSession(

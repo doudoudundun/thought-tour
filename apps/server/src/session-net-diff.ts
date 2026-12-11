@@ -9,6 +9,7 @@ import {
   isNoisePath,
   parseUnifiedDiff,
   renderStepEditDiffUnified,
+  validateGitDiffRef,
   type StepEditDiff,
   type StepFileEditDiff,
   type TourSession,
@@ -21,7 +22,7 @@ const runGit = promisify(execFile);
 const MAX_UNTRACKED_FILE_BYTES = 256 * 1024;
 const MAX_WORKSPACE_DIFF_FILES = 60;
 const EMPTY_TREE_HASH = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-const SAFE_GIT_REF_SEGMENT_RE = /^[A-Za-z0-9._/@^~-]+$/;
+export { validateGitDiffRef };
 
 export const WORKSPACE_GIT_DIFF_SCOPES = new Set<WorkspaceGitDiffScope>([
   "worktree",
@@ -30,25 +31,6 @@ export const WORKSPACE_GIT_DIFF_SCOPES = new Set<WorkspaceGitDiffScope>([
   "head",
   "ref"
 ]);
-
-export function validateGitDiffRef(raw: string | undefined): string | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > 128) return null;
-  if (/[\x00-\x1f\x7f\s:]/.test(trimmed) || trimmed.includes("@{")) return null;
-  const rangeParts = trimmed.split(/\.{2,3}/);
-  if (rangeParts.length > 2) return null;
-  for (const part of rangeParts) {
-    if (!part) return null;
-    if (part.startsWith("-") || part.startsWith("/") || part.endsWith("/") || part.endsWith(".lock")) {
-      return null;
-    }
-    if (part.includes("..") || part.includes("//") || !SAFE_GIT_REF_SEGMENT_RE.test(part)) {
-      return null;
-    }
-  }
-  return trimmed;
-}
 
 export interface SessionNetDiff {
   sessionId: string;

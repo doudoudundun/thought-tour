@@ -614,6 +614,142 @@ export async function pickSystemDirectory(options: PickDirectoryOptions = {}): P
   throw new DirectoryPickerError("当前系统暂不支持弹出文件夹选择窗口", 501);
 }
 
+export interface PickSaveFileOptions {
+  defaultFilename?: string;
+  initialDir?: string;
+  title?: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+function buildWindowsSaveDialogScript(): string {
+  return `
+$ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.SaveFileDialog
+$dlg.Title = if ($env:THOUGHT_TOUR_SAVE_TITLE) { $env:THOUGHT_TOUR_SAVE_TITLE } else { "导出离线交互式 HTML 导览" }
+$dlg.Filter = "HTML 文件 (*.html)|*.html|所有文件 (*.*)|*.*"
+$dlg.DefaultExt = "html"
+$dlg.AddExtension = $true
+$dlg.OverwritePrompt = $true
+if ($env:THOUGHT_TOUR_SAVE_FILENAME) { $dlg.FileName = $env:THOUGHT_TOUR_SAVE_FILENAME }
+if ($env:THOUGHT_TOUR_SAVE_INITIAL_DIR -and (Test-Path -LiteralPath $env:THOUGHT_TOUR_SAVE_INITIAL_DIR)) {
+  $dlg.InitialDirectory = $env:THOUGHT_TOUR_SAVE_INITIAL_DIR
+}
+$owner = New-Object System.Windows.Forms.Form
+$owner.TopMost = $true
+$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+$owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
+$owner.Opacity = 0
+$owner.Size = New-Object System.Drawing.Size(1, 1)
+$owner.Show()
+$owner.Activate()
+try {
+  $res = $dlg.ShowDialog($owner)
+  if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.FileName) {
+    $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($dlg.FileName))
+    Write-Output ("${PICKER_RESULT_PREFIX}" + $b64)
+  } else {
+    Write-Output "${PICKER_CANCELLED_MARKER}"
+  }
+} finally {
+  $owner.Dispose()
+  $dlg.Dispose()
+}
+`;
+}
+
+/** Opens the native OS Save File dialog for exporting `.html` walkthroughs. */
+export async function pickSystemSaveFilePath(
+  options: PickSaveFileOptions = {}
+): Promise<PickDirectoryResult> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const title = options.title?.trim() || "导出离线交互式 HTML 导览";
+  const defaultFilename = (options.defaultFilename?.trim() || "thought-tour-walkthrough.html")
+    .replace(/[\\/:*?"<>|\0]/g, "-");
+  if (options.signal?.aborted) {
+    return { path: null, canceled: true };
+  }
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    THOUGHT_TOUR_SAVE_TITLE: title,
+    THOUGHT_TOUR_SAVE_FILENAME: defaultFilename,
+    THOUGHT_TOUR_SAVE_INITIAL_DIR: options.initialDir ?? ""
+  };
+
+  if (process.platform === "win32") {
+    if (cachedNonInteractiveDesktop) {
+      throw createNonInteractiveDesktopError();
+    }
+    const encoded = encodePowerShellCommand(buildWindowsSaveDialogScript());
+    const output = await runPickerCommand(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-STA", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+      env,
+      timeoutMs,
+      options.signal
+    );
+    if (output.aborted) return { path: null, canceled: true };
+    const parsed = parseWindowsPickerOutput(output.stdout);
+    if (parsed) return { path: parsed.path, canceled: parsed.canceled };
+    throw new DirectoryPickerError(output.stderr.trim().slice(0, 240) || "保存文件对话框异常退出", 500);
+  }
+
+  if (process.platform === "darwin") {
+    const script = `
+set saveName to system attribute "THOUGHT_TOUR_SAVE_FILENAME"
+set dialogTitle to system attribute "THOUGHT_TOUR_SAVE_TITLE"
+set initialDir to system attribute "THOUGHT_TOUR_SAVE_INITIAL_DIR"
+try
+  activate
+  if initialDir is not "" then
+    set chosen to choose file name with prompt dialogTitle default name saveName default location (POSIX file initialDir)
+  else
+    set chosen to choose file name with prompt dialogTitle default name saveName
+  end if
+  return POSIX path of chosen
+on error errMsg number errNum
+  if errNum is -128 then return "${PICKER_CANCELLED_MARKER}"
+  error errMsg number errNum
+end try
+`;
+    const output = await runPickerCommand("osascript", ["-e", script], env, timeoutMs, options.signal);
+    if (output.aborted) return { path: null, canceled: true };
+    const stdout = output.stdout.trim();
+    if (stdout === PICKER_CANCELLED_MARKER || output.stderr.includes("-128")) {
+      return { path: null, canceled: true };
+    }
+    if (output.code === 0 && stdout) return { path: stdout, canceled: false };
+    throw new DirectoryPickerError(output.stderr.trim().slice(0, 240) || "打开 macOS 保存文件窗口失败", 500);
+  }
+
+  if (process.platform === "linux") {
+    const initial = options.initialDir ? join(options.initialDir, defaultFilename) : defaultFilename;
+    try {
+      const output = await runPickerCommand(
+        "zenity",
+        ["--file-selection", "--save", "--confirm-overwrite", `--title=${title}`, `--filename=${initial}`],
+        env,
+        timeoutMs,
+        options.signal
+      );
+      if (output.aborted || output.code === 1 || output.code === 5) return { path: null, canceled: true };
+      if (output.code === 0 && output.stdout.trim()) return { path: output.stdout.trim(), canceled: false };
+      throw new DirectoryPickerError(output.stderr.trim().slice(0, 240) || "zenity 保存窗口失败", 500);
+    } catch (err) {
+      if (err instanceof DirectoryPickerError) throw err;
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw new DirectoryPickerError("打开 Linux 保存文件窗口失败", 500);
+      }
+      throw new DirectoryPickerError("未找到原生保存文件对话框工具（zenity）", 501);
+    }
+  }
+
+  throw new DirectoryPickerError("当前系统暂不支持原生保存文件窗口", 501);
+}
+
 async function isDirectoryPath(targetPath: string): Promise<boolean> {
   return (await stat(targetPath).catch(() => null))?.isDirectory() === true;
 }

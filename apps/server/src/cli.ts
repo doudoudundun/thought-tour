@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
+import { prepareCliStartupSession, runHeadlessExport } from "./cli-commands.js";
 import { parseCli, USAGE, type CliOptions } from "./cli-options.js";
 import { startServer } from "./server.js";
 
@@ -21,12 +22,35 @@ async function main(): Promise<void> {
   }
   let options: CliOptions;
   try { options = parseCli(args); }
-  catch {
+  catch (error) {
+    if (error instanceof Error && error.message) console.error(error.message);
     console.error(USAGE);
     process.exitCode = 1;
     return;
   }
+
+  if (options.command === "export") {
+    const exported = await runHeadlessExport(options);
+    if (options.jsonOutput) {
+      console.log(JSON.stringify(exported, null, 2));
+    } else {
+      const kb = (exported.bytes / 1024).toFixed(1);
+      console.log(`Exported ThoughtTour interactive HTML -> ${exported.outputPath} (${exported.stepCount} steps, ${kb} KB)`);
+    }
+    return;
+  }
+
   const service = await startServer(options);
+  try {
+    const startup = await prepareCliStartupSession(service, options);
+    if (startup) console.log(startup.summary);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : "Failed to initialize ThoughtTour session.");
+    await service.close().catch(() => undefined);
+    process.exitCode = 1;
+    return;
+  }
+
   console.log("ThoughtTour is running at " + service.url);
   if (options.browser) openBrowser(service.url);
   const input = process.env.THOUGHT_TOUR_EXIT_ON_STDIN_EOF === "1"
@@ -53,6 +77,9 @@ async function main(): Promise<void> {
 
 void main().catch((error) => {
   console.error((error as NodeJS.ErrnoException).code === "EADDRINUSE"
-    ? "The requested port is already in use." : "ThoughtTour could not start.");
+    ? "The requested port is already in use."
+    : error instanceof Error && error.message
+      ? error.message
+      : "ThoughtTour could not start.");
   process.exitCode = 1;
 });

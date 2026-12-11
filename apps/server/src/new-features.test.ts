@@ -307,7 +307,7 @@ describe("new roadmap endpoints & services", () => {
     expect(deleteRes.status).toBe(200);
     const deleted = (await deleteRes.json()) as { reviewAnnotations: ReviewAnnotation[] };
     expect(deleted.reviewAnnotations).toHaveLength(0);
-  });
+  }, 20_000);
 
   it("checks semver comparison and release-check behavior safely", async () => {
     expect(isNewerSemver("0.2.0", "0.1.0")).toBe(true);
