@@ -10,6 +10,7 @@ use crate::config::{pick_available_port, resolve_node_binary, RuntimePaths};
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(60);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_STDERR_TAIL: usize = 800;
 
 pub struct EmbeddedServer {
@@ -30,6 +31,7 @@ impl EmbeddedServer {
         })?;
         let port = pick_available_port()?;
         let origin = format!("http://127.0.0.1:{port}");
+        let instance_id = uuid::Uuid::new_v4().to_string();
 
         let mut cmd = Command::new(&node_bin);
         cmd.arg(&paths.server_cli);
@@ -50,7 +52,9 @@ impl EmbeddedServer {
             cmd.arg("--skills-dir").arg(skills);
         }
 
-        cmd.stdin(Stdio::null())
+        cmd.env("THOUGHT_TOUR_INSTANCE_ID", &instance_id)
+            .env("THOUGHT_TOUR_EXIT_ON_STDIN_EOF", "1")
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
@@ -96,14 +100,14 @@ impl EmbeddedServer {
             stderr_tail,
         };
 
-        if let Err(err) = server.wait_until_healthy() {
+        if let Err(err) = server.wait_until_healthy(&instance_id) {
             server.shutdown();
             return Err(err);
         }
         Ok(server)
     }
 
-    fn wait_until_healthy(&mut self) -> Result<(), String> {
+    fn wait_until_healthy(&mut self, instance_id: &str) -> Result<(), String> {
         let deadline = Instant::now() + START_TIMEOUT;
         while Instant::now() < deadline {
             if let Some(child) = self.child.as_mut() {
@@ -125,7 +129,7 @@ impl EmbeddedServer {
             }
 
             if let Ok((status, body)) = http_request(self.port, "GET", "/api/health", None) {
-                if status == 200 && body.contains("\"ok\":true") {
+                if status == 200 && is_instance_healthy(&body, instance_id) {
                     return Ok(());
                 }
             }
@@ -141,10 +145,27 @@ impl EmbeddedServer {
 
     pub fn shutdown(&mut self) {
         if let Some(mut child) = self.child.take() {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(b"shutdown\n");
+            }
+            let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+            while Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => thread::sleep(HEALTH_POLL_INTERVAL),
+                    Err(_) => break,
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
     }
+}
+
+fn is_instance_healthy(body: &str, instance_id: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body).is_ok_and(|json| {
+        json["ok"].as_bool() == Some(true) && json["instanceId"].as_str() == Some(instance_id)
+    })
 }
 
 impl Drop for EmbeddedServer {
@@ -182,18 +203,93 @@ pub fn http_request(
         .write_all(req.as_bytes())
         .map_err(|e| format!("发送请求失败: {e}"))?;
 
-    let mut raw = String::new();
-    stream
-        .read_to_string(&mut raw)
-        .map_err(|e| format!("读取响应失败: {e}"))?;
+    read_response(BufReader::new(stream)).map_err(|e| format!("读取响应失败: {e}"))
+}
 
-    let (head, body_str) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
-    let status = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
+fn read_response(mut reader: impl BufRead) -> std::io::Result<(u16, String)> {
+    use std::io::{Error, ErrorKind};
+
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let status = line
+        .split_whitespace()
+        .nth(1)
         .and_then(|code| code.parse::<u16>().ok())
-        .unwrap_or(0);
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "Invalid HTTP status"))?;
+    let mut chunked = false;
+    let mut content_length = None;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Err(Error::new(ErrorKind::UnexpectedEof, "Incomplete HTTP headers"));
+        }
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                chunked = value.split(',').any(|part| part.trim().eq_ignore_ascii_case("chunked"));
+            } else if name.eq_ignore_ascii_case("content-length") {
+                content_length = Some(value.trim().parse::<u64>()
+                    .map_err(|e| Error::new(ErrorKind::InvalidData, e))?);
+            }
+        }
+    }
 
-    Ok((status, body_str.to_string()))
+    let mut body = Vec::new();
+    if chunked {
+        loop {
+            line.clear();
+            reader.read_line(&mut line)?;
+            let size = u64::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16)
+                .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+            if size == 0 {
+                break;
+            }
+            if reader.by_ref().take(size).read_to_end(&mut body)? as u64 != size {
+                return Err(Error::new(ErrorKind::UnexpectedEof, "Incomplete HTTP chunk"));
+            }
+            let mut end = [0; 2];
+            reader.read_exact(&mut end)?;
+            if end != *b"\r\n" {
+                return Err(Error::new(ErrorKind::InvalidData, "Invalid HTTP chunk delimiter"));
+            }
+        }
+    } else if let Some(length) = content_length {
+        if reader.take(length).read_to_end(&mut body)? as u64 != length {
+            return Err(Error::new(ErrorKind::UnexpectedEof, "Incomplete HTTP body"));
+        }
+    } else {
+        reader.read_to_end(&mut body)?;
+    }
+
+    String::from_utf8(body)
+        .map(|body| (status, body))
+        .map_err(|e| Error::new(ErrorKind::InvalidData, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_chunked_response_with_extensions_and_trailers() {
+        let response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n\
+            5;ext=value\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: done\r\n\r\n";
+        assert_eq!(read_response(&response[..]).unwrap(), (200, "hello world".into()));
+    }
+
+    #[test]
+    fn decodes_content_length_in_bytes() {
+        let response = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n你好";
+        assert_eq!(read_response(response.as_bytes()).unwrap(), (200, "你好".into()));
+        assert!(read_response(&b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nshort"[..]).is_err());
+    }
+
+    #[test]
+    fn health_requires_matching_instance() {
+        assert!(is_instance_healthy(r#"{"ok":true,"instanceId":"expected"}"#, "expected"));
+        assert!(!is_instance_healthy(r#"{"ok":true,"instanceId":"other"}"#, "expected"));
+        assert!(!is_instance_healthy(r#"{"ok":true}"#, "expected"));
+    }
 }

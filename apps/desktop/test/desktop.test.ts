@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -81,11 +82,29 @@ describe("ThoughtTour Tauri Desktop helpers", () => {
     expect(extractRepoArgFromArgv(["ThoughtTour.exe", "D:/repo"], true)).toMatch(/repo$/);
   });
 
-  it("boots the bundled Tauri server resource (cli.cjs) and serves health, web UI, and skills", async () => {
+  it("maps the runtime directory into the installed application in both bundle modes", async () => {
+    const config = JSON.parse(await readFile(join(desktopRoot, "src-tauri", "tauri.conf.json"), "utf8"));
+    expect(config.bundle.resources["resources/runtime/"]).toBe("runtime/");
+    const windows = JSON.parse(await readFile(join(desktopRoot, "src-tauri", "tauri.windows.conf.json"), "utf8"));
+    expect(windows.bundle.resources["resources/windows-loader/"]).toBe(".");
+    const runtime = join(resourcesDir, "runtime");
+    const placeholder = await stat(join(runtime, "README.txt")).catch(() => undefined);
+    if (placeholder?.isFile()) {
+      expect(placeholder.size).toBeGreaterThan(0);
+    } else {
+      const node = await stat(join(runtime, process.platform === "win32" ? "node.exe" : "node"));
+      expect(node.size).toBe((await stat(process.execPath)).size);
+    }
+  });
+
+  it("serves bundled resources, verifies its instance, and flushes a pinned note on stdin EOF", async () => {
     const tempHome = await mkdtemp(join(tmpdir(), "thought-tour-tauri-res-"));
     let child: ReturnType<typeof spawn> | undefined;
 
     try {
+      const repo = join(tempHome, "repo");
+      await mkdir(repo);
+      await writeFile(join(repo, "index.ts"), "export const message = 'fixture';\n");
       const url = await new Promise<string>((resolveUrl, rejectUrl) => {
         let output = "";
         let settled = false;
@@ -116,9 +135,12 @@ describe("ThoughtTour Tauri Desktop helpers", () => {
               HOME: tempHome,
               USERPROFILE: tempHome,
               APPDATA: tempHome,
-              XDG_CONFIG_HOME: join(tempHome, ".config")
+              XDG_CONFIG_HOME: join(tempHome, ".config"),
+              THOUGHT_TOUR_HOME: tempHome,
+              THOUGHT_TOUR_INSTANCE_ID: "desktop-test-instance",
+              THOUGHT_TOUR_EXIT_ON_STDIN_EOF: "1"
             },
-            stdio: ["ignore", "pipe", "pipe"]
+            stdio: ["pipe", "pipe", "pipe"]
           }
         );
 
@@ -151,7 +173,7 @@ describe("ThoughtTour Tauri Desktop helpers", () => {
 
       const healthRes = await fetch(`${url}/api/health`);
       expect(healthRes.status).toBe(200);
-      expect(await healthRes.json()).toEqual({ ok: true });
+      expect(await healthRes.json()).toEqual({ ok: true, instanceId: "desktop-test-instance" });
 
       const htmlRes = await fetch(`${url}/`);
       expect(htmlRes.status).toBe(200);
@@ -161,6 +183,26 @@ describe("ThoughtTour Tauri Desktop helpers", () => {
       expect(skillsRes.status).toBe(200);
       const skillsData = (await skillsRes.json()) as { skills: unknown[] };
       expect(skillsData.skills.length).toBeGreaterThanOrEqual(4);
+
+      const post = (path: string, body: object) => fetch(url + path, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+      });
+      expect((await post("/api/workspace/scan", { repoRoot: repo })).status).toBe(200);
+      const started = await post("/api/tasks/run", { task: "Inspect index.ts", mode: "local-guided", maxSteps: 1 });
+      expect(started.status).toBe(202);
+      const { session } = await started.json() as { session: { id: string } };
+      await expect.poll(async () => {
+        const state = await (await fetch(url + "/api/state")).json() as { session: { status: string } };
+        return state.session.status;
+      }, { timeout: 4_000 }).toBe("completed");
+
+      const note = await post("/api/steps/0/notes", { content: "Persist before exit" });
+      expect(note.status).toBe(200);
+      const exited = once(child!, "exit", { signal: AbortSignal.timeout(4_000) });
+      child!.stdin!.end();
+      expect(await exited).toEqual([0, null]);
+      const saved = JSON.parse(await readFile(join(tempHome, "sessions", session.id + ".json"), "utf8"));
+      expect(saved.steps[0].pinnedNotes).toMatchObject([{ content: "Persist before exit" }]);
     } finally {
       if (child && child.exitCode === null) {
         await new Promise<void>((resolveExit) => {

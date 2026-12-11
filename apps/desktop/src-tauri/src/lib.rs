@@ -16,7 +16,7 @@ use url::Url;
 
 use crate::config::{
     build_window_url, extract_repo_arg, extract_window_id, hydrate_mac_login_shell_path,
-    is_allowed_local_navigation, is_safe_external_url, resolve_runtime_paths, window_label_for_id,
+    is_allowed_local_navigation, is_safe_external_url, is_valid_window_id, resolve_runtime_paths, window_label_for_id,
     DEFAULT_WINDOW_ID,
 };
 use crate::server::{http_request, EmbeddedServer};
@@ -115,22 +115,22 @@ fn open_or_focus_window(
     builder.build()
 }
 
-fn create_new_project_window(app: &AppHandle, port: u16, origin: &str, origin_url: &Url) {
-    let next_id = http_request(port, "POST", "/api/windows", Some("{}"))
-        .ok()
-        .and_then(|(status, body)| {
-            if status == 200 {
-                serde_json::from_str::<serde_json::Value>(&body).ok()
-            } else {
-                None
-            }
-        })
-        .and_then(|val| val.get("window")?.get("id")?.as_str().map(|s| s.to_string()))
-        .unwrap_or_else(|| DEFAULT_WINDOW_ID.to_string());
-
-    if let Ok(url) = build_window_url(origin, &next_id) {
-        let _ = open_or_focus_window(app, url, origin_url.clone(), true);
+fn create_new_project_window(app: &AppHandle, port: u16, origin_url: Url) -> Result<(), String> {
+    let (status, body) = http_request(port, "POST", "/api/windows", Some("{}"))?;
+    if status != 200 {
+        return Err(format!("HTTP {status}"));
     }
+    let payload: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let id = payload["window"]["id"].as_str()
+        .filter(|id| *id != DEFAULT_WINDOW_ID && is_valid_window_id(id))
+        .ok_or("服务未返回有效的新窗口 ID")?;
+    let target_url = build_window_url(origin_url.as_str(), id)?;
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        if let Err(err) = open_or_focus_window(&handle, target_url, origin_url, true) {
+            eprintln!("打开项目窗口失败：{err}");
+        }
+    }).map_err(|e| e.to_string())
 }
 
 fn setup_menu(app: &AppHandle) -> tauri::Result<()> {
@@ -203,7 +203,13 @@ fn setup_menu(app: &AppHandle) -> tauri::Result<()> {
         let state = app_handle.state::<AppServerState>();
         match event.id().as_ref() {
             "new_window" => {
-                create_new_project_window(app_handle, state.port, &state.origin, &state.origin_url);
+                let handle = app_handle.clone();
+                let (port, origin) = (state.port, state.origin_url.clone());
+                std::thread::spawn(move || {
+                    if let Err(err) = create_new_project_window(&handle, port, origin) {
+                        eprintln!("新建项目窗口失败：{err}");
+                    }
+                });
             }
             "open_in_browser" => {
                 let _ = app_handle
@@ -211,7 +217,8 @@ fn setup_menu(app: &AppHandle) -> tauri::Result<()> {
                     .open_url(state.origin.as_str(), None::<&str>);
             }
             "reload" => {
-                if let Some(win) = app_handle.get_webview_window("main") {
+                let active = app_handle.webview_windows().into_values().find(|win| matches!(win.is_focused(), Ok(true)));
+                if let Some(win) = active.or_else(|| app_handle.get_webview_window("main")) {
                     let _ = win.eval("window.location.reload()");
                 }
             }
@@ -273,11 +280,19 @@ pub fn run() {
             let _main_win = open_or_focus_window(app.handle(), main_url, origin_url, !is_smoke)?;
 
             if is_smoke {
-                let (html_status, html) = http_request(port, "GET", "/", None)
-                    .map_err(std::io::Error::other)?;
-                let (skills_status, skills) = http_request(port, "GET", "/api/skills", None)
-                    .map_err(std::io::Error::other)?;
+                let (html_status, html) = http_request(port, "GET", "/", None).unwrap_or_else(|err| {
+                    eprintln!("读取工作台失败：{err}");
+                    (0, String::new())
+                });
+                let (skills_status, skills) = http_request(port, "GET", "/api/skills", None).unwrap_or_else(|err| {
+                    eprintln!("读取技能列表失败：{err}");
+                    (0, String::new())
+                });
                 let has_root = html.contains("<div id=\"root\">");
+                let has_skills = serde_json::from_str::<serde_json::Value>(&skills).is_ok_and(|json| {
+                    json["skills"].as_array().is_some_and(|items| !items.is_empty())
+                });
+                let passed = html_status == 200 && has_root && skills_status == 200 && has_skills;
                 let smoke_payload = serde_json::json!({
                     "url": origin,
                     "port": port,
@@ -285,17 +300,16 @@ pub fn run() {
                     "htmlStatus": html_status,
                     "hasRoot": has_root,
                     "skillsStatus": skills_status,
-                    "hasSkills": skills.contains("\"skills\""),
+                    "hasSkills": has_skills,
                     "platform": std::env::consts::OS,
                     "arch": std::env::consts::ARCH
                 });
-                println!("TAURI_SMOKE_OK {smoke_payload}");
-                if let Ok(mut guard) = server_holder.lock() {
-                    if let Some(mut srv) = guard.take() {
-                        srv.shutdown();
-                    }
+                if passed {
+                    println!("TAURI_SMOKE_OK {smoke_payload}");
+                } else {
+                    eprintln!("TAURI_SMOKE_FAILED {smoke_payload}");
                 }
-                app.handle().exit(0);
+                app.handle().exit(if passed { 0 } else { 1 });
             }
 
             Ok(())
@@ -305,11 +319,8 @@ pub fn run() {
 
     app.run(move |_app_handle, event| {
         if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
-            if let Ok(mut guard) = shutdown_holder.lock() {
-                if let Some(mut srv) = guard.take() {
-                    srv.shutdown();
-                }
-            }
+            let server = shutdown_holder.lock().ok().and_then(|mut guard| guard.take());
+            drop(server);
         }
     });
 }

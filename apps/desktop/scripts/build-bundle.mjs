@@ -1,5 +1,5 @@
 import { copyFile, cp, mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { ensureTauriIcons } from "./generate-icons.mjs";
@@ -12,7 +12,26 @@ const webSrc = join(repoRoot, "apps/web/dist");
 const webDst = join(resourcesDir, "web");
 const skillsSrc = join(repoRoot, "skills");
 const skillsDst = join(resourcesDir, "skills");
+const runtimeDir = join(resourcesDir, "runtime");
+const windowsLoaderDir = join(resourcesDir, "windows-loader");
 const splashDst = join(desktopRoot, "dist-splash", "index.html");
+
+if (process.argv.includes("--stage-windows-loader")) {
+  const target = process.env.TAURI_ENV_TARGET_TRIPLE ?? "";
+  // Tauri bundles the loader for -gnu; -gnullvm also links it dynamically.
+  if (target.endsWith("-gnullvm")) {
+    const profile = process.env.TAURI_ENV_DEBUG === "true" ? "debug" : "release";
+    const targetDir = resolve(desktopRoot, "src-tauri", process.env.CARGO_TARGET_DIR ?? "target");
+    const loaderName = "WebView2Loader.dll";
+    const candidates = [join(targetDir, target, profile, loaderName), join(targetDir, profile, loaderName)];
+    const files = await Promise.all(candidates.map((path) => stat(path).catch(() => undefined)));
+    const loader = candidates[files.findIndex((info) => info?.isFile())];
+    if (!loader) throw new Error("Cargo did not stage WebView2Loader.dll for " + target);
+    await mkdir(windowsLoaderDir, { recursive: true });
+    await copyFile(loader, join(windowsLoaderDir, loaderName));
+  }
+  process.exit(0);
+}
 
 const bundleNode =
   process.argv.includes("--bundle-node") || process.env.THOUGHT_TOUR_BUNDLE_NODE === "1";
@@ -50,6 +69,8 @@ if (missingIcon) {
 
 await rm(resourcesDir, { recursive: true, force: true });
 await mkdir(join(resourcesDir, "server"), { recursive: true });
+await mkdir(runtimeDir, { recursive: true });
+await mkdir(windowsLoaderDir, { recursive: true });
 await mkdir(join(desktopRoot, "dist-splash"), { recursive: true });
 
 const splashHtml = `<!doctype html>
@@ -117,10 +138,15 @@ const tasks = [
 ];
 
 if (bundleNode) {
-  const runtimeDir = join(resourcesDir, "runtime");
-  await mkdir(runtimeDir, { recursive: true });
   const nodeName = process.platform === "win32" ? "node.exe" : "node";
-  tasks.push(copyFile(process.execPath, join(runtimeDir, nodeName)));
+  const nodeDest = join(runtimeDir, nodeName);
+  tasks.push(copyFile(process.execPath, nodeDest).then(async () => {
+    if ((await stat(nodeDest)).size !== (await stat(process.execPath)).size) {
+      throw new Error("Bundled Node runtime is incomplete");
+    }
+  }));
+} else {
+  tasks.push(writeFile(join(runtimeDir, "README.txt"), "Uses a Node.js runtime installed on this system.\n"));
 }
 
 await Promise.all(tasks);

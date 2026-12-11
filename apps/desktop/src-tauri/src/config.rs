@@ -1,6 +1,7 @@
 use std::env;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use url::Url;
 
 pub const DEFAULT_WINDOW_ID: &str = "default";
@@ -157,15 +158,39 @@ pub fn is_safe_external_url(target: &Url) -> bool {
     target.scheme() == "https" || target.scheme() == "http"
 }
 
-fn find_executable_in_path(name: &str) -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
+fn compatible_node_version(raw: &str) -> bool {
+    let Some(version) = raw.trim().strip_prefix('v') else {
+        return false;
+    };
+    let parts: Result<Vec<u32>, _> = version.split('.').map(str::parse).collect();
+    matches!(parts.as_deref(), Ok([major, minor, patch]) if (*major, *minor, *patch) >= (22, 15, 0))
+}
+
+#[cfg(test)]
+#[test]
+fn compares_node_versions_numerically() {
+    for allowed in ["v22.15.0\r\n", "v22.16.1", "v23.0.0", "v100.0.0"] {
+        assert!(compatible_node_version(allowed), "{allowed}");
     }
-    None
+    for rejected in ["v16.20.2", "v18.20.8", "v20.19.0", "v22.9.0", "v22.14.9", "v22.15.0-rc.1", "22.15.0", "bad"] {
+        assert!(!compatible_node_version(rejected), "{rejected}");
+    }
+}
+
+fn is_compatible_node(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let mut cmd = Command::new(path);
+    cmd.arg("-v").stdin(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd.output().is_ok_and(|output| {
+        output.status.success() && compatible_node_version(&String::from_utf8_lossy(&output.stdout))
+    })
 }
 
 /// Resolves the Node.js runtime executable:
@@ -180,19 +205,24 @@ pub fn resolve_node_binary(resource_root: &Path) -> Option<PathBuf> {
     let bin_name = "node";
 
     let bundled = resource_root.join("runtime").join(bin_name);
-    if bundled.is_file() {
+    if is_compatible_node(&bundled) {
         return Some(bundled);
     }
 
     if let Ok(explicit) = env::var("THOUGHT_TOUR_NODE_PATH") {
         let candidate = PathBuf::from(explicit.trim());
-        if candidate.is_file() {
+        if is_compatible_node(&candidate) {
             return Some(candidate);
         }
     }
 
-    if let Some(found) = find_executable_in_path(bin_name) {
-        return Some(found);
+    if let Some(path) = env::var_os("PATH") {
+        if let Some(candidate) = env::split_paths(&path)
+            .map(|dir| dir.join(bin_name))
+            .find(|path| is_compatible_node(path))
+        {
+            return Some(candidate);
+        }
     }
 
     #[cfg(windows)]
@@ -207,7 +237,7 @@ pub fn resolve_node_binary(resource_root: &Path) -> Option<PathBuf> {
             candidates.push(PathBuf::from(&local).join("fnm_multishells").join("node.exe"));
         }
         for c in candidates {
-            if c.is_file() {
+            if is_compatible_node(&c) {
                 return Some(c);
             }
         }
@@ -232,13 +262,11 @@ pub fn resolve_node_binary(resource_root: &Path) -> Option<PathBuf> {
                     .filter(|p| p.is_file())
                     .collect();
                 version_bins.sort();
-                if let Some(latest) = version_bins.pop() {
-                    candidates.insert(0, latest);
-                }
+                candidates.splice(0..0, version_bins.into_iter().rev());
             }
         }
         for c in candidates {
-            if c.is_file() {
+            if is_compatible_node(&c) {
                 return Some(c);
             }
         }

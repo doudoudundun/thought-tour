@@ -1,0 +1,10 @@
+{
+  "build": {
+    "beforeBundleCommand": "node scripts/build-bundle.mjs --stage-windows-loader"
+  },
+  "bundle": {
+    "resources": {
+      "resources/windows-loader/": "."
+    }
+  }
+}

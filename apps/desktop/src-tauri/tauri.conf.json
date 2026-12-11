@@ -25,7 +25,8 @@
     "resources": {
       "resources/server/cli.cjs": "server/cli.cjs",
       "resources/web/": "web/",
-      "resources/skills/": "skills/"
+      "resources/skills/": "skills/",
+      "resources/runtime/": "runtime/"
     },
     "windows": {
       "nsis": {
