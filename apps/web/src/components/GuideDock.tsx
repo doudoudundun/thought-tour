@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Download,
   Eye,
   FileCode2,
   Flame,
@@ -20,8 +21,10 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Terminal,
-  Waypoints
+  Waypoints,
+  X
 } from "lucide-react";
 import type {
   CodeGraph,
@@ -109,6 +112,7 @@ interface GuideDockProps {
     endStep?: number;
     allMissing?: boolean;
   }) => void;
+  onCancelNarration?: () => void;
   onRefreshDossier: () => void;
   onUnpinStepNote: (stepIndex: number, noteId: string) => void;
   onInspectFile: (relPath: string, line?: number) => void;
@@ -177,6 +181,7 @@ export const GuideDock = memo(function GuideDock({
   onTogglePin,
   onRenarrate,
   onNarrateBatch,
+  onCancelNarration,
   onRefreshDossier,
   onUnpinStepNote,
   onInspectFile,
@@ -203,6 +208,27 @@ export const GuideDock = memo(function GuideDock({
   const [flatLimit, setFlatLimit] = useState(STEP_RENDER_BATCH);
 
   const steps = session?.steps ?? [];
+  const llmProgress = useMemo(() => {
+    let llmCount = 0;
+    let pendingCount = 0;
+    for (const s of steps) {
+      if (s.narrator.source === "llm") llmCount++;
+      if (s.narrator.status === "pending") pendingCount++;
+    }
+    return {
+      total: steps.length,
+      llmCount,
+      pendingCount,
+      heuristicCount: Math.max(0, steps.length - llmCount)
+    };
+  }, [steps]);
+  const showLlmTourBar =
+    !collapsed &&
+    steps.length > 0 &&
+    (llmProgress.pendingCount > 0 ||
+      llmProgress.heuristicCount > 0 ||
+      session?.sourceKind === "git-diff" ||
+      session?.sourceKind === "onboarding-tour");
   const activeIndex = session?.activeStepIndex ?? 0;
   const readingOrder = useMemo(
     () => readingOrderProp ?? buildReadingOrder(session, stepOrderMode, graph ?? null),
@@ -835,6 +861,62 @@ export const GuideDock = memo(function GuideDock({
 
         {!collapsed && (
           <>
+            {showLlmTourBar && session && (
+              <div className="guide-llm-bar">
+                <div className="guide-llm-bar-status">
+                  <Sparkles size={12} className={llmProgress.pendingCount > 0 ? "spin" : undefined} />
+                  <span>
+                    {llmProgress.pendingCount > 0
+                      ? `深度精讲中 ${llmProgress.llmCount}/${llmProgress.total}（排队 ${llmProgress.pendingCount} 步）`
+                      : llmProgress.heuristicCount === 0
+                        ? `已完成全量 LLM 深度精讲（${llmProgress.total}/${llmProgress.total}）`
+                        : `LLM 精讲覆盖 ${llmProgress.llmCount}/${llmProgress.total}`}
+                  </span>
+                  <div className="guide-llm-track" aria-hidden="true">
+                    <div
+                      className="guide-llm-fill"
+                      style={{
+                        width: `${Math.round((llmProgress.llmCount / Math.max(1, llmProgress.total)) * 100)}%`
+                      }}
+                    />
+                  </div>
+                </div>
+                <div className="guide-llm-bar-actions">
+                  {llmProgress.pendingCount > 0 && onCancelNarration ? (
+                    <button
+                      type="button"
+                      className="guide-llm-btn is-cancel"
+                      onClick={onCancelNarration}
+                      title="取消剩余精讲队列（保留已完成步骤）"
+                    >
+                      <X size={11} />
+                      <span>取消</span>
+                    </button>
+                  ) : llmProgress.heuristicCount > 0 ? (
+                    <button
+                      type="button"
+                      className="guide-llm-btn is-primary"
+                      onClick={() => onNarrateBatch({ allMissing: true })}
+                      title="调用已配置的解说模型将所有语义解析步骤升级为 LLM 深度精讲，并同步升级全局 Dossier"
+                    >
+                      <Sparkles size={11} />
+                      <span>一键全量精讲 ({llmProgress.heuristicCount})</span>
+                    </button>
+                  ) : null}
+                  {onExportInteractiveHtml && (
+                    <button
+                      type="button"
+                      className="guide-llm-btn"
+                      onClick={() => void onExportInteractiveHtml(session)}
+                      title="导出包含当前全部精讲、Diff、探索图与批注的单文件离线 HTML"
+                    >
+                      <Download size={11} />
+                      <span>导出 HTML</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
             <GuideStepBody
               activeStep={activeStep}
               session={session}

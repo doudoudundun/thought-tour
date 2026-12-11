@@ -760,6 +760,7 @@ export function App() {
                 onTogglePin={handleTogglePinBlast}
                 onRenarrate={wb.renarrateStep}
                 onNarrateBatch={wb.narrateBatch}
+                onCancelNarration={wb.cancelNarrationQueue}
                 onRefreshDossier={wb.refreshDossier}
                 onUnpinStepNote={wb.unpinStepNote}
                 onInspectFile={handleInspectFile}
@@ -1275,6 +1276,9 @@ export function App() {
             }}
             onToggleResolved={wb.toggleReviewAnnotation}
             onDelete={wb.deleteReviewAnnotation}
+            onReconcile={wb.graph ? wb.reconcileReviews : undefined}
+            onResolveBatch={wb.resolveReviewBatch}
+            onSubmitPrPendingReview={wb.graph || wb.session?.repoRoot ? wb.submitPrPendingReview : undefined}
             onDispatchFixPrompt={async (prompt) => {
               setReviewQueueOpen(false);
               openChat("actor");

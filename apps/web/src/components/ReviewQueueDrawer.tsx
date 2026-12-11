@@ -1,7 +1,33 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, CheckCircle2, Circle, Copy, FileText, Flag, Send, Trash2, X } from "lucide-react";
-import type { ReviewAnnotation } from "@thought-tour/shared";
+import {
+  Check,
+  CheckCheck,
+  CheckCircle2,
+  Circle,
+  Copy,
+  FileText,
+  Flag,
+  GitPullRequest,
+  RefreshCw,
+  Send,
+  Trash2,
+  X
+} from "lucide-react";
+import type {
+  ReviewAnnotation,
+  ReviewReconcileEntry,
+  ReviewReconcileReport,
+  WorkspaceGitDiffScope
+} from "@thought-tour/shared";
 import { buildReviewFixPrompt, buildReviewPrMarkdown, REVIEW_KIND_LABELS } from "../lib/reviewPrompt.js";
+
+const RECONCILE_BADGE: Record<ReviewReconcileEntry["status"], { label: string; cls: string }> = {
+  code_updated: { label: "代码已更新 · 待复核", cls: "is-updated" },
+  file_touched_elsewhere: { label: "同文件有改动", cls: "is-touched" },
+  untouched: { label: "未触及", cls: "is-untouched" },
+  file_deleted: { label: "文件已删除", cls: "is-deleted" },
+  resolved: { label: "已解决", cls: "is-done" }
+};
 
 interface ReviewQueueDrawerProps {
   open: boolean;
@@ -12,6 +38,18 @@ interface ReviewQueueDrawerProps {
   onToggleResolved: (id: string, resolved?: boolean) => Promise<unknown>;
   onDelete: (id: string) => Promise<unknown>;
   onDispatchFixPrompt?: (prompt: string, files: string[]) => Promise<unknown> | void;
+  onReconcile?: (scope?: WorkspaceGitDiffScope) => Promise<{
+    report: ReviewReconcileReport;
+    diffAvailable: boolean;
+    reason?: string;
+  }>;
+  onResolveBatch?: (ids: string[]) => Promise<unknown>;
+  onSubmitPrPendingReview?: (prRef: string, dryRun?: boolean) => Promise<{
+    dryRun: boolean;
+    reviewUrl?: string;
+    pr: { number: number; title: string; url?: string };
+    payload: { inlineCount: number; summaryCount: number; totalCount: number };
+  }>;
 }
 
 export function ReviewQueueDrawer({
@@ -22,13 +60,41 @@ export function ReviewQueueDrawer({
   onJumpToLocation,
   onToggleResolved,
   onDelete,
-  onDispatchFixPrompt
+  onDispatchFixPrompt,
+  onReconcile,
+  onResolveBatch,
+  onSubmitPrPendingReview
 }: ReviewQueueDrawerProps) {
   const [copied, setCopied] = useState(false);
   const [copiedPr, setCopiedPr] = useState(false);
   const [dispatching, setDispatching] = useState(false);
+  const [reconciling, setReconciling] = useState(false);
+  const [reconcileReport, setReconcileReport] = useState<ReviewReconcileReport | null>(null);
+  const [reconcileMsg, setReconcileMsg] = useState<string | null>(null);
+  const [resolvingUpdated, setResolvingUpdated] = useState(false);
+
+  const [prPanelOpen, setPrPanelOpen] = useState(false);
+  const [prRefInput, setPrRefInput] = useState("");
+  const [prBusy, setPrBusy] = useState(false);
+  const [prStatusMsg, setPrStatusMsg] = useState<{ text: string; url?: string; isError?: boolean } | null>(null);
 
   const unresolved = useMemo(() => annotations.filter((a) => !a.resolved), [annotations]);
+  const reconcileMap = useMemo(() => {
+    const map = new Map<string, ReviewReconcileEntry>();
+    for (const entry of reconcileReport?.entries ?? []) {
+      map.set(entry.annotationId, entry);
+    }
+    return map;
+  }, [reconcileReport]);
+
+  const updatedIds = useMemo(
+    () =>
+      (reconcileReport?.entries ?? [])
+        .filter((e) => e.status === "code_updated" || e.status === "file_deleted")
+        .map((e) => e.annotationId),
+    [reconcileReport]
+  );
+
   const grouped = useMemo(() => {
     const map = new Map<string, ReviewAnnotation[]>();
     for (const item of annotations) {
@@ -99,6 +165,76 @@ export function ReviewQueueDrawer({
     }
   };
 
+  const handleReconcile = async () => {
+    if (!onReconcile || reconciling) return;
+    setReconciling(true);
+    setReconcileMsg(null);
+    try {
+      const res = await onReconcile();
+      setReconcileReport(res.report);
+      if (!res.diffAvailable) {
+        setReconcileMsg(res.reason || "当前工作区无可核对的 Git 差异。");
+      } else {
+        const { codeUpdated, fileTouchedElsewhere, untouched, fileDeleted } = res.report.counts;
+        setReconcileMsg(
+          `核对完成（${res.report.scope}）：${codeUpdated + fileDeleted} 条代码已更新待复核 · ${fileTouchedElsewhere} 条同文件改动 · ${untouched} 条未触及`
+        );
+      }
+    } catch (err) {
+      setReconcileMsg(err instanceof Error ? err.message : "核对最新改动失败");
+    } finally {
+      setReconciling(false);
+    }
+  };
+
+  const handleResolveUpdated = async () => {
+    if (!onResolveBatch || !updatedIds.length || resolvingUpdated) return;
+    setResolvingUpdated(true);
+    try {
+      await onResolveBatch(updatedIds);
+      setReconcileReport((prev) =>
+        prev
+          ? {
+              ...prev,
+              entries: prev.entries.map((e) =>
+                updatedIds.includes(e.annotationId) ? { ...e, status: "resolved", summary: "已批量标为已解决" } : e
+              ),
+              counts: {
+                ...prev.counts,
+                codeUpdated: 0,
+                fileDeleted: 0,
+                resolved: prev.counts.resolved + updatedIds.length
+              }
+            }
+          : null
+      );
+    } finally {
+      setResolvingUpdated(false);
+    }
+  };
+
+  const handlePushPendingReview = async (dryRun: boolean) => {
+    if (!onSubmitPrPendingReview || !prRefInput.trim() || prBusy) return;
+    setPrBusy(true);
+    setPrStatusMsg(null);
+    try {
+      const res = await onSubmitPrPendingReview(prRefInput.trim(), dryRun);
+      setPrStatusMsg({
+        text: dryRun
+          ? `预演通过（PR #${res.pr.number}）：${res.payload.inlineCount} 条将精准挂到 Diff 行内，${res.payload.summaryCount} 条汇总到总评。`
+          : `已创建 GitHub PR #${res.pr.number} Pending 草稿评审（${res.payload.inlineCount} 行内 + ${res.payload.summaryCount} 总评），请在 GitHub 页面确认后提交。`,
+        url: res.reviewUrl || res.pr.url
+      });
+    } catch (err) {
+      setPrStatusMsg({
+        text: err instanceof Error ? err.message : "推送 GitHub Pending Review 失败",
+        isError: true
+      });
+    } finally {
+      setPrBusy(false);
+    }
+  };
+
   return (
     <div className="drawer-backdrop" onClick={onClose}>
       <aside
@@ -142,6 +278,30 @@ export function ReviewQueueDrawer({
             {copiedPr ? <Check size={13} /> : <FileText size={13} />}
             <span>{copiedPr ? "已复制 PR 评论" : "复制 PR 评论"}</span>
           </button>
+          {onReconcile && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={!unresolved.length || reconciling}
+              onClick={() => void handleReconcile()}
+              title="对照最新 Git 改动，自动标出哪些批注锚定行已被修改待复核"
+            >
+              <RefreshCw size={13} className={reconciling ? "spin" : undefined} />
+              <span>{reconciling ? "核对中…" : "核对最新改动"}</span>
+            </button>
+          )}
+          {onSubmitPrPendingReview && (
+            <button
+              type="button"
+              className={`btn btn-sm${prPanelOpen ? " active" : ""}`}
+              disabled={!unresolved.length}
+              onClick={() => setPrPanelOpen((v) => !v)}
+              title="通过本机 gh CLI 将未解决批注作为 Pending 草稿评审精准挂到 GitHub PR 行号（不会自动公开发布）"
+            >
+              <GitPullRequest size={13} />
+              <span>推送 PR 草稿</span>
+            </button>
+          )}
           {onDispatchFixPrompt && (
             <button
               type="button"
@@ -156,6 +316,66 @@ export function ReviewQueueDrawer({
           )}
         </div>
 
+        {reconcileMsg && (
+          <div className="review-reconcile-banner">
+            <span>{reconcileMsg}</span>
+            {updatedIds.length > 0 && onResolveBatch && (
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={resolvingUpdated}
+                onClick={() => void handleResolveUpdated()}
+              >
+                <CheckCheck size={12} />
+                <span>一键核销已更新 ({updatedIds.length})</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {prPanelOpen && onSubmitPrPendingReview && (
+          <div className="review-pr-push-panel">
+            <div className="review-pr-push-row">
+              <input
+                type="text"
+                className="field-input input-mono"
+                value={prRefInput}
+                onChange={(e) => setPrRefInput(e.target.value)}
+                placeholder="输入 PR 编号（如 42）或完整 GitHub PR 链接"
+              />
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={!prRefInput.trim() || prBusy}
+                onClick={() => void handlePushPendingReview(true)}
+              >
+                预演
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                disabled={!prRefInput.trim() || prBusy}
+                onClick={() => void handlePushPendingReview(false)}
+              >
+                {prBusy ? "推送中…" : "创建 Pending Review"}
+              </button>
+            </div>
+            {prStatusMsg && (
+              <p className={`review-pr-status${prStatusMsg.isError ? " is-error" : ""}`}>
+                {prStatusMsg.text}
+                {prStatusMsg.url && (
+                  <>
+                    {" "}
+                    <a href={prStatusMsg.url} target="_blank" rel="noopener noreferrer">
+                      打开 PR ↗
+                    </a>
+                  </>
+                )}
+              </p>
+            )}
+          </div>
+        )}
+
         <div className="drawer-body review-drawer-body">
           {!annotations.length ? (
             <div className="review-empty">
@@ -169,57 +389,69 @@ export function ReviewQueueDrawer({
               <section key={file} className="review-file-group">
                 <div className="review-file-head input-mono">{file}</div>
                 <div className="review-file-items">
-                  {items.map((item) => (
-                    <article
-                      key={item.id}
-                      className={`review-item ${item.resolved ? "is-resolved" : ""}`}
-                    >
-                      <div className="review-item-head">
-                        <button
-                          type="button"
-                          className="review-resolve-btn"
-                          onClick={() => void onToggleResolved(item.id, !item.resolved)}
-                          title={item.resolved ? "标记为未解决" : "标记为已解决"}
-                        >
-                          {item.resolved ? <CheckCircle2 size={14} /> : <Circle size={14} />}
-                        </button>
-                        <span className={`review-kind-tag is-${item.kind}`}>
-                          {REVIEW_KIND_LABELS[item.kind]}
-                        </span>
-                        {item.author && (
-                          <span className="review-author-tag">
-                            {item.author.startsWith("@") ? item.author : `@${item.author}`}
+                  {items.map((item) => {
+                    const rec = reconcileMap.get(item.id);
+                    const recMeta = rec && rec.status !== "resolved" ? RECONCILE_BADGE[rec.status] : null;
+                    return (
+                      <article
+                        key={item.id}
+                        className={`review-item ${item.resolved ? "is-resolved" : ""}`}
+                      >
+                        <div className="review-item-head">
+                          <button
+                            type="button"
+                            className="review-resolve-btn"
+                            onClick={() => void onToggleResolved(item.id, !item.resolved)}
+                            title={item.resolved ? "标记为未解决" : "标记为已解决"}
+                          >
+                            {item.resolved ? <CheckCircle2 size={14} /> : <Circle size={14} />}
+                          </button>
+                          <span className={`review-kind-tag is-${item.kind}`}>
+                            {REVIEW_KIND_LABELS[item.kind]}
                           </span>
+                          {item.author && (
+                            <span className="review-author-tag">
+                              {item.author.startsWith("@") ? item.author : `@${item.author}`}
+                            </span>
+                          )}
+                          {recMeta && (
+                            <span
+                              className={`review-reconcile-pill ${recMeta.cls}`}
+                              title={rec?.summary}
+                            >
+                              {recMeta.label}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            className="review-loc-btn input-mono"
+                            onClick={() => {
+                              onJumpToLocation(item.file, item.startLine);
+                              onClose();
+                            }}
+                          >
+                            L{item.startLine}
+                            {item.endLine > item.startLine ? `–${item.endLine}` : ""}
+                          </button>
+                          <button
+                            type="button"
+                            className="review-del-btn"
+                            onClick={() => void onDelete(item.id)}
+                            aria-label="删除批注"
+                            title="删除批注"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                        <p className="review-item-comment">{item.comment}</p>
+                        {item.codeSnippet && (
+                          <pre className="review-item-snippet input-mono">
+                            {item.codeSnippet.split(/\r?\n/).slice(0, 4).join("\n")}
+                          </pre>
                         )}
-                        <button
-                          type="button"
-                          className="review-loc-btn input-mono"
-                          onClick={() => {
-                            onJumpToLocation(item.file, item.startLine);
-                            onClose();
-                          }}
-                        >
-                          L{item.startLine}
-                          {item.endLine > item.startLine ? `–${item.endLine}` : ""}
-                        </button>
-                        <button
-                          type="button"
-                          className="review-del-btn"
-                          onClick={() => void onDelete(item.id)}
-                          aria-label="删除批注"
-                          title="删除批注"
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                      <p className="review-item-comment">{item.comment}</p>
-                      {item.codeSnippet && (
-                        <pre className="review-item-snippet input-mono">
-                          {item.codeSnippet.split(/\r?\n/).slice(0, 4).join("\n")}
-                        </pre>
-                      )}
-                    </article>
-                  ))}
+                      </article>
+                    );
+                  })}
                 </div>
               </section>
             ))

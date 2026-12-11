@@ -23,6 +23,7 @@ import type {
   RemoteModelListResponse,
   ReviewAnnotation,
   ReviewAnnotationKind,
+  ReviewReconcileReport,
   SavedSessionSummary,
   ServerWsEvent,
   SessionDossier,
@@ -63,165 +64,24 @@ import {
   WINDOW_ID_HEADER
 } from "../lib/windowContext.js";
 
-export type ActorRunMode = "auto" | "acp-agent" | "open-cot-api" | "local-guided";
+import {
+  DEFAULT_SKILLS,
+  mergeIncomingSteps,
+  mergeSessionFromHttp,
+  synthesizeWorkspaceFiles,
+  upsertChatMessage,
+  type ActorRunMode,
+  type ConfigUpdatePayload,
+  type FetchProviderModelsPayload,
+  type PickRepoResult
+} from "./workbenchStateHelpers.js";
 
-export interface PickRepoResult {
-  path: string | null;
-  fallbackRequired?: boolean;
-  reason?: string;
-}
-
-export interface ConfigUpdatePayload {
-  actor?: {
-    source: "dsh" | "manual" | "acp";
-    dshProviderId?: string;
-    acpAgentId?: string;
-    acpCommand?: string;
-    acpArgs?: string[];
-    acpPermissionMode?: AcpPermissionMode;
-    apiStyle?: ModelApiStyle;
-    baseUrl?: string;
-    apiKey?: string;
-    model?: string;
-    reasoningEffort?: ReasoningEffort;
-  };
-  narrator?: {
-    enabled?: boolean;
-    language?: "zh" | "en";
-    source?: "dsh" | "manual" | "acp";
-    dshProviderId?: string;
-    acpAgentId?: string;
-    acpCommand?: string;
-    acpArgs?: string[];
-    acpPermissionMode?: AcpPermissionMode;
-    apiStyle?: ModelApiStyle;
-    baseUrl?: string;
-    apiKey?: string;
-    model?: string;
-    reasoningEffort?: ReasoningEffort;
-    stepReasoningEffort?: ReasoningEffort | "";
-    stepModel?: string;
-    autoEffortByStep?: boolean;
-  };
-}
-
-export interface FetchProviderModelsPayload {
-  source: "dsh" | "manual" | "acp";
-  dshProviderId?: string;
-  acpAgentId?: string;
-  acpCommand?: string;
-  acpArgs?: string[];
-  baseUrl?: string;
-  apiKey?: string;
-  apiStyle?: ModelApiStyle;
-  role?: "actor" | "narrator";
-}
-
-const DEFAULT_SKILLS: DissectionSkillSummary[] = [
-  {
-    id: "intent-dissector",
-    name: "意图拆解",
-    description: "解析先前模型想干什么、阶段脉络与思维转折",
-    source: "builtin",
-    suggestedQuestions: [
-      "之前的模型整体想解决什么问题？",
-      "为什么当前这一步要看这个文件？",
-      "模型在探索过程中走过哪些弯路或换过几次思路？"
-    ]
-  }
-];
-
-function upsertChatMessage(
-  existing: ChatMessage[] | undefined,
-  incoming: ChatMessage
-): ChatMessage[] {
-  const base = (existing ?? []).filter((m) => !m.id.startsWith("optimistic:"));
-  const idx = base.findIndex((m) => m.id === incoming.id);
-  if (idx >= 0) {
-    return base.map((m, i) => (i === idx ? incoming : m));
-  }
-  return [...base, incoming];
-}
-
-function mergeMessageLists(
-  prevList?: ChatMessage[],
-  incList?: ChatMessage[]
-): ChatMessage[] | undefined {
-  if (!incList) return prevList;
-  if (!prevList) return incList;
-  if (prevList.length > incList.length) return prevList;
-  const prevById = new Map(prevList.map((m) => [m.id, m]));
-  return incList.map((inc) => {
-    const old = prevById.get(inc.id);
-    if (!old) return inc;
-    if (inc.status === "pending" && old.status === "pending") {
-      return {
-        ...inc,
-        content: old.content.length > inc.content.length ? old.content : inc.content,
-        reasoning:
-          (old.reasoning?.length ?? 0) > (inc.reasoning?.length ?? 0)
-            ? old.reasoning
-            : inc.reasoning,
-        toolTraces:
-          (old.toolTraces?.length ?? 0) >= (inc.toolTraces?.length ?? 0)
-            ? old.toolTraces
-            : inc.toolTraces
-      };
-    }
-    return old.status !== "pending" && inc.status === "pending" ? old : inc;
-  });
-}
-
-function mergeIncomingSteps(prevSteps: TourStep[], incoming: readonly TourStep[]): TourStep[] {
-  if (!incoming.length) return prevSteps;
-  const nextSteps = [...prevSteps];
-  const indexById = new Map(nextSteps.map((s, idx) => [s.id, idx]));
-  for (const step of incoming) {
-    const existingIdx = indexById.get(step.id);
-    if (existingIdx !== undefined) {
-      nextSteps[existingIdx] = step;
-    } else {
-      indexById.set(step.id, nextSteps.length);
-      nextSteps.push(step);
-    }
-  }
-  return nextSteps;
-}
-
-function mergeSessionFromHttp(
-  prev: TourSession | null,
-  incoming: TourSession
-): TourSession {
-  if (!prev || prev.id !== incoming.id) return incoming;
-  return {
-    ...incoming,
-    steps: incoming.steps.length >= prev.steps.length ? incoming.steps : prev.steps,
-    actorMessages: mergeMessageLists(prev.actorMessages, incoming.actorMessages),
-    narratorMessages: mergeMessageLists(prev.narratorMessages, incoming.narratorMessages),
-    dossier: incoming.dossier ?? prev.dossier,
-    telemetry: incoming.telemetry ?? prev.telemetry,
-    forkOrigin: incoming.forkOrigin ?? prev.forkOrigin
-  };
-}
-
-function synthesizeWorkspaceFiles(graph: CodeGraph | null): WorkspaceFileEntry[] {
-  if (!graph) return [];
-  return [...graph.nodes]
-    .sort((a, b) => a.id.localeCompare(b.id))
-    .map((node) => {
-      const slash = node.id.lastIndexOf("/");
-      return {
-        relPath: node.id,
-        name: slash >= 0 ? node.id.slice(slash + 1) : node.id,
-        dir: slash >= 0 ? node.id.slice(0, slash) : ".",
-        language: node.language,
-        size: node.lineCount * 32,
-        inGraph: true,
-        lineCount: node.lineCount,
-        isEntryPoint: node.isEntryPoint
-      };
-    });
-}
+export type {
+  ActorRunMode,
+  ConfigUpdatePayload,
+  FetchProviderModelsPayload,
+  PickRepoResult
+};
 
 export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
   const isVsCodeEmbed = Boolean(options.isVsCodeEmbed);
@@ -1739,11 +1599,15 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
     const request = captureSessionRequest(windowEpochRef, sessionIdRef);
     setError(null);
     try {
-      const res = await apiFetch<{ queued: number[]; totalQueued: number }>(
+      const res = await apiFetch<{ queued: number[]; totalQueued: number; narratorConfigured?: boolean }>(
         "/api/steps/narrate-batch",
         { method: "POST", body: JSON.stringify(payload) }
       );
       if (!request.isCurrent()) return;
+      if (res.narratorConfigured === false) {
+        setError("尚未配置解说模型（Narrator），请先在右上角「模型配置」中启用后再执行全量深度精讲。");
+        return res;
+      }
       const queued = new Set(res.queued);
       setSession((prev) =>
         prev && prev.id === request.sessionId
@@ -1762,6 +1626,31 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
       if (!request.isCurrent()) return;
       setError(err instanceof Error ? err.message : "批量精讲失败");
       throw err;
+    }
+  }, []);
+
+  const cancelNarrationQueue = useCallback(async () => {
+    const request = captureSessionRequest(windowEpochRef, sessionIdRef);
+    try {
+      await apiFetch<{ ok: boolean; resetCount: number }>("/api/steps/narrate-cancel", {
+        method: "POST"
+      });
+      if (!request.isCurrent()) return;
+      setSession((prev) =>
+        prev && prev.id === request.sessionId
+          ? {
+              ...prev,
+              steps: prev.steps.map((step) =>
+                step.narrator.status === "pending"
+                  ? { ...step, narrator: { ...step.narrator, status: "ready" } }
+                  : step
+              )
+            }
+          : prev
+      );
+    } catch (err) {
+      if (!request.isCurrent()) return;
+      setError(err instanceof Error ? err.message : "取消精讲队列失败");
     }
   }, []);
 
@@ -2010,6 +1899,43 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
     }
   }, []);
 
+  const reconcileReviews = useCallback(async (scope?: WorkspaceGitDiffScope) => {
+    const params = new URLSearchParams();
+    if (scope) params.set("scope", scope);
+    const qs = params.toString();
+    return apiFetch<{ report: ReviewReconcileReport; diffAvailable: boolean; reason?: string }>(
+      `/api/session/reviews/reconcile${qs ? `?${qs}` : ""}`
+    );
+  }, []);
+
+  const resolveReviewBatch = useCallback(async (ids: string[], resolved = true) => {
+    const request = captureSessionRequest(windowEpochRef, sessionIdRef);
+    const res = await apiFetch<{ reviewAnnotations: ReviewAnnotation[]; updatedCount: number }>(
+      "/api/session/reviews/resolve-batch",
+      { method: "POST", body: JSON.stringify({ ids, resolved }) }
+    );
+    if (!request.isCurrent()) return res;
+    setSession((prev) =>
+      prev && prev.id === request.sessionId
+        ? { ...prev, reviewAnnotations: res.reviewAnnotations }
+        : prev
+    );
+    return res;
+  }, []);
+
+  const submitPrPendingReview = useCallback(async (prRef: string, dryRun = false) => {
+    return apiFetch<{
+      dryRun: boolean;
+      reviewId?: number;
+      reviewUrl?: string;
+      pr: { number: number; title: string; url?: string };
+      payload: { inlineCount: number; summaryCount: number; totalCount: number };
+    }>("/api/pr/pending-review", {
+      method: "POST",
+      body: JSON.stringify({ prRef, dryRun })
+    });
+  }, []);
+
   const exportInteractiveHtml = useCallback(
     async (targetSession: TourSession | null = session, theme: "dark" | "light" = "dark") => {
       if (!targetSession) return;
@@ -2191,11 +2117,15 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
     handoffConversation,
     renarrateStep,
     narrateBatch,
+    cancelNarrationQueue,
     pinStepNote,
     unpinStepNote,
     addReviewAnnotation,
     toggleReviewAnnotation,
     deleteReviewAnnotation,
+    reconcileReviews,
+    resolveReviewBatch,
+    submitPrPendingReview,
     createGitWalkthrough,
     creatingGitWalkthrough,
     createOnboardingTour,

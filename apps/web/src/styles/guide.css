@@ -2631,6 +2631,84 @@ button.guide-step-phase-head.is-current {
   cursor: wait;
 }
 
+.guide-llm-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-inset) 75%, var(--bg-panel));
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.guide-llm-bar-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-dim);
+}
+
+.guide-llm-track {
+  width: 68px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+  flex: none;
+}
+
+.guide-llm-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.guide-llm-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.guide-llm-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-strong);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.guide-llm-btn:hover {
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.guide-llm-btn.is-primary {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.guide-llm-btn.is-cancel {
+  border-color: color-mix(in srgb, var(--rose) 40%, transparent);
+  background: var(--rose-soft);
+  color: var(--rose);
+}
+
 .guide-order-pill,
 .guide-continuation-pill,
 .guide-step-order-tag {

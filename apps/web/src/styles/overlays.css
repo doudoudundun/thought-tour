@@ -1143,6 +1143,85 @@
   color: var(--text-muted);
 }
 
+.review-reconcile-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  font-size: 12px;
+  color: var(--text-dim);
+  background: var(--bg-inset);
+  border-bottom: 1px solid var(--border);
+}
+
+.review-pr-push-panel {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-inset);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.review-pr-push-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.review-pr-push-row .field-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.review-pr-status {
+  margin: 0;
+  font-size: 12px;
+  color: var(--emerald);
+}
+
+.review-pr-status.is-error {
+  color: var(--rose);
+}
+
+.review-pr-status a {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.review-reconcile-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.review-reconcile-pill.is-updated {
+  background: var(--emerald-soft);
+  color: var(--emerald);
+}
+
+.review-reconcile-pill.is-touched {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.review-reconcile-pill.is-untouched {
+  background: var(--bg-inset);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+
+.review-reconcile-pill.is-deleted {
+  background: var(--rose-soft);
+  color: var(--rose);
+}
+
 .review-item-comment {
   margin: 0;
   font-size: 12.5px;

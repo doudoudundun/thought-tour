@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { watch, type FSWatcher } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { WebSocket } from "ws";
 import {
   computeBlastRadius,
@@ -108,6 +107,8 @@ import { ChatStreamBuffer, type ChatDelta } from "./chat-stream.js";
 import { InputError, sameManualEndpoint, usableManualKey, validEndpointUrl } from "./config-store.js";
 import { buildNarratorInput, NarrationScheduler } from "./narration-scheduler.js";
 import { SecretVault } from "./secrets.js";
+import { ActiveFileWatcher } from "./state-file-watcher.js";
+import { mergeImportedReviewsIntoSession, prepareImportedHtmlTour } from "./state-html-import.js";
 import { compactSubagentRuns, hasSessionContent, SESSION_ID, SessionHistory } from "./session-history.js";
 import { buildSessionNetDiff, buildWorkspaceGitDiff, type SessionNetDiff } from "./session-net-diff.js";
 import {
@@ -169,10 +170,7 @@ export class WorkbenchState {
   private graphRefreshTimer?: ReturnType<typeof setTimeout>;
   private graphRefreshRun: Promise<void> = Promise.resolve();
   private graphRefreshEpoch = 0;
-  private activeFileWatcher?: FSWatcher;
-  private activeWatchedDir?: string;
-  private activeWatchedTarget?: { repoRoot: string; relPath: string; fileName: string };
-  private activeFileDebounceTimer?: ReturnType<typeof setTimeout>;
+  private readonly activeFileWatcher = new ActiveFileWatcher(180);
   private sessionDirty = false;
   private sessionSaveTimer?: ReturnType<typeof setTimeout>;
   private sessionWrite = Promise.resolve();
@@ -615,83 +613,17 @@ export class WorkbenchState {
     this.graphRefreshEpoch++;
   }
 
-  /**
-   * Watches the parent directory of the single currently inspected file so external
-   * IDE/terminal saves (including atomic rename saves) push `{ type: "file.changed" }`
-   * to CodeViewer and trigger incremental CodeGraph hot-refresh with zero FD leaks.
-   */
   watchActiveFile(repoRoot: string, relPath: string): void {
-    if (this.closing || !repoRoot || !relPath || hasSecretPathSegment(relPath)) return;
-    if (this.graph?.repoRoot !== repoRoot) return;
-    const normalizedRel = relPath.replace(/\\/g, "/");
-    if (
-      this.activeWatchedTarget?.repoRoot === repoRoot &&
-      this.activeWatchedTarget.relPath === normalizedRel &&
-      this.activeFileWatcher
-    ) {
-      return;
-    }
-
-    const absPath = join(repoRoot, normalizedRel);
-    const parentDir = dirname(absPath);
-    const fileName = basename(absPath);
-    if (!fileName) return;
-
-    this.activeWatchedTarget = { repoRoot, relPath: normalizedRel, fileName };
-    if (this.activeFileWatcher && this.activeWatchedDir === parentDir) {
-      return;
-    }
-
-    this.closeActiveFileWatcherOnly();
-    try {
-      const watcher = watch(parentDir, { persistent: false }, (_eventType, changedName) => {
-        const target = this.activeWatchedTarget;
-        if (this.closing || !target || this.graph?.repoRoot !== target.repoRoot) return;
-        if (changedName) {
-          const nameStr = typeof changedName === "string" ? changedName : String(changedName);
-          const matches =
-            process.platform === "win32" || process.platform === "darwin"
-              ? nameStr.toLowerCase() === target.fileName.toLowerCase()
-              : nameStr === target.fileName;
-          if (!matches) return;
-        }
-        clearTimeout(this.activeFileDebounceTimer);
-        this.activeFileDebounceTimer = setTimeout(() => {
-          this.activeFileDebounceTimer = undefined;
-          const current = this.activeWatchedTarget;
-          if (this.closing || !current || this.graph?.repoRoot !== current.repoRoot) return;
-          this.broadcast({ type: "file.changed", relPath: current.relPath });
-          this.scheduleGraphRefreshForPaths([current.relPath]);
-        }, 180);
-        this.activeFileDebounceTimer.unref();
-      });
-      watcher.on("error", () => {
-        this.stopActiveFileWatch();
-      });
-      this.activeFileWatcher = watcher;
-      this.activeWatchedDir = parentDir;
-    } catch {
-      this.stopActiveFileWatch();
-    }
-  }
-
-  private closeActiveFileWatcherOnly(): void {
-    clearTimeout(this.activeFileDebounceTimer);
-    this.activeFileDebounceTimer = undefined;
-    if (this.activeFileWatcher) {
-      try {
-        this.activeFileWatcher.close();
-      } catch {
-        // ignore close errors
-      }
-      this.activeFileWatcher = undefined;
-    }
-    this.activeWatchedDir = undefined;
+    if (this.closing || this.graph?.repoRoot !== repoRoot) return;
+    this.activeFileWatcher.watch(repoRoot, relPath, (watchedRoot, watchedRel) => {
+      if (this.closing || this.graph?.repoRoot !== watchedRoot) return;
+      this.broadcast({ type: "file.changed", relPath: watchedRel });
+      this.scheduleGraphRefreshForPaths([watchedRel]);
+    });
   }
 
   stopActiveFileWatch(): void {
-    this.activeWatchedTarget = undefined;
-    this.closeActiveFileWatcherOnly();
+    this.activeFileWatcher.stop();
   }
 
   private scheduleGraphRefreshForPaths(rawPaths: readonly string[]): void {
@@ -1157,112 +1089,14 @@ export class WorkbenchState {
       throw new InputError(error instanceof Error ? error.message : "无法解析导入的 HTML 导览文件", 400);
     }
 
-    const redactOpt = (value?: string): string | undefined => (value ? this.redact(value) : undefined);
-    const activeGraph = this.graph;
-    const effectiveRepoRoot = options.repoRoot?.trim() || activeGraph?.repoRoot || "";
-
-    const matchedFiles: string[] = [];
-    const missingFiles: string[] = [];
-    const graphNodeIds = new Set((activeGraph?.nodes ?? []).map((n) => n.id));
-    for (const relPath of parsed.referencedFiles) {
-      if (graphNodeIds.has(relPath)) {
-        matchedFiles.push(relPath);
-        continue;
-      }
-      if (effectiveRepoRoot) {
-        const exists = await stat(join(effectiveRepoRoot, relPath))
-          .then((st) => st.isFile())
-          .catch(() => false);
-        if (exists) {
-          matchedFiles.push(relPath);
-          continue;
-        }
-      }
-      missingFiles.push(relPath);
-    }
-
-    const sanitizedSteps: TourStep[] = parsed.steps.map((step) => {
-      const blastRadiusFiles =
-        activeGraph && step.primaryFile && graphNodeIds.has(step.primaryFile)
-          ? computeBlastRadius(activeGraph, step.primaryFile, 2).directDownstream.slice(0, 12)
-          : [];
-      return {
-        ...step,
-        toolSummary: this.redact(step.toolSummary),
-        ...(step.toolOutputPreview ? { toolOutputPreview: this.redact(step.toolOutputPreview) } : {}),
-        ...(step.turnPrompt ? { turnPrompt: this.redact(step.turnPrompt) } : {}),
-        blastRadiusFiles,
-        ...(step.editDiff
-          ? {
-              editDiff: {
-                ...step.editDiff,
-                ...(step.editDiff.unifiedDiff ? { unifiedDiff: this.redact(step.editDiff.unifiedDiff) } : {}),
-                files: step.editDiff.files.map((f) => ({
-                  ...f,
-                  hunks: f.hunks.map((h) => ({
-                    ...h,
-                    ...(h.header ? { header: this.redact(h.header) } : {}),
-                    lines: h.lines.map((l) => ({ ...l, text: this.redact(l.text) }))
-                  }))
-                }))
-              }
-            }
-          : {}),
-        ...(step.commandVerification
-          ? {
-              commandVerification: {
-                ...step.commandVerification,
-                command: this.redact(step.commandVerification.command),
-                summary: this.redact(step.commandVerification.summary),
-                ...(step.commandVerification.failureLocations
-                  ? {
-                      failureLocations: step.commandVerification.failureLocations.map((loc) => ({
-                        ...loc,
-                        ...(loc.message ? { message: this.redact(loc.message) } : {})
-                      }))
-                    }
-                  : {})
-              }
-            }
-          : {}),
-        ...(step.pinnedNotes?.length
-          ? {
-              pinnedNotes: step.pinnedNotes.map((n) => ({
-                ...n,
-                ...(n.question ? { question: this.redact(n.question) } : {}),
-                content: this.redact(n.content)
-              }))
-            }
-          : {}),
-        narrator: {
-          ...step.narrator,
-          title: this.redact(step.narrator.title),
-          why: this.redact(step.narrator.why),
-          whatFound: this.redact(step.narrator.whatFound),
-          ...(step.narrator.codeExplanation?.length
-            ? { codeExplanation: step.narrator.codeExplanation.map((line) => this.redact(line)) }
-            : {}),
-          ...(step.narrator.nextStepUsage ? { nextStepUsage: this.redact(step.narrator.nextStepUsage) } : {}),
-          ...(step.narrator.pitfalls?.length
-            ? { pitfalls: step.narrator.pitfalls.map((line) => this.redact(line)) }
-            : {}),
-          ...(step.narrator.focusHint ? { focusHint: redactOpt(step.narrator.focusHint) } : {}),
-          ...(step.narrator.architectureNote ? { architectureNote: redactOpt(step.narrator.architectureNote) } : {}),
-          ...(step.narrator.discardedHypothesis
-            ? { discardedHypothesis: redactOpt(step.narrator.discardedHypothesis) }
-            : {}),
-          ...(step.narrator.socraticQuestion ? { socraticQuestion: redactOpt(step.narrator.socraticQuestion) } : {}),
-          ...(step.narrator.socraticHint ? { socraticHint: redactOpt(step.narrator.socraticHint) } : {})
-        }
-      };
-    });
-
-    const sanitizedReviews: ReviewAnnotation[] = parsed.reviewAnnotations.map((r) => ({
-      ...r,
-      comment: this.redact(r.comment),
-      ...(r.author ? { author: this.redact(r.author) } : {}),
-      ...(r.codeSnippet ? { codeSnippet: this.redact(r.codeSnippet) } : {})
-    }));
+    const {
+      effectiveRepoRoot,
+      matchedFiles,
+      missingFiles,
+      sanitizedSteps,
+      sanitizedReviews,
+      redactedDossier
+    } = await prepareImportedHtmlTour(parsed, this.graph, this.redact, options.repoRoot);
 
     const workspaceMatch = {
       repoRoot: effectiveRepoRoot || null,
@@ -1282,81 +1116,26 @@ export class WorkbenchState {
     );
 
     if (shouldMergeIntoCurrent && current) {
-      const existing = [...(current.reviewAnnotations ?? [])];
-      const byId = new Map(existing.map((item, idx) => [item.id, idx]));
-      const fingerprint = (a: ReviewAnnotation) =>
-        `${a.file}:${a.startLine}:${a.endLine}:${a.comment.trim()}`;
-      const byFp = new Map(existing.map((item, idx) => [fingerprint(item), idx]));
-      let addedReviewsCount = 0;
-      let updatedReviewsCount = 0;
-
-      for (const incoming of sanitizedReviews) {
-        const matchIdx = byId.get(incoming.id) ?? byFp.get(fingerprint(incoming));
-        if (matchIdx === undefined) {
-          const nextIdx = existing.length;
-          existing.push(incoming);
-          byId.set(incoming.id, nextIdx);
-          byFp.set(fingerprint(incoming), nextIdx);
-          addedReviewsCount += 1;
-        } else {
-          const prev = existing[matchIdx];
-          if (
-            prev.resolved !== incoming.resolved ||
-            prev.comment !== incoming.comment ||
-            prev.kind !== incoming.kind ||
-            prev.author !== incoming.author
-          ) {
-            existing[matchIdx] = {
-              ...prev,
-              kind: incoming.kind,
-              comment: incoming.comment,
-              resolved: incoming.resolved,
-              ...(incoming.author ? { author: incoming.author } : {})
-            };
-            updatedReviewsCount += 1;
-          }
-        }
+      const merged = mergeImportedReviewsIntoSession(current, sanitizedReviews, sanitizedSteps);
+      for (const noteUpdate of merged.updatedStepNotes) {
+        this.broadcast({
+          type: "step.notes",
+          stepIndex: noteUpdate.stepIndex,
+          pinnedNotes: noteUpdate.pinnedNotes
+        });
       }
-
-      // Also merge any new pinned notes on matching steps idempotently
-      for (const importedStep of sanitizedSteps) {
-        const targetStep = current.steps[importedStep.index];
-        if (!targetStep || !importedStep.pinnedNotes?.length) continue;
-        const notes = [...(targetStep.pinnedNotes ?? [])];
-        const noteSet = new Set(notes.map((n) => `${n.id}|${n.content}`));
-        let noteChanged = false;
-        for (const note of importedStep.pinnedNotes) {
-          const key = `${note.id}|${note.content}`;
-          if (!noteSet.has(key) && !notes.some((n) => n.content === note.content)) {
-            notes.push(note);
-            noteSet.add(key);
-            noteChanged = true;
-          }
-        }
-        if (noteChanged) {
-          targetStep.pinnedNotes = notes;
-          this.broadcast({
-            type: "step.notes",
-            stepIndex: targetStep.index,
-            pinnedNotes: notes
-          });
-        }
-      }
-
-      current.reviewAnnotations = existing;
-      current.updatedAt = new Date().toISOString();
       this.scheduleSessionSave();
       this.broadcast({
         type: "session.reviews",
-        reviewAnnotations: existing
+        reviewAnnotations: merged.reviewAnnotations
       });
       this.broadcast(this.sessionEvent());
 
       return {
         session: this.safe(current),
         mergeMode: "merged",
-        addedReviewsCount,
-        updatedReviewsCount,
+        addedReviewsCount: merged.addedReviewsCount,
+        updatedReviewsCount: merged.updatedReviewsCount,
         workspaceMatch,
         skippedSecretFiles: parsed.skippedSecretFiles
       };
@@ -1374,31 +1153,7 @@ export class WorkbenchState {
       sanitizedSteps
     );
 
-    if (parsed.dossier) {
-      const redactedDossier: SessionDossier = {
-        ...parsed.dossier,
-        goal: this.redact(parsed.dossier.goal),
-        summary: this.redact(parsed.dossier.summary),
-        phases: parsed.dossier.phases.map((p) => ({
-          ...p,
-          title: this.redact(p.title),
-          summary: this.redact(p.summary)
-        })),
-        pivots: parsed.dossier.pivots.map((p) => this.redact(p)),
-        keyFiles: parsed.dossier.keyFiles.map((kf) => ({
-          ...kf,
-          role: this.redact(kf.role)
-        })),
-        ...(parsed.dossier.subGoals?.length
-          ? {
-              subGoals: parsed.dossier.subGoals.map((g) => ({
-                ...g,
-                title: this.redact(g.title),
-                ...(g.summary ? { summary: this.redact(g.summary) } : {})
-              }))
-            }
-          : {})
-      };
+    if (redactedDossier) {
       session.dossier = session.steps.length
         ? enrichDossierWithHeuristics(redactedDossier, this.dossierInput(session))
         : redactedDossier;
@@ -2520,6 +2275,28 @@ export class WorkbenchState {
     return next;
   }
 
+  resolveReviewAnnotationsBatch(
+    session: TourSession,
+    annotationIds: readonly string[],
+    resolved = true
+  ): { reviewAnnotations: ReviewAnnotation[]; updatedCount: number } {
+    if (this.session !== session) throw new InputError("No active session", 404);
+    const idSet = new Set(annotationIds);
+    let updatedCount = 0;
+    const next = (session.reviewAnnotations ?? []).map((item) => {
+      if (!idSet.has(item.id) || Boolean(item.resolved) === resolved) return item;
+      updatedCount++;
+      return { ...item, resolved };
+    });
+    if (updatedCount > 0) {
+      session.reviewAnnotations = next;
+      session.updatedAt = new Date().toISOString();
+      this.scheduleSessionSave();
+      this.broadcast({ type: "session.reviews", reviewAnnotations: next });
+    }
+    return { reviewAnnotations: next, updatedCount };
+  }
+
   select(index: number, disableFollow = true): void {
     const session = this.session;
     if (!session || !Number.isSafeInteger(index) || index < 0 || index >= session.steps.length) {
@@ -2635,6 +2412,28 @@ export class WorkbenchState {
       this.config.narrator.enabled &&
       (Boolean(this.config.narrator.model?.trim()) || Boolean(this.resolveAcpEndpoint("narrator")))
     );
+  }
+
+  isNarratorConfigured(): boolean {
+    return this.hasConfiguredNarratorTarget();
+  }
+
+  cancelNarrationQueue(session: TourSession): number {
+    if (this.session !== session) throw new InputError("No active session", 404);
+    this.narrationScheduler.cancel();
+    let resetCount = 0;
+    for (const step of session.steps) {
+      if (step.narrator.status === "pending") {
+        step.narrator = { ...step.narrator, status: "ready" };
+        this.broadcast({ type: "step.narration_status", stepIndex: step.index, status: "ready" });
+        resetCount++;
+      }
+    }
+    if (resetCount > 0) {
+      session.updatedAt = new Date().toISOString();
+      this.scheduleSessionSave();
+    }
+    return resetCount;
   }
 
   private canQueueStep(session: TourSession, index: number): boolean {
@@ -2831,7 +2630,7 @@ export class WorkbenchState {
     this.closing = true;
     this.unsubConfig();
     this.clearGraphRefresh();
-    this.stopActiveFileWatch();
+    this.activeFileWatcher.dispose();
     this.cancel();
     this.narrationScheduler.dispose();
     this.acpSessionPool.disposeAll();

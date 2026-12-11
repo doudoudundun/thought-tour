@@ -3,6 +3,7 @@ import { writeFile } from "node:fs/promises";
 import { basename } from "node:path";
 import {
   computeCallHierarchy,
+  reconcileReviewAnnotationsWithDiff,
   type ReviewAnnotationKind,
   type WorkspaceGitDiffScope
 } from "@thought-tour/shared";
@@ -14,6 +15,7 @@ import {
 } from "../directory-picker.js";
 import { buildGitWalkthroughPlan } from "../git-walkthrough.js";
 import { buildRepoOnboardingPlan } from "../onboarding-tour.js";
+import { parsePrIdentifier, submitGitHubPendingReview } from "../pr-walkthrough.js";
 import { validateGitDiffRef, WORKSPACE_GIT_DIFF_SCOPES } from "../session-net-diff.js";
 import { InputError, type WorkbenchState } from "../state.js";
 import type { WindowSlot } from "../window-manager.js";
@@ -297,6 +299,84 @@ export async function handleTourRoutes(ctx: TourRouteContext): Promise<boolean> 
     try { id = decodeURIComponent(reviewDeleteMatch[1]); }
     catch { throw new InputError("Invalid review ID"); }
     json(200, { reviewAnnotations: state.deleteReviewAnnotation(session, id) });
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/session/reviews/reconcile") {
+    const session = state.session;
+    if (!session) throw new InputError("No active session", 404);
+    const graph = state.graph;
+    if (!graph) throw new InputError("Select a workspace first", 409);
+    const rawScope = optionalText(url.searchParams.get("scope") ?? undefined, "scope", 32);
+    const scopeExplicit = Boolean(rawScope);
+    const scope = (rawScope ?? "worktree") as WorkspaceGitDiffScope;
+    if (!WORKSPACE_GIT_DIFF_SCOPES.has(scope)) {
+      throw new InputError("Invalid git diff scope");
+    }
+    const rawRef = optionalText(url.searchParams.get("ref") ?? undefined, "ref", 128);
+    const ref = scope === "ref" ? validateGitDiffRef(rawRef) ?? undefined : undefined;
+    if (scope === "ref" && !ref) throw new InputError("Invalid git diff ref");
+
+    let diffResp = await state.getWorkspaceGitDiff({ scope, ref });
+    if ((!diffResp.available || !diffResp.diff?.files.length) && scope === "worktree" && !scopeExplicit) {
+      const headFallback = await state.getWorkspaceGitDiff({ scope: "head" });
+      if (headFallback.available && headFallback.diff?.files.length) {
+        diffResp = headFallback;
+      }
+    }
+    const report = reconcileReviewAnnotationsWithDiff(
+      session.reviewAnnotations ?? [],
+      diffResp.diff?.files ?? [],
+      { scope: diffResp.scope, ref: diffResp.ref }
+    );
+    json(200, {
+      report,
+      diffAvailable: diffResp.available,
+      ...(diffResp.reason ? { reason: diffResp.reason } : {})
+    });
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/session/reviews/resolve-batch") {
+    const session = state.session;
+    if (!session) throw new InputError("No active session", 404);
+    const body = await readJson(req);
+    if (!Array.isArray(body.ids) || body.ids.length > 200) {
+      throw new InputError("Invalid ids array");
+    }
+    const ids = body.ids.filter((id): id is string => typeof id === "string" && id.trim().length > 0 && id.length <= 120);
+    const resolved = body.resolved === undefined ? true : Boolean(optionalBoolean(body.resolved, "resolved"));
+    json(200, state.resolveReviewAnnotationsBatch(session, ids, resolved));
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/pr/pending-review") {
+    const session = state.session;
+    if (!session) throw new InputError("No active session", 404);
+    const repoRoot = state.graph?.repoRoot || session.repoRoot;
+    if (!repoRoot) throw new InputError("Select a workspace first", 409);
+    const body = await readJson(req);
+    const prRef = requiredText(body.prRef, "prRef", 256);
+    if (!parsePrIdentifier(prRef)) {
+      throw new InputError("无效的 GitHub PR 编号或链接");
+    }
+    const dryRun = body.dryRun === undefined ? false : Boolean(optionalBoolean(body.dryRun, "dryRun"));
+    const result = await submitGitHubPendingReview(
+      repoRoot,
+      prRef,
+      session.reviewAnnotations ?? [],
+      state.redact,
+      { sessionTitle: session.title, dryRun }
+    );
+    json(200, result);
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/steps/narrate-cancel") {
+    const session = state.session;
+    if (!session) throw new InputError("No active session", 404);
+    const resetCount = state.cancelNarrationQueue(session);
+    json(200, { ok: true, resetCount });
     return true;
   }
 

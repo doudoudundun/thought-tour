@@ -1852,13 +1852,18 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         const end = Math.min(endStep ?? session.steps.length - 1, session.steps.length - 1);
         for (let index = start; index <= end; index++) indices.push(index);
       }
-      if (optionalBoolean(body.allMissing, "allMissing")) {
+      const allMissing = Boolean(optionalBoolean(body.allMissing, "allMissing"));
+      if (allMissing) {
         for (const step of session.steps) {
           if (step.narrator.source === "heuristic") indices.push(step.index);
         }
       }
+      const narratorConfigured = state.isNarratorConfigured();
       const queued = state.queueNarrationBatch(session, indices);
-      return json(200, { queued, totalQueued: queued.length });
+      if (allMissing && queued.length > 0 && narratorConfigured) {
+        void state.analyzeSession(session, true).catch(() => undefined);
+      }
+      return json(200, { queued, totalQueued: queued.length, narratorConfigured });
     }
     const noteStep = /^\/api\/steps\/(\d+)\/notes$/.exec(path);
     if (method === "POST" && noteStep) {

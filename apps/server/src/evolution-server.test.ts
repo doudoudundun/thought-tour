@@ -270,7 +270,7 @@ describe("server evolution upgrades", () => {
 
     const response = await post("/api/steps/narrate-batch", { stepIndices: [0, 1, 2] });
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ queued: [0, 1, 2], totalQueued: 3 });
+    expect(await response.json()).toEqual({ queued: [0, 1, 2], totalQueued: 3, narratorConfigured: true });
     // Selected step 0 runs single-shot with streaming partial updates; contiguous short steps [1, 2] pack into 1 batch call.
     await vi.waitFor(() => expect(singleStarts).toEqual([0]));
     await vi.waitFor(() => expect(batchStarts).toEqual([[1, 2]]));
@@ -291,7 +291,7 @@ describe("server evolution upgrades", () => {
       expect(pendingAt).toBeGreaterThanOrEqual(0);
       expect(narratedAt).toBeGreaterThan(pendingAt);
     }
-    await expect((await post("/api/steps/narrate-batch", { allMissing: true })).json()).resolves.toEqual({ queued: [], totalQueued: 0 });
+    await expect((await post("/api/steps/narrate-batch", { allMissing: true })).json()).resolves.toEqual({ queued: [], totalQueued: 0, narratorConfigured: true });
   });
 
   it("persists pinned notes and broadcasts pin and unpin events", async () => {
