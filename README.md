@@ -26,6 +26,7 @@
   <a href="#三端协同形态">三端形态</a> ·
   <a href="#架构与目录结构">架构设计</a> ·
   <a href="#自动化评测基线pnpm-eval">评测基线</a> ·
+  <a href="#版本发布说明-release-notes">更新日志</a> ·
   <a href="https://github.com/doudoudundun/thought-tour/releases">下载安装包</a>
 </p>
 
@@ -47,7 +48,7 @@ ThoughtTour 把「**多语言静态 AST 代码图谱 + 实时轨迹流 + 双模�
 | **依赖图一上来铺满全仓蜘蛛网，根本看不清因果链** | **随注意力生长的迷雾探索图**：开局留白，仅随 `[0 .. 当前步]` 点亮访问节点与引用边，噪声节点自动折叠为 `+N` 胶囊；支持一键切到「项目蓝图」。 |
 | **模型总结容易编造不存在的路径、符号或行号** | **确定性 AST 事实验证 + 1-Shot 自修复**：逐条对照真实代码图谱与文件行号核验解说内容，检出幻觉自动附带证据触发单轮自修复。 |
 | **几十步反复跳来跳去，看完头晕找不到重点** | **阅读序聚类 + 物理重编真序号**：按同一文件段落聚类整理步进顺序、展示文件阅读进度，支持定向重解说与 `⌘K` / `Ctrl+K` 全局秒跳。 |
-| **Agent 改了一堆文件，不知道净改动和测试到底过没过** | **改动总览（Net Diff）+ 命令验证闭环**：支持单步行内/分栏 Diff、工作区 Git Diff、会话净改动汇总，并把构建/测试命令结果直接挂回时间线。 |
+| **Agent 改了一堆文件，不知道净改动、审查顺序和测试过没过** | **Git/PR 拓扑导览 + 改动总览 + 行内 Review 批注回写**：按契约 → 核心 → 入口 → 测试分层编排 Git Diff；支持行内批注一键编译为结构化 Fix Prompt 派发给干活模型修复。 |
 | **第 K 步开始盲目翻页走偏，只能推倒从头重跑** | **步骤级时间旅行分叉（Fork from Step #K）**：冻结前 `K-1` 步证据与已精讲卡片，注入纠偏指令或切换模型重跑并生成定量对比 Diff。 |
 
 ---
@@ -83,10 +84,11 @@ ThoughtTour 把「**多语言静态 AST 代码图谱 + 实时轨迹流 + 双模�
 ## 核心能力
 
 ### 1. 多语言静态 AST 图谱与 IDE 级代码阅读体验
-- **9 门主流语言 AST / 符号抽取与语法高亮**：覆盖 **TypeScript / JavaScript / Python / Go / Kotlin / Java / C / C++ / C#**（支持 `tsconfig` 路径别名、Workspace 包映射、Barrel 重导出穿透以及 JVM/Gradle 与 .NET 工程识别），配两级持久化增量缓存（`mtime + size + sha256`）。
-- **Hub-Damped PPR 上下文打包**：通过 IDF 饱和播种、逆度阻尼与边类型加权，避免 `types.ts`、`index.ts` 等公共枢纽文件把核心业务逻辑挤出 Top-K。
+- **10 门主流语言 AST / 符号抽取与语法高亮**：覆盖 **TypeScript / JavaScript / Python / Go / Rust / Kotlin / Java / C / C++ / C#**（支持 `tsconfig` 路径别名、Workspace 包映射、`Cargo.toml` / `mod` / `use` 解析、Barrel 重导出穿透以及 JVM/Gradle 与 .NET 工程识别），配两级持久化增量缓存（`mtime + size + sha256`）。
+- **函数级调用链（Call Hierarchy）**：基于跨文件 `symbolEdges` 提供带环检测的多跳「被调用（Incoming）/ 向外调用（Outgoing）」树状面板，支持从符号大纲或代码选区一键追踪并跳转。
+- **Hub-Damped PPR 上下文打包**：通过 IDF 饱和播种、规模自适应焦点锚点、逆度阻尼与边类型加权，避免 `types.ts`、`index.ts` 等公共枢纽文件把核心业务逻辑挤出 Top-K。
 - **IDE 级代码窗交互**：定高虚拟滚动、GPU 聚光灯扫光高亮、**`Ctrl+F` / `⌘F` 页内查找**、**`Ctrl+Click` / `⌘+Click` 定义跳转**、**选中词全篇高亮与悬浮导航器**、**Overview Ruler 缩略标记**、点击符号即现中文释义、桥接书签与可自动修复过期的钉选笔记。
-- **`⌘K` / `Ctrl+K` 全局快速跳转**：一键跨步骤、文件、符号与钉选笔记秒级定位。
+- **`⌘K` / `Ctrl+K` 全局快速跳转与跨会话全文检索**：工作台内秒跳步骤/文件/符号/笔记；历史库支持 `v2` 全文索引，跨会话检索文件名、符号、置顶笔记与 Review 批注。
 
 ### 2. 双模型协作：干活（Actor）+ 拆解（Narrator）
 - **开放思维链与双协议运行时**：主执行模型兼容 Chat Completions 与 Responses API，同时解析 `reasoning_content` 与 `<think>...</think>`，内置安全只读/Git 探索工具、有界并发批执行与 KV-Cache 友好的离散 Epoch 上下文折叠（`PrefixStableContextManager`）。
@@ -98,10 +100,11 @@ ThoughtTour 把「**多语言静态 AST 代码图谱 + 实时轨迹流 + 双模�
 - **可折叠 Subagent 轨迹卡片**：自动识别并按需懒加载子代理委托轨迹与解说，主线清晰不被子任务淹没。
 - **4 类探索反模式体检（Health Score）**：自动检测 `doom_loop`（重复空转）、`blind_paging`（无视符号盲翻整页）、`unverified_hub_edit`（改动高扇出枢纽文件未核查调用方）与 `tool_error_streak`，一键从问题步分叉重跑。
 
-### 4. 统一改动审查（Git Diff / Net Diff）与命令验证闭环
-- **全链路 Diff 视图**：CodeViewer 自动展示单步行内 / 分栏 Diff，并自动回填 Bash 中的 `git diff` 改动；顶部「改动 / Git Diff」面板聚合**会话净改动（Net Diff）**与**工作区未提交/暂存/分支 Diff**，可一键发送给干活或拆解模型继续审查。
-- **命令验证时间线**：自动抽取并关联测试、类型检查、构建命令的通过/失败状态，让每一次代码修改都有可核验的结果闭环。
-- **导出富文本 Markdown 导览**：一键把整份架构导读、关键代码片段、Diff 与验证结论导出归档或分享给团队。
+### 4. 统一改动审查（Git/PR 拓扑导览 + 行内 Review 回写）与离线导出
+- **Git Commit / PR 拓扑导览模式**：在「改动总览 → 工作区 Git Diff」中一键将未提交 / 暂存 / 最近提交 / 自定义 `base..head` 差异按「契约/配置 → 上游优先 Kahn 拓扑核心逻辑 → 入口/UI → 测试/文档」分层编排为可步进导览，并自动标注改动符号与高扇入枢纽风险。
+- **行内 Review 批注 → 结构化 Fix Prompt 回写**：在源码或 Diff 中框选任意代码行即可添加 `缺陷 / 风险 / 建议 / 疑问` 行内批注；顶栏「Review 清单」一键编译结构化 Fix Prompt 复制，或直接派发给当前窗口的干活模型（Actor / ACP Agent）修复。
+- **全链路 Diff 与命令验证闭环**：CodeViewer 自动展示单步行内 / 分栏 Diff，并自动回填 Bash 中的 `git diff` 改动；自动抽取并关联测试、类型检查、构建命令的通过/失败状态。
+- **Markdown & 单文件离线交互式 HTML 导出**：除导出富文本 `.md` 报告外，支持一键导出零外部依赖、严格 XSS 转义的单文件 **交互式 `.html` 导览**（内嵌迷雾探索 SVG 图谱、源码/Diff、解说卡片、置顶笔记、Review 批注、深浅主题切换与键盘导航），直接发给同事双击即可离线阅读。
 
 ### 5. 时间旅行分叉、防过期仓记忆与开放协议
 - **Fork from Step #K**：冻结前 `K-1` 步证据与精讲，注入纠偏指令或更换模型/推理强度重跑，输出两版轨迹的定量对比报告。
@@ -208,7 +211,7 @@ flowchart TB
   end
 
   subgraph L1["Layer 1 · Static Code Graph & Memory"]
-    CG["packages/code-graph (9-Lang AST · Hub-Damped PPR · GraphCache · RepoMemory)"]
+    CG["packages/code-graph (10-Lang AST + Rust · Call Hierarchy · Hub-Damped PPR · GraphCache · RepoMemory)"]
   end
 
   subgraph L0["Layer 0 · Zero-Dep Pure TS Contracts"]
@@ -250,7 +253,7 @@ thought-tour/
 │   └── vscode-extension/   # 自包含 VS Code 伴生扩展（CodeLens、Overview Ruler、原生 Step Diff）
 ├── packages/
 │   ├── shared/             # 零依赖纯 TS 契约、Diff/命令验证/阅读序算法、OTel gen_ai.* 与定价表
-│   ├── code-graph/         # 9 门语言 AST 抽取、Hub-Damped PPR 上下文打包、增量缓存与防过期记忆
+│   ├── code-graph/         # 10 门语言 AST（含 Rust）抽取、调用链、Hub-Damped PPR、增量缓存与防过期记忆
 │   ├── trace-ingest/       # 4 类 Agent 轨迹解析与 Live 监听、子代理抽取、Open-CoT 与 PrefixStable
 │   ├── narrator/           # 规则/LLM 精讲、AST 事实验证与自修复、3D Judge、反模式诊断与取证问答
 │   ├── mcp-server/         # 零第三方依赖 JSON-RPC 2.0 stdio MCP Server（8 工具 / 3 资源）
@@ -301,10 +304,17 @@ pnpm --filter @thought-tour/eval eval --live --models=deepseek-chat,gpt-4.1-mini
 
 ## 本地优先与安全隐私
 
-- **纯环回运行**：服务默认仅监听 `127.0.0.1`，无任何隐藏上报、遥测采集或第三方统计埋点。
+- **纯环回运行**：服务默认仅监听 `127.0.0.1`，无任何隐藏上报、遥测采集或第三方统计埋点；可选轻量 GitHub Release 版本提醒（12h 缓存、4s 超时、离线静默，可通过 `THOUGHT_TOUR_DISABLE_UPDATE_CHECK=1` 关闭）。
 - **跨 SSE 分片流式脱敏**：`SecretVault.redactStreamChunk` 维护前缀扣留缓冲，即便密钥被网络分片从中间截断也能完整脱敏为 `[redacted]`。
 - **文件系统与只读边界防护**：目录与文件访问均校验 `realpath` 归属、`O_NOFOLLOW | O_NONBLOCK`、`ino/dev` 防置换与二进制探针，默认屏蔽 `.git`、`.env*`、`.ssh`、`*.pem/*.key` 等敏感路径。
 - **原子安全落盘**：本地配置（`~/.thought-tour/config.json`）、历史会话与 `.thought-tour/repo-memory.json` 均以临时文件 + `0o600` 权限原子落盘。
+
+---
+
+## 版本发布说明 (Release Notes)
+
+- [**v0.2.0（待发布 / main 分支最新）**](docs/releases/v0.2.0.md)：新增单文件离线交互式 HTML 导览导出、Git Commit/PR 拓扑导览模式、行内 Review 批注与结构化 Fix Prompt 一键派发、Rust 10 语言 AST/高亮与多跳函数调用链（Call Hierarchy）、跨会话全文检索（v2 索引）、轻量更新提醒及 VS Code Marketplace / Open VSX 商店打包就绪。
+- [**v0.1.0**](docs/releases/v0.1.0.md)：首个公开跨平台发布版（macOS Liquid Glass 桌面端、Windows NSIS 安装包、自包含 VS Code Companion `.vsix`、三栏联动工作台、4 类 Agent 实时监听、时间旅行分叉与 OTel/MCP 开放协议）。
 
 ---
 
@@ -314,5 +324,6 @@ pnpm --filter @thought-tour/eval eval --live --models=deepseek-chat,gpt-4.1-mini
 - [产品与工作台交互设计](docs/PRD-AND-UI-DESIGN.md)
 - [VS Code 伴生扩展说明](apps/vscode-extension/README.md)
 - [完整评测报告](benchmarks/EVAL_REPORT.md)
+- [版本发布日志目录](docs/releases/v0.2.0.md)
 
 本项目基于 [MIT License](LICENSE) 开源。如果 ThoughtTour 帮你更轻松地看懂了 Coding Agent 的工作过程或陌生代码库，欢迎点一颗 **Star** 支持！

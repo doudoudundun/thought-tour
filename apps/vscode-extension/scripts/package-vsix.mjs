@@ -154,30 +154,61 @@ async function collectFiles(dir, prefix = "") {
 }
 
 const distEntries = await collectFiles(join(root, "dist"));
+const optionalFiles = [
+  { src: join(root, "CHANGELOG.md"), stageRel: "extension/CHANGELOG.md", assetType: "Microsoft.VisualStudio.Services.Content.Changelog" },
+  { src: join(root, "LICENSE"), stageRel: "extension/LICENSE", assetType: "Microsoft.VisualStudio.Services.Content.License" },
+  { src: join(root, "media/icon.png"), stageRel: "extension/media/icon.png", assetType: "Microsoft.VisualStudio.Services.Icons.Default", isIcon: true }
+];
+const includedOptional = [];
+for (const entry of optionalFiles) {
+  if ((await stat(entry.src).catch(() => undefined))?.isFile()) {
+    includedOptional.push(entry);
+  }
+}
+
 const allStagedPaths = [
   "[Content_Types].xml",
   "extension.vsixmanifest",
   "extension/package.json",
   "extension/README.md",
+  ...includedOptional.map((item) => item.stageRel),
   ...distEntries.map((item) => item.stageRel)
 ].sort();
 
 const extensions = new Set(["vsixmanifest", "json", "md", "js"]);
+const extensionlessPaths = [];
 for (const relPath of allStagedPaths) {
   const ext = extname(relPath).replace(/^\./, "").toLowerCase();
   if (ext && ext !== "xml") extensions.add(ext);
+  else if (!ext) extensionlessPaths.push(relPath);
 }
 
-const typeLines = [...extensions]
-  .sort()
-  .map((ext) => `  <Default Extension="${xml(ext)}" ContentType="${xml(CONTENT_TYPES[ext] ?? "application/octet-stream")}" />`)
-  .join("\n");
+const typeLines = [
+  ...[...extensions]
+    .sort()
+    .map((ext) => `  <Default Extension="${xml(ext)}" ContentType="${xml(CONTENT_TYPES[ext] ?? "application/octet-stream")}" />`),
+  ...extensionlessPaths.map((relPath) => `  <Override PartName="/${xml(relPath)}" ContentType="text/plain" />`)
+].join("\n");
 
 const contentTypes = `<?xml version="1.0" encoding="utf-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
 ${typeLines}
 </Types>
 `;
+
+const iconEntry = includedOptional.find((item) => item.isIcon);
+const extraAssetLines = includedOptional
+  .map((item) => `    <Asset Type="${xml(item.assetType)}" Path="${xml(item.stageRel)}" Addressable="true" />`)
+  .join("\n");
+const extraMetadataLines = [
+  iconEntry ? `    <Icon>${xml(iconEntry.stageRel)}</Icon>` : "",
+  includedOptional.some((item) => item.stageRel === "extension/LICENSE")
+    ? `    <License>extension/LICENSE</License>`
+    : "",
+  Array.isArray(manifest.keywords) && manifest.keywords.length > 0
+    ? `    <Tags>${xml(manifest.keywords.join(","))}</Tags>`
+    : ""
+].filter(Boolean).join("\n");
 
 const vsixManifest = `<?xml version="1.0" encoding="utf-8"?>
 <PackageManifest Version="2.0.0" xmlns="http://schemas.microsoft.com/developer/vsx-schema/2011">
@@ -186,6 +217,7 @@ const vsixManifest = `<?xml version="1.0" encoding="utf-8"?>
     <DisplayName>${xml(manifest.displayName)}</DisplayName>
     <Description xml:space="preserve">${xml(manifest.description)}</Description>
     <Categories>${xml(manifest.categories.join(","))}</Categories>
+${extraMetadataLines}
     <GalleryFlags>Public</GalleryFlags>
     <Properties>
       <Property Id="Microsoft.VisualStudio.Code.Engine" Value="${xml(manifest.engines.vscode)}" />
@@ -198,6 +230,7 @@ const vsixManifest = `<?xml version="1.0" encoding="utf-8"?>
   <Assets>
     <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true" />
     <Asset Type="Microsoft.VisualStudio.Services.Content.Details" Path="extension/README.md" Addressable="true" />
+${extraAssetLines}
   </Assets>
 </PackageManifest>
 `;
@@ -209,7 +242,12 @@ try {
     writeFile(join(stage, "[Content_Types].xml"), contentTypes, { mode: 0o644 }),
     writeFile(join(stage, "extension.vsixmanifest"), vsixManifest, { mode: 0o644 }),
     writeFile(join(stage, "extension/package.json"), JSON.stringify(manifest, null, 2) + "\n", { mode: 0o644 }),
-    copyFile(join(root, "README.md"), join(stage, "extension/README.md"))
+    copyFile(join(root, "README.md"), join(stage, "extension/README.md")),
+    ...includedOptional.map(async ({ src, stageRel }) => {
+      const dst = join(stage, stageRel);
+      await mkdir(dirname(dst), { recursive: true });
+      await copyFile(src, dst);
+    })
   ]);
 
   await Promise.all(

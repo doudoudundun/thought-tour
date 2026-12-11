@@ -24,6 +24,7 @@
   <a href="#three-ways-to-run">Desktop / VS Code / Web</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#benchmarks-pnpm-eval">Benchmarks</a> ·
+  <a href="#release-notes">Release Notes</a> ·
   <a href="https://github.com/doudoudundun/thought-tour/releases">Releases</a>
 </p>
 
@@ -37,7 +38,7 @@
 
 When **Claude Code, Codex, Gemini CLI, or DeepSeek** explores an unfamiliar codebase, tracks down a cross-module bug, or edits a dozen files, you usually end up with hundreds of lines of terminal logs and a one-paragraph summary. Merging feels risky, going off-track means restarting from scratch, and you still lack a mental map of the repo.
 
-ThoughtTour combines **9-language static AST code graphs + live agent trace ingestion + dual-model verified narration + unified Git Diff & command verification + step-level time-travel forking** into a **100% local-first** workbench:
+ThoughtTour combines **10-language static AST code graphs (including Rust) + live agent trace ingestion + dual-model verified narration + Git/PR topological diff walkthroughs & inline review write-back + step-level time-travel forking** into a **100% local-first** workbench:
 
 | Everyday Coding Agent / Code-Reading Pain | How ThoughtTour Solves It |
 | --- | --- |
@@ -45,7 +46,7 @@ ThoughtTour combines **9-language static AST code graphs + live agent trace inge
 | **Static dependency graphs dump a hairball of the whole repo at once** | **Attention-driven Mist Exploration Graph**: starts blank and reveals only visited nodes & call edges across `[0 .. current step]`, folding noise into `+N` pills, with one-click switching to the full Module Blueprint. |
 | **LLM summaries hallucinate file paths, symbols, or line numbers** | **Deterministic AST Grounding Verifier + 1-Shot Self-Repair**: validates every narration against real AST symbols and file line bounds, automatically repairing grounded mismatches. |
 | **Jumping across 40+ steps makes it hard to follow one file cleanly** | **Reading-Order Clustering & Physical Renumbering**: clusters edits/reads by file, shows per-file segment progress, supports targeted re-narration, and offers `⌘K` / `Ctrl+K` global quick jump. |
-| **Hard to tell the net diff and whether build/tests actually passed** | **Unified Diff Overview (Net Diff + Workspace Git Diff) & Command Verification**: inline/split diff per step, workspace Git Diff panel, and test/build/typecheck command status pinned to the timeline. |
+| **Hard to review a multi-file diff in logical order or feed issues back to the agent** | **Git/PR Topological Walkthrough & Inline Review Write-Back**: layers changed files from contracts → upstream core → entrypoints/UI → tests, and compiles inline review annotations into structured Fix Prompts you can copy or dispatch directly to the Actor. |
 | **Agent drifts off-track at step #K, forcing a full restart** | **Time-Travel Fork (`Fork from Step #K`)**: freezes evidence and narrations from `[0 .. K-1]`, injects steering guidance or switches models, and produces a quantitative counterfactual diff. |
 
 ---
@@ -80,10 +81,11 @@ All three frontends share the same local-first daemon (`127.0.0.1:4318`) with mu
 
 ## Key Capabilities
 
-### 1. 9-Language Static AST Graph & IDE-Grade Code Reading
-- **Multi-language AST & syntax engine**: **TypeScript, JavaScript, Python, Go, Kotlin, Java, C, C++, and C#**, supporting nearest `tsconfig`/`jsconfig` aliases, workspace package mappings, barrel re-export resolution, JVM/Gradle & .NET project structures, and two-tier incremental caching (`mtime + size + sha256`).
-- **Hub-Damped PPR Context Packing**: IDF-saturated seeding and inverse-degree damping prevent generic hubs like `types.ts` or `index.ts` from crowding core business logic out of Top-K context.
-- **Responsive Code Viewer**: virtualized rendering, GPU spotlight sweep, **`Ctrl+F` / `⌘F` find bar**, **`Ctrl+Click` / `⌘+Click` go-to-definition**, selection occurrence highlighting with floating navigator, Overview Ruler markers, click-to-gloss symbols, bridge bookmarks, pinned notes with stale-note repair, and **`⌘K` / `Ctrl+K` Global Quick Jump**.
+### 1. 10-Language Static AST Graph, Call Hierarchy & IDE-Grade Code Reading
+- **Multi-language AST & syntax engine**: **TypeScript, JavaScript, Python, Go, Rust, Kotlin, Java, C, C++, and C#**, supporting nearest `tsconfig`/`jsconfig` aliases, workspace package mappings, `Cargo.toml` / `mod` / `use` resolution, barrel re-export resolution, JVM/Gradle & .NET project structures, and two-tier incremental caching (`mtime + size + sha256`).
+- **Function-Level Call Hierarchy**: cycle-safe multi-hop **Incoming / Outgoing** call trees powered by cross-file `symbolEdges`, launched directly from the symbol outline or any code selection.
+- **Hub-Damped PPR Context Packing**: IDF-saturated seeding, scale-invariant focus anchors, and inverse-degree damping prevent generic hubs like `types.ts` or `index.ts` from crowding core business logic out of Top-K context.
+- **Responsive Code Viewer & Cross-Session Full-Text Search**: virtualized rendering, GPU spotlight sweep, **`Ctrl+F` / `⌘F` find bar**, **`Ctrl+Click` / `⌘+Click` go-to-definition**, selection occurrence highlighting, Overview Ruler markers, click-to-gloss symbols, bridge bookmarks, **`⌘K` / `Ctrl+K` Global Quick Jump**, and **v2 full-text session search** across files, symbols, pinned notes, and review annotations.
 
 ### 2. Dual-Model Collaboration (Actor + Narrator)
 - **Open-CoT dual-protocol runtime**: supports both Chat Completions and Responses APIs, parsing `reasoning_content` and `<think>...</think>`, with bounded parallel read-only/Git tool batches and KV-cache-friendly discrete-epoch compaction (`PrefixStableContextManager`).
@@ -95,10 +97,11 @@ All three frontends share the same local-first daemon (`127.0.0.1:4318`) with mu
 - **Collapsible lazy Subagent cards**: inspect delegated subagent trajectories and narrations on demand without cluttering the main thread.
 - **Trajectory Health Score**: detects `doom_loop`, `blind_paging`, `unverified_hub_edit`, and `tool_error_streak`, with one-click forking from any problematic step.
 
-### 4. Unified Diff Review & Verification Loop
-- **Per-step & Net Diff**: inline/split diff rendering inside CodeViewer, automatic backfill of bash `git diff` commands, and a Changes Overview modal uniting **Session Net Diff** and **Workspace Git Diff** (staged, unstaged, or branch) with one-click send to Actor/Narrator.
-- **Command Verification timeline**: surfaces build, test, and typecheck command outcomes directly on the walkthrough timeline.
-- **Rich Markdown export**: export the full walkthrough, code highlights, diffs, and verification status into a shareable Markdown report.
+### 4. Git/PR Topological Walkthroughs, Inline Review Write-Back & Offline HTML Export
+- **Git Commit / PR Topological Walkthrough**: turn unstaged, staged, `HEAD`, or custom `base..head` diffs into a step-by-step architectural tour ordered by dependency topology (contracts/config → upstream-first core → entrypoints/UI → tests/docs) with changed-symbol and high-fan-in hub callouts.
+- **Inline Review Annotations → Structured Fix Prompt**: select any lines in Code or Diff view to attach `bug / risk / suggestion / question` annotations; compile all unresolved items in the **Review Queue** into a structured Fix Prompt to copy or dispatch straight back to the active Actor / ACP Agent.
+- **Unified Diff & Command Verification**: inline/split diff rendering, automatic bash `git diff` backfill, Session Net Diff overview, and build/test/typecheck command verification pinned to the timeline.
+- **Markdown & Single-File Offline Interactive HTML Export**: export either a rich `.md` report or a self-contained, zero-dependency, XSS-safe interactive `.html` walkthrough complete with Fog-of-War SVG graph, code/diff viewer, narrator cards, pinned notes, review annotations, dark/light toggle, and keyboard shortcuts.
 
 ### 5. Time-Travel Fork, Hash-Invalidated Repo Memory & Open Protocols
 - **Fork from Step #K**: freeze `[0 .. K-1]` evidence and narrations, steer with custom instructions or a different model/reasoning effort, and compare both runs quantitatively.
@@ -195,7 +198,7 @@ flowchart TB
   end
 
   subgraph L1["Layer 1 · Static Code Graph & Memory"]
-    CG["packages/code-graph (9-Lang AST · Hub-Damped PPR · GraphCache · RepoMemory)"]
+    CG["packages/code-graph (10-Lang AST + Rust · Call Hierarchy · Hub-Damped PPR · GraphCache · RepoMemory)"]
   end
 
   subgraph L0["Layer 0 · Zero-Dep Pure TS Contracts"]
@@ -244,10 +247,17 @@ Built-in `@thought-tour/eval` runs **10 deterministic & local E2E benchmark suit
 
 ## Security & Local-First Privacy
 
-- **Loopback only**: binds strictly to `127.0.0.1` with zero hidden telemetry or analytics.
+- **Loopback only**: binds strictly to `127.0.0.1` with zero hidden telemetry or analytics (optional lightweight GitHub Release update check caches for 12h, fails silently offline, and can be disabled via `THOUGHT_TOUR_DISABLE_UPDATE_CHECK=1`).
 - **Cross-chunk streaming secret redaction**: `SecretVault.redactStreamChunk` holds prefix lookahead buffers so API keys split across SSE packets are still fully redacted.
 - **Filesystem safety boundaries**: validates `realpath` containment, `O_NOFOLLOW | O_NONBLOCK`, TOCTOU inode checks, and binary probing while excluding `.git`, `.env*`, `.ssh`, and `*.pem/*.key` by default.
 - **Atomic `0o600` persistence**: configs, sessions, and repo memory are written atomically with restricted file permissions.
+
+---
+
+## Release Notes
+
+- [**v0.2.0 (Upcoming / latest on `main`)**](docs/releases/v0.2.0.md): Single-file offline interactive HTML tour export, Git Commit/PR topological walkthroughs, inline Review Annotations with structured Fix Prompt copy & direct Actor dispatch, Rust AST/syntax highlighting + multi-hop Call Hierarchy, cross-session v2 full-text search, lightweight GitHub Release update notification, and VS Code Marketplace / Open VSX publishing readiness.
+- [**v0.1.0**](docs/releases/v0.1.0.md): Initial public cross-platform release (macOS Liquid Glass desktop app, Windows NSIS installer, self-contained VS Code Companion `.vsix`, synchronized 3-pane workbench, 4-agent live trace ingestion, time-travel forking, MCP server, and OpenTelemetry `gen_ai.*` export).
 
 ---
 

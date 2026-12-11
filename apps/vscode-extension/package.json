@@ -4,11 +4,39 @@
   "description": "Synchronized VS Code companion for ThoughtTour open-CoT architecture & code-reading workbench.",
   "version": "0.1.0",
   "publisher": "thought-tour",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/doudoudundun/thought-tour.git"
+  },
+  "homepage": "https://github.com/doudoudundun/thought-tour#readme",
+  "bugs": {
+    "url": "https://github.com/doudoudundun/thought-tour/issues"
+  },
+  "galleryBanner": {
+    "color": "#111518",
+    "theme": "dark"
+  },
+  "keywords": [
+    "ai",
+    "code-review",
+    "architecture",
+    "code-graph",
+    "walkthrough",
+    "claude-code",
+    "codex",
+    "thought-tour"
+  ],
   "private": true,
   "engines": {
     "vscode": "^1.90.0"
   },
-  "categories": ["Other"],
+  "categories": [
+    "Visualization",
+    "Machine Learning",
+    "Other"
+  ],
   "activationEvents": ["onStartupFinished"],
   "main": "./dist/extension.js",
   "contributes": {
