@@ -1,0 +1,75 @@
+packages/shared/src/types.ts
+  s_a37fe02634da1a::t_de98f8f9667ab6 688
+packages/trace-ingest/src/dsh.ts
+  s_a37fe02634da1a::t_de98f8f9667ab6 4,344,377,518,520-525
+apps/server/src/state.ts
+  s_a37fe02634da1a::t_de98f8f9667ab6 48,1462,1502-1504,1510,1512-1513,1529-1534,1540-1545,1547-1564,1630-1632,1634-1636,1721,1727-1730
+  s_a37fe02634da1a::t_0a89f386936bf2 102,349,389-393,911,1165-1169,1953,1961
+  s_a37fe02634da1a::t_8fe240170db73f 1519
+  s_a37fe02634da1a::t_f1e339ee00611d 1633
+packages/narrator/src/narrator.test.ts
+  s_a37fe02634da1a::t_06d9d390216668 649
+packages/trace-ingest/src/trace-ingest.test.ts
+  s_a37fe02634da1a::t_f1e339ee00611d 699
+apps/server/src/cli.ts
+  s_a37fe02634da1a::t_c7574f9c6a9898 3,32-35,37-40,46-49
+  s_a37fe02634da1a::t_ab617bea0d52f2 36,41-45
+apps/server/src/cli-options.ts
+  s_a37fe02634da1a::t_e7c747ef92d638 14,86-89,97
+apps/server/src/server.ts
+  s_a37fe02634da1a::t_e7c747ef92d638 19-20,88,120,125,127-129,171,176,589,591-594,602-610,612-613,633,1839,1856-1857,1975-1977,1988
+  s_a37fe02634da1a::t_0a89f386936bf2 42,756
+  s_a37fe02634da1a::t_ab617bea0d52f2 278-280,590
+  s_a37fe02634da1a::t_de98f8f9667ab6 1060
+apps/server/src/config-store.ts
+  s_a37fe02634da1a::t_0a89f386936bf2 49-69,197-198,203,205
+apps/server/src/session-net-diff.ts
+  s_a37fe02634da1a::t_e7c747ef92d638 8
+apps/web/vite.config.ts
+  s_a37fe02634da1a::t_e7c747ef92d638 11,19-20
+packages/trace-ingest/src/repository-tools.ts
+  s_a37fe02634da1a::t_fc8d4f2870334a 7,44
+  s_a37fe02634da1a::t_31143427ec7b06 9,203,223,437
+packages/shared/src/hygiene-rules.test.ts
+  s_a37fe02634da1a::t_ab617bea0d52f2 1-17
+packages/shared/src/hygiene-rules.ts
+  s_a37fe02634da1a::t_fc8d4f2870334a 16-18,20-27,313,680-694
+  s_a37fe02634da1a::t_8fe240170db73f 19
+apps/vscode-extension/src/highlight.ts
+  s_a37fe02634da1a::t_fc8d4f2870334a 1
+  s_a37fe02634da1a::t_e7c747ef92d638 68
+packages/trace-ingest/src/agent-sessions.ts
+  s_a37fe02634da1a::t_de98f8f9667ab6 455,503
+  s_a37fe02634da1a::t_f1e339ee00611d 502,520
+  s_a37fe02634da1a::t_8fe240170db73f 522
+packages/code-graph/src/repo-memory.ts
+  s_a37fe02634da1a::t_e7c747ef92d638 15,69
+packages/trace-ingest/src/session-accumulator.ts
+  s_a37fe02634da1a::t_de98f8f9667ab6 139-142,147,168,170,198,346-347,349
+  s_a37fe02634da1a::t_8fe240170db73f 348
+apps/server/src/server.test.ts
+  s_a37fe02634da1a::t_08a2cbf35a51c0 7,131-150,152-166,169-171,175-202,204-209,212,215-216,218-255,258-259,950-951,1442
+  s_a37fe02634da1a::t_1ff0b4dd4e9923 9,19,210-211,213-214,217,256-257,449-450,652-653,658-659,664-665,830-839,841,843,846-848,948-949,1329,1439-1441
+  s_a37fe02634da1a::t_fbba956af1edd6 203,892-900,902-947
+  s_a37fe02634da1a::t_ab617bea0d52f2 636
+  s_a37fe02634da1a::t_f1e339ee00611d 901
+packages/code-graph/src/scanner.ts
+  s_a37fe02634da1a::t_fc8d4f2870334a 4,185,194,208
+  s_a37fe02634da1a::t_8fe240170db73f 178
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.5.8",
+  "base_commit_sha": "ce201b1284f8ee38d3b1a229a6c5737a0b2967db",
+  "prompts": {},
+  "sessions": {
+    "s_a37fe02634da1a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a25ffe-85b2-7031-8c4d-e1daf8f17904",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "doudoudundun <1103992580@qq.com>"
+    }
+  }
+}
