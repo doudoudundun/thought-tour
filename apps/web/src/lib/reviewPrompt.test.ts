@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ReviewAnnotation } from "@thought-tour/shared";
-import { buildReviewFixPrompt } from "./reviewPrompt.js";
+import { buildReviewFixPrompt, buildReviewPrMarkdown } from "./reviewPrompt.js";
 
 describe("buildReviewFixPrompt", () => {
   it("groups unresolved annotations by file with exact line ranges and skips resolved ones", () => {
@@ -49,5 +49,53 @@ describe("buildReviewFixPrompt", () => {
     expect(prompt).not.toContain("已处理");
     // L40 sorted before L120
     expect(prompt.indexOf("L40")).toBeLessThan(prompt.indexOf("L120-125"));
+  });
+
+  it("formats GitHub PR review markdown grouped by severity with @author attribution", () => {
+    const annotations: ReviewAnnotation[] = [
+      {
+        id: "r-sug",
+        file: "src/b.ts",
+        startLine: 12,
+        endLine: 12,
+        kind: "suggestion",
+        comment: "可以抽成一个辅助函数",
+        author: "alice",
+        resolved: false,
+        createdAt: "2026-12-11T00:00:00Z"
+      },
+      {
+        id: "r-bug",
+        file: "src/a.ts",
+        startLine: 3,
+        endLine: 5,
+        kind: "bug",
+        comment: "空输入会抛出 TypeError",
+        codeSnippet: "return input.trim();",
+        author: "@bob",
+        resolved: false,
+        createdAt: "2026-12-11T00:01:00Z"
+      },
+      {
+        id: "r-done",
+        file: "src/c.ts",
+        startLine: 1,
+        endLine: 1,
+        kind: "risk",
+        comment: "已解决",
+        resolved: true,
+        createdAt: "2026-12-11T00:02:00Z"
+      }
+    ];
+
+    const md = buildReviewPrMarkdown(annotations, { sessionTitle: "PR #42" });
+    expect(md).toContain("## ThoughtTour Code Review 摘要 · PR #42");
+    expect(md).toContain("共汇总 **2** 条待处理审查意见");
+    expect(md).toContain("### 🔴 阻塞缺陷 (Bug) (1)");
+    expect(md).toContain("### 💡 改进建议 (Suggestion) (1)");
+    expect(md).toContain("**`src/a.ts:L3-L5`** · _@bob_: 空输入会抛出 TypeError");
+    expect(md).toContain("**`src/b.ts:L12`** · _@alice_: 可以抽成一个辅助函数");
+    expect(md).not.toContain("已解决");
+    expect(md.indexOf("阻塞缺陷")).toBeLessThan(md.indexOf("改进建议"));
   });
 });

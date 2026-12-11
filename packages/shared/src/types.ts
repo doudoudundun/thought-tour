@@ -643,6 +643,8 @@ export interface ReviewAnnotation {
   codeSnippet?: string;
   stepIndex?: number;
   resolved?: boolean;
+  /** Optional reviewer signature (e.g., from offline HTML async review). */
+  author?: string;
   createdAt: string;
 }
 
@@ -696,7 +698,8 @@ export type TourSourceKind =
   | "local-guided"
   | "acp-agent"
   | "git-diff"
-  | "html-import";
+  | "html-import"
+  | "onboarding-tour";
 
 export type TourSessionStatus =
   | "idle"
@@ -1293,6 +1296,10 @@ export type ServerWsEvent =
   | {
       type: "session.reviews";
       reviewAnnotations: ReviewAnnotation[];
+    }
+  | {
+      type: "file.changed";
+      relPath: string;
     }
   | {
       type: "step.active";

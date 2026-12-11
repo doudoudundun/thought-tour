@@ -65,7 +65,8 @@ const SOURCE_LABELS: Record<SavedSessionSummary["sourceKind"], string> = {
   "agent-replay": "Agent 回放",
   "agent-live": "Agent Live",
   "git-diff": "Git/PR 导览",
-  "html-import": "HTML 回导"
+  "html-import": "HTML 回导",
+  "onboarding-tour": "架构入门导览"
 };
 
 const SEARCH_FIELD_LABELS: Record<string, string> = {

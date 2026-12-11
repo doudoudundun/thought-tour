@@ -34,7 +34,7 @@ function sampleSession(): TourSession {
         primaryFile: "src/auth.ts",
         focusRange: { startLine: 10, endLine: 16, symbolName: "verifyToken" },
         transitionLabel: "核心实现 · 修改",
-        blastRadiusFiles: ["src/server.ts"],
+        blastRadiusFiles: ["src/server.ts", ".env"],
         turnIndex: 1,
         turnPrompt: "检查 auth 改动",
         editDiff: {
@@ -146,6 +146,7 @@ function sampleSession(): TourSession {
         kind: "suggestion",
         comment: "建议补充最大长度限制防止超长 header。",
         codeSnippet: "if (!t.trim()) return false;",
+        author: "@alice",
         stepIndex: 0,
         createdAt: "2026-04-01T10:04:00Z"
       },
@@ -176,10 +177,22 @@ describe("interactive-html export and dynamic round-trip parse", () => {
     expect(html).toContain('id="tt-data"');
     expect(html).toContain('data-theme="light"');
     expect(html).toContain("回导动态版");
+    expect(html).toContain("保存带批注 HTML");
+    expect(html).toContain("tt-rev-modal");
+    expect(html).toContain("tt-view-tabs");
+    expect(html).toContain("highlightLine");
+    expect(html).toContain("buildOfflinePrMarkdown");
     expect(html).not.toContain('".env"');
+
+    // Ensure the embedded client script is syntactically valid JavaScript and safely escapes closing tags on save
+    const scriptMatches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+    expect(scriptMatches).toHaveLength(1);
+    expect(() => new Function(scriptMatches[0][1])).not.toThrow();
+    expect(scriptMatches[0][1]).toContain('\\\\u003c');
 
     const parsed = parseInteractiveTourHtml(html);
     expect(parsed.version).toBe(INTERACTIVE_HTML_VERSION);
+    expect(parsed.sourceSessionId).toBe("sess-roundtrip-1");
     expect(parsed.title).toBe("认证中间件改造导览");
     expect(parsed.repoName).toBe("demo-app");
     expect(parsed.originalSourceKind).toBe("git-diff");
@@ -188,6 +201,7 @@ describe("interactive-html export and dynamic round-trip parse", () => {
     const step0 = parsed.steps[0];
     expect(step0.primaryFile).toBe("src/auth.ts");
     expect(step0.targetFiles).toEqual(["src/auth.ts"]);
+    expect(step0.blastRadiusFiles).toEqual(["src/server.ts"]);
     expect(step0.focusRange).toEqual({ startLine: 10, endLine: 16, symbolName: "verifyToken" });
     expect(step0.narrator.source).toBe("llm");
     expect(step0.narrator.title).toBe("加强 verifyToken 空值校验");
@@ -212,7 +226,8 @@ describe("interactive-html export and dynamic round-trip parse", () => {
       file: "src/auth.ts",
       startLine: 11,
       endLine: 12,
-      kind: "suggestion"
+      kind: "suggestion",
+      author: "@alice"
     });
   });
 

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
-import { Check, CheckCircle2, Circle, Copy, Flag, Send, Trash2, X } from "lucide-react";
+import { Check, CheckCircle2, Circle, Copy, FileText, Flag, Send, Trash2, X } from "lucide-react";
 import type { ReviewAnnotation } from "@thought-tour/shared";
-import { buildReviewFixPrompt, REVIEW_KIND_LABELS } from "../lib/reviewPrompt.js";
+import { buildReviewFixPrompt, buildReviewPrMarkdown, REVIEW_KIND_LABELS } from "../lib/reviewPrompt.js";
 
 interface ReviewQueueDrawerProps {
   open: boolean;
@@ -25,6 +25,7 @@ export function ReviewQueueDrawer({
   onDispatchFixPrompt
 }: ReviewQueueDrawerProps) {
   const [copied, setCopied] = useState(false);
+  const [copiedPr, setCopiedPr] = useState(false);
   const [dispatching, setDispatching] = useState(false);
 
   const unresolved = useMemo(() => annotations.filter((a) => !a.resolved), [annotations]);
@@ -43,6 +44,10 @@ export function ReviewQueueDrawer({
 
   const fixPrompt = useMemo(
     () => buildReviewFixPrompt(annotations, { sessionTitle }),
+    [annotations, sessionTitle]
+  );
+  const prMarkdown = useMemo(
+    () => buildReviewPrMarkdown(annotations, { sessionTitle }),
     [annotations, sessionTitle]
   );
 
@@ -66,6 +71,17 @@ export function ReviewQueueDrawer({
       await navigator.clipboard.writeText(fixPrompt);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleCopyPrMarkdown = async () => {
+    if (!prMarkdown) return;
+    try {
+      await navigator.clipboard.writeText(prMarkdown);
+      setCopiedPr(true);
+      window.setTimeout(() => setCopiedPr(false), 1800);
     } catch {
       // ignore clipboard errors
     }
@@ -116,6 +132,16 @@ export function ReviewQueueDrawer({
             {copied ? <Check size={13} /> : <Copy size={13} />}
             <span>{copied ? "已复制 Fix Prompt" : "复制 Fix Prompt"}</span>
           </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={!prMarkdown}
+            onClick={() => void handleCopyPrMarkdown()}
+            title="按严重度分组编译为 GitHub PR Review Markdown 评论并复制"
+          >
+            {copiedPr ? <Check size={13} /> : <FileText size={13} />}
+            <span>{copiedPr ? "已复制 PR 评论" : "复制 PR 评论"}</span>
+          </button>
           {onDispatchFixPrompt && (
             <button
               type="button"
@@ -160,6 +186,11 @@ export function ReviewQueueDrawer({
                         <span className={`review-kind-tag is-${item.kind}`}>
                           {REVIEW_KIND_LABELS[item.kind]}
                         </span>
+                        {item.author && (
+                          <span className="review-author-tag">
+                            {item.author.startsWith("@") ? item.author : `@${item.author}`}
+                          </span>
+                        )}
                         <button
                           type="button"
                           className="review-loc-btn input-mono"
