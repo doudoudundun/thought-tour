@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { watch, type FSWatcher } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { WebSocket } from "ws";
 import {
   computeBlastRadius,
@@ -56,6 +57,7 @@ import {
   compactTurnPrompt,
   DEFAULT_WINDOW_ID,
   extractStepEditDiff,
+  hasSecretPathSegment,
   isInjectedUserPrompt,
   isNoisePath,
   parseInteractiveTourHtml,
@@ -167,6 +169,10 @@ export class WorkbenchState {
   private graphRefreshTimer?: ReturnType<typeof setTimeout>;
   private graphRefreshRun: Promise<void> = Promise.resolve();
   private graphRefreshEpoch = 0;
+  private activeFileWatcher?: FSWatcher;
+  private activeWatchedDir?: string;
+  private activeWatchedTarget?: { repoRoot: string; relPath: string; fileName: string };
+  private activeFileDebounceTimer?: ReturnType<typeof setTimeout>;
   private sessionDirty = false;
   private sessionSaveTimer?: ReturnType<typeof setTimeout>;
   private sessionWrite = Promise.resolve();
@@ -588,6 +594,7 @@ export class WorkbenchState {
 
   private async replaceGraph(graph: CodeGraph | null): Promise<void> {
     this.clearGraphRefresh();
+    this.stopActiveFileWatch();
     this.graph = graph;
     this.fileList = undefined;
     this.repoMemories = [];
@@ -608,22 +615,97 @@ export class WorkbenchState {
     this.graphRefreshEpoch++;
   }
 
-  private scheduleGraphRefreshForSteps(steps: readonly TourStep[]): void {
+  /**
+   * Watches the parent directory of the single currently inspected file so external
+   * IDE/terminal saves (including atomic rename saves) push `{ type: "file.changed" }`
+   * to CodeViewer and trigger incremental CodeGraph hot-refresh with zero FD leaks.
+   */
+  watchActiveFile(repoRoot: string, relPath: string): void {
+    if (this.closing || !repoRoot || !relPath || hasSecretPathSegment(relPath)) return;
+    if (this.graph?.repoRoot !== repoRoot) return;
+    const normalizedRel = relPath.replace(/\\/g, "/");
+    if (
+      this.activeWatchedTarget?.repoRoot === repoRoot &&
+      this.activeWatchedTarget.relPath === normalizedRel &&
+      this.activeFileWatcher
+    ) {
+      return;
+    }
+
+    const absPath = join(repoRoot, normalizedRel);
+    const parentDir = dirname(absPath);
+    const fileName = basename(absPath);
+    if (!fileName) return;
+
+    this.activeWatchedTarget = { repoRoot, relPath: normalizedRel, fileName };
+    if (this.activeFileWatcher && this.activeWatchedDir === parentDir) {
+      return;
+    }
+
+    this.closeActiveFileWatcherOnly();
+    try {
+      const watcher = watch(parentDir, { persistent: false }, (_eventType, changedName) => {
+        const target = this.activeWatchedTarget;
+        if (this.closing || !target || this.graph?.repoRoot !== target.repoRoot) return;
+        if (changedName) {
+          const nameStr = typeof changedName === "string" ? changedName : String(changedName);
+          const matches =
+            process.platform === "win32" || process.platform === "darwin"
+              ? nameStr.toLowerCase() === target.fileName.toLowerCase()
+              : nameStr === target.fileName;
+          if (!matches) return;
+        }
+        clearTimeout(this.activeFileDebounceTimer);
+        this.activeFileDebounceTimer = setTimeout(() => {
+          this.activeFileDebounceTimer = undefined;
+          const current = this.activeWatchedTarget;
+          if (this.closing || !current || this.graph?.repoRoot !== current.repoRoot) return;
+          this.broadcast({ type: "file.changed", relPath: current.relPath });
+          this.scheduleGraphRefreshForPaths([current.relPath]);
+        }, 180);
+        this.activeFileDebounceTimer.unref();
+      });
+      watcher.on("error", () => {
+        this.stopActiveFileWatch();
+      });
+      this.activeFileWatcher = watcher;
+      this.activeWatchedDir = parentDir;
+    } catch {
+      this.stopActiveFileWatch();
+    }
+  }
+
+  private closeActiveFileWatcherOnly(): void {
+    clearTimeout(this.activeFileDebounceTimer);
+    this.activeFileDebounceTimer = undefined;
+    if (this.activeFileWatcher) {
+      try {
+        this.activeFileWatcher.close();
+      } catch {
+        // ignore close errors
+      }
+      this.activeFileWatcher = undefined;
+    }
+    this.activeWatchedDir = undefined;
+  }
+
+  stopActiveFileWatch(): void {
+    this.activeWatchedTarget = undefined;
+    this.closeActiveFileWatcherOnly();
+  }
+
+  private scheduleGraphRefreshForPaths(rawPaths: readonly string[]): void {
     const root = this.graph?.repoRoot;
-    if (this.closing || !root || this.session?.repoRoot !== root) return;
+    if (this.closing || !root) return;
 
     let touched = false;
-    for (const step of steps) {
-      if (step.actionKind !== "edit" && step.actionKind !== "write") continue;
-      const paths = [step.primaryFile, ...step.targetFiles, ...(step.editDiff?.files.map((file) => file.filePath) ?? [])];
-      for (const path of paths) {
-        if (!path) continue;
-        const relative = normalizeCandidateRepoPath(path, root);
-        const normalized = relative && normalizeGraphRefreshPath(relative);
-        if (!normalized) continue;
-        this.pendingGraphRefreshFiles.add(normalized);
-        touched = true;
-      }
+    for (const path of rawPaths) {
+      if (!path) continue;
+      const relative = normalizeCandidateRepoPath(path, root);
+      const normalized = relative && normalizeGraphRefreshPath(relative);
+      if (!normalized) continue;
+      this.pendingGraphRefreshFiles.add(normalized);
+      touched = true;
     }
     if (!touched) return;
 
@@ -646,6 +728,20 @@ export class WorkbenchState {
       }).catch(() => undefined);
     }, 800);
     this.graphRefreshTimer.unref();
+  }
+
+  private scheduleGraphRefreshForSteps(steps: readonly TourStep[]): void {
+    const root = this.graph?.repoRoot;
+    if (this.closing || !root || this.session?.repoRoot !== root) return;
+
+    const rawPaths: string[] = [];
+    for (const step of steps) {
+      if (step.actionKind !== "edit" && step.actionKind !== "write") continue;
+      for (const path of [step.primaryFile, ...step.targetFiles, ...(step.editDiff?.files.map((file) => file.filePath) ?? [])]) {
+        if (path) rawPaths.push(path);
+      }
+    }
+    if (rawPaths.length) this.scheduleGraphRefreshForPaths(rawPaths);
   }
 
   async recallRepoMemory(query?: string, focusFiles?: readonly string[]): Promise<RecallRepoMemoryResult> {
@@ -1039,9 +1135,12 @@ export class WorkbenchState {
    */
   async importInteractiveHtml(
     html: string,
-    options: { filename?: string; repoRoot?: string } = {}
+    options: { filename?: string; repoRoot?: string; mergeIntoCurrent?: boolean } = {}
   ): Promise<{
     session: TourSession;
+    mergeMode: "imported" | "merged";
+    addedReviewsCount: number;
+    updatedReviewsCount: number;
     workspaceMatch: {
       repoRoot: string | null;
       repoName: string;
@@ -1161,8 +1260,107 @@ export class WorkbenchState {
     const sanitizedReviews: ReviewAnnotation[] = parsed.reviewAnnotations.map((r) => ({
       ...r,
       comment: this.redact(r.comment),
+      ...(r.author ? { author: this.redact(r.author) } : {}),
       ...(r.codeSnippet ? { codeSnippet: this.redact(r.codeSnippet) } : {})
     }));
+
+    const workspaceMatch = {
+      repoRoot: effectiveRepoRoot || null,
+      repoName: parsed.repoName,
+      matchedFiles,
+      missingFiles,
+      totalFiles: parsed.referencedFiles.length
+    };
+
+    const current = this.session;
+    const shouldMergeIntoCurrent = Boolean(
+      current &&
+        (options.mergeIntoCurrent === true ||
+          (options.mergeIntoCurrent !== false &&
+            parsed.sourceSessionId &&
+            current.id === parsed.sourceSessionId))
+    );
+
+    if (shouldMergeIntoCurrent && current) {
+      const existing = [...(current.reviewAnnotations ?? [])];
+      const byId = new Map(existing.map((item, idx) => [item.id, idx]));
+      const fingerprint = (a: ReviewAnnotation) =>
+        `${a.file}:${a.startLine}:${a.endLine}:${a.comment.trim()}`;
+      const byFp = new Map(existing.map((item, idx) => [fingerprint(item), idx]));
+      let addedReviewsCount = 0;
+      let updatedReviewsCount = 0;
+
+      for (const incoming of sanitizedReviews) {
+        const matchIdx = byId.get(incoming.id) ?? byFp.get(fingerprint(incoming));
+        if (matchIdx === undefined) {
+          const nextIdx = existing.length;
+          existing.push(incoming);
+          byId.set(incoming.id, nextIdx);
+          byFp.set(fingerprint(incoming), nextIdx);
+          addedReviewsCount += 1;
+        } else {
+          const prev = existing[matchIdx];
+          if (
+            prev.resolved !== incoming.resolved ||
+            prev.comment !== incoming.comment ||
+            prev.kind !== incoming.kind ||
+            prev.author !== incoming.author
+          ) {
+            existing[matchIdx] = {
+              ...prev,
+              kind: incoming.kind,
+              comment: incoming.comment,
+              resolved: incoming.resolved,
+              ...(incoming.author ? { author: incoming.author } : {})
+            };
+            updatedReviewsCount += 1;
+          }
+        }
+      }
+
+      // Also merge any new pinned notes on matching steps idempotently
+      for (const importedStep of sanitizedSteps) {
+        const targetStep = current.steps[importedStep.index];
+        if (!targetStep || !importedStep.pinnedNotes?.length) continue;
+        const notes = [...(targetStep.pinnedNotes ?? [])];
+        const noteSet = new Set(notes.map((n) => `${n.id}|${n.content}`));
+        let noteChanged = false;
+        for (const note of importedStep.pinnedNotes) {
+          const key = `${note.id}|${note.content}`;
+          if (!noteSet.has(key) && !notes.some((n) => n.content === note.content)) {
+            notes.push(note);
+            noteSet.add(key);
+            noteChanged = true;
+          }
+        }
+        if (noteChanged) {
+          targetStep.pinnedNotes = notes;
+          this.broadcast({
+            type: "step.notes",
+            stepIndex: targetStep.index,
+            pinnedNotes: notes
+          });
+        }
+      }
+
+      current.reviewAnnotations = existing;
+      current.updatedAt = new Date().toISOString();
+      this.scheduleSessionSave();
+      this.broadcast({
+        type: "session.reviews",
+        reviewAnnotations: existing
+      });
+      this.broadcast(this.sessionEvent());
+
+      return {
+        session: this.safe(current),
+        mergeMode: "merged",
+        addedReviewsCount,
+        updatedReviewsCount,
+        workspaceMatch,
+        skippedSecretFiles: parsed.skippedSecretFiles
+      };
+    }
 
     const session = await this.newSession(
       {
@@ -1221,13 +1419,10 @@ export class WorkbenchState {
 
     return {
       session: this.safe(session),
-      workspaceMatch: {
-        repoRoot: effectiveRepoRoot || null,
-        repoName: parsed.repoName,
-        matchedFiles,
-        missingFiles,
-        totalFiles: parsed.referencedFiles.length
-      },
+      mergeMode: "imported",
+      addedReviewsCount: sanitizedReviews.length,
+      updatedReviewsCount: 0,
+      workspaceMatch,
       skippedSecretFiles: parsed.skippedSecretFiles
     };
   }
@@ -2264,6 +2459,7 @@ export class WorkbenchState {
       comment: string;
       codeSnippet?: string;
       stepIndex?: number;
+      author?: string;
     }
   ): { annotation: ReviewAnnotation; reviewAnnotations: ReviewAnnotation[] } {
     if (this.session !== session) throw new InputError("No active session", 404);
@@ -2272,6 +2468,7 @@ export class WorkbenchState {
     const codeSnippet = input.codeSnippet
       ? this.redact(input.codeSnippet.trim()).slice(0, 2_000)
       : undefined;
+    const author = input.author ? this.redact(input.author.trim()).slice(0, 64).trim() : undefined;
     const now = new Date().toISOString();
     const annotation: ReviewAnnotation = {
       id: randomUUID(),
@@ -2282,6 +2479,7 @@ export class WorkbenchState {
       comment,
       ...(codeSnippet ? { codeSnippet } : {}),
       ...(input.stepIndex !== undefined ? { stepIndex: input.stepIndex } : {}),
+      ...(author ? { author } : {}),
       resolved: false,
       createdAt: now
     };
@@ -2633,6 +2831,7 @@ export class WorkbenchState {
     this.closing = true;
     this.unsubConfig();
     this.clearGraphRefresh();
+    this.stopActiveFileWatch();
     this.cancel();
     this.narrationScheduler.dispose();
     this.acpSessionPool.disposeAll();

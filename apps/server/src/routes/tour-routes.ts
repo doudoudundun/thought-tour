@@ -1,0 +1,304 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { writeFile } from "node:fs/promises";
+import { basename } from "node:path";
+import {
+  computeCallHierarchy,
+  type ReviewAnnotationKind,
+  type WorkspaceGitDiffScope
+} from "@thought-tour/shared";
+import {
+  DirectoryPickerError,
+  pickSystemSaveFilePath,
+  type PickDirectoryResult,
+  type PickSaveFileOptions
+} from "../directory-picker.js";
+import { buildGitWalkthroughPlan } from "../git-walkthrough.js";
+import { buildRepoOnboardingPlan } from "../onboarding-tour.js";
+import { validateGitDiffRef, WORKSPACE_GIT_DIFF_SCOPES } from "../session-net-diff.js";
+import { InputError, type WorkbenchState } from "../state.js";
+import type { WindowSlot } from "../window-manager.js";
+
+export interface TourRouteContext {
+  req: IncomingMessage;
+  res: ServerResponse;
+  url: URL;
+  method: string;
+  path: string;
+  slot: WindowSlot;
+  state: WorkbenchState;
+  chatBodyLimit: number;
+  isClosing: () => boolean;
+  pickSaveFile?: (options: PickSaveFileOptions) => Promise<PickDirectoryResult>;
+  getActivePickerAbort: () => AbortController | null;
+  setActivePickerAbort: (controller: AbortController | null) => void;
+  json: (status: number, body: unknown) => void;
+  readJson: (req: IncomingMessage, limit?: number) => Promise<Record<string, unknown>>;
+  requiredText: (value: unknown, field: string, max?: number) => string;
+  optionalText: (value: unknown, field: string, max?: number) => string | undefined;
+  optionalInteger: (value: unknown, field: string, min: number, max?: number) => number | undefined;
+  optionalBoolean: (value: unknown, field: string) => boolean | undefined;
+  relativeRepositoryPath: (value: unknown) => string | undefined;
+}
+
+/**
+ * Handles tour generation (Git/PR diff, Zero-Prompt Onboarding), interactive HTML import/export,
+ * inline review annotation CRUD, call hierarchy queries, and cross-session search.
+ * Returns `true` when the request has been handled.
+ */
+export async function handleTourRoutes(ctx: TourRouteContext): Promise<boolean> {
+  const {
+    req,
+    res,
+    url,
+    method,
+    path,
+    slot,
+    state,
+    chatBodyLimit,
+    isClosing,
+    pickSaveFile,
+    getActivePickerAbort,
+    setActivePickerAbort,
+    json,
+    readJson,
+    requiredText,
+    optionalText,
+    optionalInteger,
+    optionalBoolean,
+    relativeRepositoryPath
+  } = ctx;
+
+  if (method === "GET" && path === "/api/graph/call-hierarchy") {
+    const graph = state.graph;
+    if (!graph) throw new InputError("Select a workspace first", 409);
+    const rawFile = url.searchParams.get("file");
+    const file = relativeRepositoryPath(rawFile);
+    if (!file) throw new InputError("File is outside allowed workspace paths", 403);
+    const symbol = requiredText(url.searchParams.get("symbol"), "symbol", 256);
+    const rawDepth = url.searchParams.get("depth");
+    const maxDepth = rawDepth === null ? 3 : Number(rawDepth);
+    if (!Number.isSafeInteger(maxDepth) || maxDepth < 1 || maxDepth > 5) {
+      throw new InputError("Invalid depth");
+    }
+    json(200, computeCallHierarchy(graph, file, symbol, { maxDepth }));
+    return true;
+  }
+
+  if (method === "GET" && path === "/api/sessions/search") {
+    const q = (url.searchParams.get("q") ?? "").trim().slice(0, 256);
+    const repoRoot = optionalText(url.searchParams.get("repoRoot") ?? undefined, "repoRoot", 4096);
+    const rawLimit = url.searchParams.get("limit");
+    const limit = rawLimit === null ? 20 : Number(rawLimit);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new InputError("Invalid limit");
+    json(200, await state.searchSavedSessions(q, { repoRoot, limit }));
+    return true;
+  }
+
+  if (method === "POST" && path === "/api/tour/git-diff") {
+    if (slot.workspaceBusy || slot.startingTask || state.session?.status === "running") {
+      throw new InputError("An operation is already running", 409);
+    }
+    const graph = state.graph;
+    if (!graph) throw new InputError("Select a workspace first", 409);
+    slot.workspaceBusy = true;
+    try {
+      const hasBody = Number(req.headers["content-length"] ?? 0) > 0 || Boolean(req.headers["transfer-encoding"]);
+      const body = hasBody ? await readJson(req) : {};
+      if (!hasBody) req.resume();
+      const rawScope = optionalText(body.scope, "scope", 32) ?? "worktree";
+      if (!WORKSPACE_GIT_DIFF_SCOPES.has(rawScope as WorkspaceGitDiffScope)) {
+        throw new InputError("Invalid git diff scope");
+      }
+      const scope = rawScope as WorkspaceGitDiffScope;
+      const rawRef = optionalText(body.ref, "ref", 128);
+      const ref = scope === "ref" ? validateGitDiffRef(rawRef) ?? undefined : undefined;
+      if (scope === "ref" && !ref) throw new InputError("Invalid git diff ref");
+      const title = optionalText(body.title, "title", 120);
+      const maxSteps = optionalInteger(body.maxSteps, "maxSteps", 1, 40);
+      const diffResp = await state.getWorkspaceGitDiff({ scope, ref });
+      if (!diffResp.available || !diffResp.diff?.files.length) {
+        throw new InputError(diffResp.reason || "当前 Git 范围内没有可用的代码改动", 409);
+      }
+      const plan = buildGitWalkthroughPlan(graph, diffResp, { title, maxSteps });
+      const session = await state.newSession(
+        {
+          title: plan.title,
+          task: plan.task,
+          repoRoot: graph.repoRoot,
+          sourceKind: "git-diff",
+          status: "completed"
+        },
+        plan.steps
+      );
+      state.refreshDossier(session);
+      json(200, { session, summary: plan.summary });
+      return true;
+    } finally {
+      slot.workspaceBusy = false;
+    }
+  }
+
+  if (method === "POST" && path === "/api/tour/onboarding") {
+    if (slot.workspaceBusy || slot.startingTask || state.session?.status === "running") {
+      throw new InputError("An operation is already running", 409);
+    }
+    const graph = state.graph;
+    if (!graph) throw new InputError("Select a workspace first", 409);
+    slot.workspaceBusy = true;
+    try {
+      const hasBody = Number(req.headers["content-length"] ?? 0) > 0 || Boolean(req.headers["transfer-encoding"]);
+      const body = hasBody ? await readJson(req) : {};
+      if (!hasBody) req.resume();
+      const title = optionalText(body.title, "title", 120);
+      const maxSteps = optionalInteger(body.maxSteps, "maxSteps", 1, 24);
+      const plan = buildRepoOnboardingPlan(graph, { title, maxSteps });
+      const session = await state.newSession(
+        {
+          title: plan.title,
+          task: plan.task,
+          repoRoot: graph.repoRoot,
+          sourceKind: "onboarding-tour",
+          status: "completed"
+        },
+        plan.steps
+      );
+      state.refreshDossier(session);
+      json(200, { session, summary: plan.summary });
+      return true;
+    } finally {
+      slot.workspaceBusy = false;
+    }
+  }
+
+  if (method === "POST" && path === "/api/session/import-html") {
+    if (slot.workspaceBusy || slot.startingTask || state.session?.status === "running") {
+      throw new InputError("An operation is already running", 409);
+    }
+    slot.workspaceBusy = true;
+    try {
+      const body = await readJson(req, chatBodyLimit);
+      const html = requiredText(body.html, "html", chatBodyLimit);
+      const filename = optionalText(body.filename, "filename", 260);
+      const mergeIntoCurrent = body.mergeIntoCurrent === undefined
+        ? undefined
+        : optionalBoolean(body.mergeIntoCurrent, "mergeIntoCurrent");
+      await state.refreshProviders();
+      const result = await state.importInteractiveHtml(html, { filename, mergeIntoCurrent });
+      json(200, result);
+      return true;
+    } finally {
+      slot.workspaceBusy = false;
+    }
+  }
+
+  if (method === "POST" && path === "/api/export/save-html") {
+    if (getActivePickerAbort()) {
+      throw new InputError("系统文件对话框已打开，请先在弹窗中完成或取消操作", 409);
+    }
+    const body = await readJson(req, chatBodyLimit);
+    const html = requiredText(body.html, "html", chatBodyLimit);
+    const rawFilename = optionalText(body.filename, "filename", 200) ?? "thought-tour-walkthrough.html";
+    const safeName = basename(rawFilename).replace(/[\\/:*?"<>|\0]/g, "-") || "thought-tour-walkthrough.html";
+    const defaultFilename = /\.html?$/i.test(safeName) ? safeName : `${safeName}.html`;
+    const abortController = new AbortController();
+    setActivePickerAbort(abortController);
+    req.setTimeout(0);
+    res.setTimeout(0);
+    const onClose = () => {
+      if (!res.writableEnded) abortController.abort();
+    };
+    req.once("aborted", onClose);
+    res.once("close", onClose);
+    try {
+      const picker = pickSaveFile ?? pickSystemSaveFilePath;
+      const picked = await picker({
+        defaultFilename,
+        initialDir: state.graph?.repoRoot,
+        title: "导出离线交互式 HTML 导览",
+        signal: abortController.signal
+      });
+      if (isClosing() || res.writableEnded) return true;
+      if (picked.canceled || !picked.path) {
+        json(200, { canceled: true });
+        return true;
+      }
+      const targetPath = /\.html?$/i.test(picked.path) ? picked.path : `${picked.path}.html`;
+      await writeFile(targetPath, html, "utf8");
+      json(200, { savedPath: targetPath, canceled: false });
+      return true;
+    } catch (err) {
+      if (err instanceof DirectoryPickerError) {
+        json(err.statusCode, { error: err.message, ...(err.code ? { code: err.code } : {}) });
+        return true;
+      }
+      throw err;
+    } finally {
+      req.off("aborted", onClose);
+      res.off("close", onClose);
+      if (getActivePickerAbort() === abortController) setActivePickerAbort(null);
+    }
+  }
+
+  if (method === "POST" && path === "/api/session/reviews") {
+    const session = state.session;
+    if (!session) throw new InputError("No active session", 404);
+    const body = await readJson(req);
+    const file = relativeRepositoryPath(body.file);
+    if (!file) throw new InputError("File is outside allowed workspace paths", 403);
+    const startLine = optionalInteger(body.startLine, "startLine", 1);
+    const endLine = optionalInteger(body.endLine, "endLine", 1) ?? startLine;
+    if (startLine === undefined || endLine === undefined || endLine < startLine) {
+      throw new InputError("Invalid review line range");
+    }
+    const kindRaw = optionalText(body.kind, "kind", 32) ?? "risk";
+    if (!["bug", "risk", "question", "suggestion"].includes(kindRaw)) {
+      throw new InputError("Invalid review kind");
+    }
+    const comment = requiredText(body.comment, "comment", 8_000);
+    const codeSnippet = optionalText(body.codeSnippet, "codeSnippet", 8_000);
+    const stepIndex = optionalInteger(body.stepIndex, "stepIndex", 0, 10_000);
+    const author = optionalText(body.author, "author", 64);
+    json(
+      200,
+      state.addReviewAnnotation(session, {
+        file,
+        startLine,
+        endLine,
+        kind: kindRaw as ReviewAnnotationKind,
+        comment,
+        codeSnippet,
+        stepIndex,
+        author
+      })
+    );
+    return true;
+  }
+
+  const reviewToggleMatch = /^\/api\/session\/reviews\/([^/]+)\/toggle$/.exec(path);
+  if (reviewToggleMatch && method === "POST") {
+    const session = state.session;
+    if (!session) throw new InputError("No active session", 404);
+    let id: string;
+    try { id = decodeURIComponent(reviewToggleMatch[1]); }
+    catch { throw new InputError("Invalid review ID"); }
+    const hasBody = Number(req.headers["content-length"] ?? 0) > 0 || Boolean(req.headers["transfer-encoding"]);
+    const body = hasBody ? await readJson(req) : {};
+    if (!hasBody) req.resume();
+    const resolved = body.resolved === undefined ? undefined : optionalBoolean(body.resolved, "resolved");
+    json(200, { reviewAnnotations: state.toggleReviewAnnotation(session, id, resolved) });
+    return true;
+  }
+
+  const reviewDeleteMatch = /^\/api\/session\/reviews\/([^/]+)$/.exec(path);
+  if (reviewDeleteMatch && method === "DELETE") {
+    const session = state.session;
+    if (!session) throw new InputError("No active session", 404);
+    let id: string;
+    try { id = decodeURIComponent(reviewDeleteMatch[1]); }
+    catch { throw new InputError("Invalid review ID"); }
+    json(200, { reviewAnnotations: state.deleteReviewAnnotation(session, id) });
+    return true;
+  }
+
+  return false;
+}

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { existsSync } from "node:fs";
-import { lstat, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WebSocketServer } from "ws";
@@ -15,7 +15,6 @@ import {
   buildSessionOtelTrace,
   classifyStepNoise,
   compactTurnPrompt,
-  computeCallHierarchy,
   DEFAULT_WINDOW_ID,
   hasSecretPathSegment,
   isSecretPathSegment,
@@ -33,7 +32,6 @@ import {
   type ImportedConversationMessage,
   type ModelApiStyle,
   type ReasoningEffort,
-  type ReviewAnnotationKind,
   type SessionForkOrigin,
   type SubagentRunSummary,
   type TourSession,
@@ -42,14 +40,13 @@ import {
 } from "@thought-tour/shared";
 import { SESSION_ID } from "./session-history.js";
 import { validHeaders } from "./config-store.js";
-import { buildGitWalkthroughPlan } from "./git-walkthrough.js";
 import { checkLatestRelease } from "./release-check.js";
+import { handleTourRoutes } from "./routes/tour-routes.js";
 import { validateGitDiffRef, WORKSPACE_GIT_DIFF_SCOPES } from "./session-net-diff.js";
 import {
   browseLocalDirectory,
   DirectoryPickerError,
   pickSystemDirectory,
-  pickSystemSaveFilePath,
   type PickDirectoryOptions,
   type PickDirectoryResult,
   type PickSaveFileOptions
@@ -785,6 +782,14 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       const relPath = requiredText(url.searchParams.get("relPath"), "relPath");
       const safeRelPath = relativeRepositoryPath(relPath);
       if (!safeRelPath) throw new InputError("File is outside allowed workspace paths", 403);
+      const isPrefetch = url.searchParams.get("prefetch") === "1";
+      const isWatchOnly = url.searchParams.get("watchOnly") === "1";
+      if (isWatchOnly) {
+        if (graph) state.watchActiveFile(graph.repoRoot, safeRelPath);
+        res.writeHead(204, { "Cache-Control": "no-store" });
+        res.end();
+        return;
+      }
       if (!graph) {
         const snap = state.getImportedFileSnapshot(safeRelPath);
         if (snap) {
@@ -802,6 +807,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       try {
         await state.refreshProviders();
         const file = await readRepositoryText(graph.repoRoot, relPath);
+        if (!isPrefetch) state.watchActiveFile(graph.repoRoot, file.relPath);
         const response: FileContentResponse = {
           ...file, language: detectLanguage(file.relPath),
           totalLines: file.content ? file.content.split(/\r?\n/).length : 0
@@ -837,30 +843,35 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       if (agents?.some((item) => !allowedAgents.has(item))) throw new InputError("Invalid agent filter");
       return json(200, { sessions: await discoverAgentSessions(state.agentHomes, { agents, includeEmpty, limit }) });
     }
-    if (method === "GET" && path === "/api/graph/call-hierarchy") {
-      const graph = state.graph;
-      if (!graph) throw new InputError("Select a workspace first", 409);
-      const rawFile = url.searchParams.get("file");
-      const file = relativeRepositoryPath(rawFile);
-      if (!file) throw new InputError("File is outside allowed workspace paths", 403);
-      const symbol = requiredText(url.searchParams.get("symbol"), "symbol", 256);
-      const rawDepth = url.searchParams.get("depth");
-      const maxDepth = rawDepth === null ? 3 : Number(rawDepth);
-      if (!Number.isSafeInteger(maxDepth) || maxDepth < 1 || maxDepth > 5) {
-        throw new InputError("Invalid depth");
-      }
-      return json(200, computeCallHierarchy(graph, file, symbol, { maxDepth }));
+    if (
+      await handleTourRoutes({
+        req,
+        res,
+        url,
+        method,
+        path,
+        slot,
+        state,
+        chatBodyLimit: CHAT_BODY_LIMIT,
+        isClosing: () => closing,
+        pickSaveFile: options.pickSaveFile,
+        getActivePickerAbort: () => activePickerAbort,
+        setActivePickerAbort: (controller) => {
+          activePickerAbort = controller;
+        },
+        json,
+        readJson,
+        requiredText,
+        optionalText,
+        optionalInteger,
+        optionalBoolean,
+        relativeRepositoryPath
+      })
+    ) {
+      return;
     }
     if (method === "GET" && path === "/api/sessions") {
       return json(200, { sessions: await state.listSavedSessions() });
-    }
-    if (method === "GET" && path === "/api/sessions/search") {
-      const q = (url.searchParams.get("q") ?? "").trim().slice(0, 256);
-      const repoRoot = optionalText(url.searchParams.get("repoRoot") ?? undefined, "repoRoot", 4096);
-      const rawLimit = url.searchParams.get("limit");
-      const limit = rawLimit === null ? 20 : Number(rawLimit);
-      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new InputError("Invalid limit");
-      return json(200, await state.searchSavedSessions(q, { repoRoot, limit }));
     }
     const savedSessionDiff = /^\/api\/sessions\/([^/]+)\/diff$/.exec(path);
     if (savedSessionDiff && method === "GET") {
@@ -908,161 +919,6 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
     if (savedSession && method === "DELETE" && !savedSession[2]) {
       await state.deleteSavedSession(savedSession[1]);
       return json(200, { ok: true });
-    }
-    if (method === "POST" && path === "/api/tour/git-diff") {
-      if (slot.workspaceBusy || slot.startingTask || state.session?.status === "running") {
-        throw new InputError("An operation is already running", 409);
-      }
-      const graph = state.graph;
-      if (!graph) throw new InputError("Select a workspace first", 409);
-      slot.workspaceBusy = true;
-      try {
-        const hasBody = Number(req.headers["content-length"] ?? 0) > 0 || Boolean(req.headers["transfer-encoding"]);
-        const body = hasBody ? await readJson(req) : {};
-        if (!hasBody) req.resume();
-        const rawScope = optionalText(body.scope, "scope", 32) ?? "worktree";
-        if (!WORKSPACE_GIT_DIFF_SCOPES.has(rawScope as WorkspaceGitDiffScope)) {
-          throw new InputError("Invalid git diff scope");
-        }
-        const scope = rawScope as WorkspaceGitDiffScope;
-        const rawRef = optionalText(body.ref, "ref", 128);
-        const ref = scope === "ref" ? validateGitDiffRef(rawRef) ?? undefined : undefined;
-        if (scope === "ref" && !ref) throw new InputError("Invalid git diff ref");
-        const title = optionalText(body.title, "title", 120);
-        const maxSteps = optionalInteger(body.maxSteps, "maxSteps", 1, 40);
-        const diffResp = await state.getWorkspaceGitDiff({ scope, ref });
-        if (!diffResp.available || !diffResp.diff?.files.length) {
-          throw new InputError(diffResp.reason || "当前 Git 范围内没有可用的代码改动", 409);
-        }
-        const plan = buildGitWalkthroughPlan(graph, diffResp, { title, maxSteps });
-        const session = await state.newSession(
-          {
-            title: plan.title,
-            task: plan.task,
-            repoRoot: graph.repoRoot,
-            sourceKind: "git-diff",
-            status: "completed"
-          },
-          plan.steps
-        );
-        state.refreshDossier(session);
-        return json(200, { session, summary: plan.summary });
-      } finally {
-        slot.workspaceBusy = false;
-      }
-    }
-    if (method === "POST" && path === "/api/session/import-html") {
-      if (slot.workspaceBusy || slot.startingTask || state.session?.status === "running") {
-        throw new InputError("An operation is already running", 409);
-      }
-      slot.workspaceBusy = true;
-      try {
-        const body = await readJson(req, CHAT_BODY_LIMIT);
-        const html = requiredText(body.html, "html", CHAT_BODY_LIMIT);
-        const filename = optionalText(body.filename, "filename", 260);
-        await state.refreshProviders();
-        const result = await state.importInteractiveHtml(html, { filename });
-        return json(200, result);
-      } finally {
-        slot.workspaceBusy = false;
-      }
-    }
-    if (method === "POST" && path === "/api/export/save-html") {
-      if (activePickerAbort) {
-        throw new InputError("系统文件对话框已打开，请先在弹窗中完成或取消操作", 409);
-      }
-      const body = await readJson(req, CHAT_BODY_LIMIT);
-      const html = requiredText(body.html, "html", CHAT_BODY_LIMIT);
-      const rawFilename = optionalText(body.filename, "filename", 200) ?? "thought-tour-walkthrough.html";
-      const safeName = basename(rawFilename).replace(/[\\/:*?"<>|\0]/g, "-") || "thought-tour-walkthrough.html";
-      const defaultFilename = /\.html?$/i.test(safeName) ? safeName : `${safeName}.html`;
-      const abortController = new AbortController();
-      activePickerAbort = abortController;
-      req.setTimeout(0);
-      res.setTimeout(0);
-      const onClose = () => {
-        if (!res.writableEnded) abortController.abort();
-      };
-      req.once("aborted", onClose);
-      res.once("close", onClose);
-      try {
-        const picker = options.pickSaveFile ?? pickSystemSaveFilePath;
-        const picked = await picker({
-          defaultFilename,
-          initialDir: state.graph?.repoRoot,
-          title: "导出离线交互式 HTML 导览",
-          signal: abortController.signal
-        });
-        if (closing || res.writableEnded) return;
-        if (picked.canceled || !picked.path) {
-          return json(200, { canceled: true });
-        }
-        const targetPath = /\.html?$/i.test(picked.path) ? picked.path : `${picked.path}.html`;
-        await writeFile(targetPath, html, "utf8");
-        return json(200, { savedPath: targetPath, canceled: false });
-      } catch (err) {
-        if (err instanceof DirectoryPickerError) {
-          return json(err.statusCode, { error: err.message, ...(err.code ? { code: err.code } : {}) });
-        }
-        throw err;
-      } finally {
-        req.off("aborted", onClose);
-        res.off("close", onClose);
-        if (activePickerAbort === abortController) activePickerAbort = null;
-      }
-    }
-    if (method === "POST" && path === "/api/session/reviews") {
-      const session = state.session;
-      if (!session) throw new InputError("No active session", 404);
-      const body = await readJson(req);
-      const file = relativeRepositoryPath(body.file);
-      if (!file) throw new InputError("File is outside allowed workspace paths", 403);
-      const startLine = optionalInteger(body.startLine, "startLine", 1);
-      const endLine = optionalInteger(body.endLine, "endLine", 1) ?? startLine;
-      if (startLine === undefined || endLine === undefined || endLine < startLine) {
-        throw new InputError("Invalid review line range");
-      }
-      const kindRaw = optionalText(body.kind, "kind", 32) ?? "risk";
-      if (!["bug", "risk", "question", "suggestion"].includes(kindRaw)) {
-        throw new InputError("Invalid review kind");
-      }
-      const comment = requiredText(body.comment, "comment", 8_000);
-      const codeSnippet = optionalText(body.codeSnippet, "codeSnippet", 8_000);
-      const stepIndex = optionalInteger(body.stepIndex, "stepIndex", 0, 10_000);
-      return json(
-        200,
-        state.addReviewAnnotation(session, {
-          file,
-          startLine,
-          endLine,
-          kind: kindRaw as ReviewAnnotationKind,
-          comment,
-          codeSnippet,
-          stepIndex
-        })
-      );
-    }
-    const reviewToggleMatch = /^\/api\/session\/reviews\/([^/]+)\/toggle$/.exec(path);
-    if (reviewToggleMatch && method === "POST") {
-      const session = state.session;
-      if (!session) throw new InputError("No active session", 404);
-      let id: string;
-      try { id = decodeURIComponent(reviewToggleMatch[1]); }
-      catch { throw new InputError("Invalid review ID"); }
-      const hasBody = Number(req.headers["content-length"] ?? 0) > 0 || Boolean(req.headers["transfer-encoding"]);
-      const body = hasBody ? await readJson(req) : {};
-      if (!hasBody) req.resume();
-      const resolved = body.resolved === undefined ? undefined : optionalBoolean(body.resolved, "resolved");
-      return json(200, { reviewAnnotations: state.toggleReviewAnnotation(session, id, resolved) });
-    }
-    const reviewDeleteMatch = /^\/api\/session\/reviews\/([^/]+)$/.exec(path);
-    if (reviewDeleteMatch && method === "DELETE") {
-      const session = state.session;
-      if (!session) throw new InputError("No active session", 404);
-      let id: string;
-      try { id = decodeURIComponent(reviewDeleteMatch[1]); }
-      catch { throw new InputError("Invalid review ID"); }
-      return json(200, { reviewAnnotations: state.deleteReviewAnnotation(session, id) });
     }
     if (method === "GET" && path === "/api/workspace/browse") {
       const dirParam = url.searchParams.get("dir");

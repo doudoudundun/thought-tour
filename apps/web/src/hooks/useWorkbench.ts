@@ -252,7 +252,12 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
   const [wsConnected, setWsConnected] = useState(false);
 
   const [inspection, setInspection] = useState<{ scope: string; path: string; line?: number } | null>(null);
-  const [fileResult, setFileResult] = useState<{ request: string; content: FileContentResponse | null } | null>(null);
+  const [fileResult, setFileResult] = useState<{
+    request: string;
+    repoRoot: string;
+    relPath: string;
+    content: FileContentResponse | null;
+  } | null>(null);
   const fileCacheRef = useRef<FileContentCache | null>(null);
   if (!fileCacheRef.current) {
     fileCacheRef.current = new FileContentCache(36);
@@ -279,6 +284,8 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [creatingGitWalkthrough, setCreatingGitWalkthrough] = useState(false);
+  const [creatingOnboardingTour, setCreatingOnboardingTour] = useState(false);
+  const [fileChangeVersions, setFileChangeVersions] = useState<Record<string, number>>({});
   const [releaseUpdate, setReleaseUpdate] = useState<ReleaseCheckResponse | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -635,6 +642,12 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
               prev ? { ...prev, reviewAnnotations: parsed.reviewAnnotations } : prev
             );
             break;
+          case "file.changed":
+            setFileChangeVersions((prev) => ({
+              ...prev,
+              [parsed.relPath]: (prev[parsed.relPath] ?? 0) + 1
+            }));
+            break;
           case "chat.tool":
             setSession((prev) => {
               if (!prev) return prev;
@@ -759,18 +772,37 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
     null;
   const refreshAfterEdit = isEditStep && (activeFileToDisplay === activeStep.primaryFile ||
     stepDiffFiles?.some((file) => file.filePath === activeFileToDisplay)) ? JSON.stringify([session?.id, activeStep.id]) : null;
-  const fileKeyParts = activeFileToDisplay && graph
+  const liveFileVersion = activeFileToDisplay ? (fileChangeVersions[activeFileToDisplay] ?? 0) : 0;
+  const combinedRefreshToken =
+    refreshAfterEdit || liveFileVersion > 0
+      ? `${refreshAfterEdit ?? ""}:v${liveFileVersion}`
+      : null;
+  const canFetchSnapshot = Boolean(session?.sourceKind === "html-import");
+  const fileKeyParts = activeFileToDisplay && (graph || canFetchSnapshot)
     ? {
-        repoRoot: graph.repoRoot,
-        scannedAt: graph.scannedAt,
+        repoRoot: graph?.repoRoot ?? `html-import:${session?.id ?? "active"}`,
+        scannedAt: graph?.scannedAt ?? "snapshot",
         relPath: activeFileToDisplay,
-        refreshToken: refreshAfterEdit
+        refreshToken: combinedRefreshToken
       }
     : null;
   const fileRequest = fileKeyParts ? buildFileCacheKey(fileKeyParts) : null;
   const cachedFileContent = fileRequest ? fileCache.get(fileRequest) : undefined;
-  const fileContent = cachedFileContent ?? (fileRequest && fileResult?.request === fileRequest ? fileResult.content : null);
-  const loadingFile = !!fileRequest && !cachedFileContent && fileResult?.request !== fileRequest;
+  const sameFileHotReloadFallback =
+    fileKeyParts &&
+    fileResult?.content &&
+    fileResult.repoRoot === fileKeyParts.repoRoot &&
+    fileResult.relPath === fileKeyParts.relPath
+      ? fileResult.content
+      : null;
+  const fileContent =
+    cachedFileContent ??
+    (fileRequest && fileResult?.request === fileRequest ? fileResult.content : sameFileHotReloadFallback);
+  const loadingFile =
+    !!fileRequest &&
+    !cachedFileContent &&
+    fileResult?.request !== fileRequest &&
+    !sameFileHotReloadFallback;
 
   useEffect(() => {
     if (!graph) {
@@ -809,7 +841,16 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
     if (!activeFileToDisplay || !fileRequest || !fileKeyParts) return;
     const hit = fileCache.get(fileRequest);
     if (hit) {
-      setFileResult((prev) => (prev?.request === fileRequest && prev.content === hit ? prev : { request: fileRequest, content: hit }));
+      setFileResult((prev) =>
+        prev?.request === fileRequest && prev.content === hit
+          ? prev
+          : { request: fileRequest, repoRoot: fileKeyParts.repoRoot, relPath: fileKeyParts.relPath, content: hit }
+      );
+      if (graph) {
+        void apiFetch<Record<string, never>>(
+          `/api/file?relPath=${encodeURIComponent(activeFileToDisplay)}&watchOnly=1`
+        ).catch(() => undefined);
+      }
       return;
     }
     let cancelled = false;
@@ -820,15 +861,29 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
         )
       )
       .then((res) => {
-        if (!cancelled) setFileResult({ request: fileRequest, content: res });
+        if (!cancelled) {
+          setFileResult({
+            request: fileRequest,
+            repoRoot: fileKeyParts.repoRoot,
+            relPath: fileKeyParts.relPath,
+            content: res
+          });
+        }
       })
       .catch(() => {
-        if (!cancelled) setFileResult({ request: fileRequest, content: null });
+        if (!cancelled) {
+          setFileResult({
+            request: fileRequest,
+            repoRoot: fileKeyParts.repoRoot,
+            relPath: fileKeyParts.relPath,
+            content: null
+          });
+        }
       });
     return () => {
       cancelled = true;
     };
-  }, [activeFileToDisplay, fileCache, fileRequest]);
+  }, [activeFileToDisplay, fileCache, fileRequest, graph]);
 
   // Idle-prefetch adjacent steps' primary files and pre-warm syntax tokenization for 0ms cross-file step switches.
   useEffect(() => {
@@ -847,11 +902,13 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
       if (!relPath || seen.has(relPath)) continue;
       seen.add(relPath);
       const isEdit = step.actionKind === "edit" || step.actionKind === "write";
+      const fileVer = fileChangeVersions[relPath] ?? 0;
+      const editToken = isEdit ? JSON.stringify([session.id, step.id]) : null;
       const parts = {
         repoRoot: graph.repoRoot,
         scannedAt: graph.scannedAt,
         relPath,
-        refreshToken: isEdit ? JSON.stringify([session.id, step.id]) : null
+        refreshToken: editToken || fileVer > 0 ? `${editToken ?? ""}:v${fileVer}` : null
       };
       const key = buildFileCacheKey(parts);
       if (fileCache.has(key)) continue;
@@ -866,7 +923,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
         void fileCache
           .fetchOrGet(target.key, target.parts, () =>
             apiFetch<FileContentResponse>(
-              `/api/file?relPath=${encodeURIComponent(target.relPath)}`
+              `/api/file?relPath=${encodeURIComponent(target.relPath)}&prefetch=1`
             )
           )
           .then((res) => {
@@ -894,7 +951,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [activeFileToDisplay, fileCache, graph, readingOrder, session]);
+  }, [activeFileToDisplay, fileCache, fileChangeVersions, graph, readingOrder, session]);
 
   const selectStep = useCallback(
     async (stepIndex: number, fileToKeep?: string) => {
@@ -1847,6 +1904,34 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
     []
   );
 
+  const createOnboardingTour = useCallback(
+    async (options: { maxSteps?: number; title?: string } = {}) => {
+      const reqEpoch = windowEpochRef.current;
+      setCreatingOnboardingTour(true);
+      setError(null);
+      try {
+        const res = await apiFetch<{ session: TourSession }>("/api/tour/onboarding", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(options)
+        });
+        if (windowEpochRef.current !== reqEpoch) return null;
+        replaceSession(res.session);
+        void fetchSavedSessions().catch(() => undefined);
+        setWindowNotice(`已生成架构入门导览：${res.session.title}（${res.session.steps.length} 步）`);
+        return res.session;
+      } catch (err) {
+        if (windowEpochRef.current === reqEpoch) {
+          setError(err instanceof Error ? err.message : "生成仓库架构入门导览失败");
+        }
+        throw err;
+      } finally {
+        if (windowEpochRef.current === reqEpoch) setCreatingOnboardingTour(false);
+      }
+    },
+    [fetchSavedSessions, replaceSession]
+  );
+
   const addReviewAnnotation = useCallback(
     async (payload: {
       file: string;
@@ -1973,6 +2058,9 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
       try {
         const res = await apiFetch<{
           session: TourSession;
+          mergeMode?: "imported" | "merged";
+          addedReviewsCount?: number;
+          updatedReviewsCount?: number;
           workspaceMatch: {
             repoRoot: string | null;
             repoName: string;
@@ -1989,6 +2077,16 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
         if (windowEpochRef.current !== epoch) return null;
         replaceSession(res.session);
         void fetchSavedSessions().catch(() => undefined);
+        if (res.mergeMode === "merged") {
+          const added = res.addedReviewsCount ?? 0;
+          const updated = res.updatedReviewsCount ?? 0;
+          setWindowNotice(
+            added > 0 || updated > 0
+              ? `已从离线 HTML 增量合并 ${added} 条新批注${updated ? `、更新 ${updated} 条` : ""}到当前会话，可在顶栏「Review 清单」一键派发修复`
+              : "已校验离线 HTML 批注，当前会话已是最新状态"
+          );
+          return res;
+        }
         const { matchedFiles, missingFiles, totalFiles, repoName } = res.workspaceMatch;
         const matchSummary =
           totalFiles === 0
@@ -2100,6 +2198,8 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
     deleteReviewAnnotation,
     createGitWalkthrough,
     creatingGitWalkthrough,
+    createOnboardingTour,
+    creatingOnboardingTour,
     exportInteractiveHtml,
     importInteractiveHtml,
     releaseUpdate,
