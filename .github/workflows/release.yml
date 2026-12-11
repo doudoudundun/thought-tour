@@ -296,3 +296,44 @@ jobs:
           prerelease: ${{ needs.verify-and-vsix.outputs.is_prerelease }}
           make_latest: ${{ needs.verify-and-vsix.outputs.is_prerelease == 'true' && 'false' || 'true' }}
           files: release-assets/*
+
+  publish-vscode:
+    name: Publish VS Code Extension (Optional)
+    needs: [verify-and-vsix, publish]
+    if: needs.verify-and-vsix.outputs.is_prerelease != 'true' && (github.event_name != 'workflow_dispatch' || inputs.draft != true)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Download VSIX artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-vsix
+          path: release-assets
+
+      - name: Publish to Visual Studio Marketplace (if VSCE_PAT is configured)
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        shell: bash
+        run: |
+          VSIX=$(ls release-assets/*.vsix | head -n 1)
+          if [ -z "$VSCE_PAT" ]; then
+            echo "VSCE_PAT secret is not configured; skipping Visual Studio Marketplace publish."
+            exit 0
+          fi
+          npx --yes @vscode/vsce publish --packagePath "$VSIX" -p "$VSCE_PAT"
+
+      - name: Publish to Open VSX Registry (if OVSX_PAT is configured)
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        shell: bash
+        run: |
+          VSIX=$(ls release-assets/*.vsix | head -n 1)
+          if [ -z "$OVSX_PAT" ]; then
+            echo "OVSX_PAT secret is not configured; skipping Open VSX publish."
+            exit 0
+          fi
+          npx --yes ovsx publish "$VSIX" -p "$OVSX_PAT"

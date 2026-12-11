@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "22.18.0"
+
+jobs:
+  verify-ts:
+    name: Build, Typecheck, Tests & Eval (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and typecheck workspace
+        run: |
+          pnpm build
+          pnpm typecheck
+
+      - name: Run unit, integration, and eval test suites
+        run: |
+          pnpm exec vitest run --root packages/shared
+          pnpm --filter @thought-tour/code-graph test
+          pnpm --filter @thought-tour/narrator test
+          pnpm --filter @thought-tour/trace-ingest test
+          pnpm --filter @thought-tour/mcp-server test
+          pnpm --filter @thought-tour/eval test
+          pnpm --filter @thought-tour/server test
+          pnpm exec vitest run --root apps/web
+          pnpm exec vitest run --root apps/vscode-extension
+
+      - name: Verify VS Code VSIX packaging
+        run: pnpm --filter thought-tour-vscode package:vsix
+
+  verify-desktop:
+    name: Desktop Bundle & Rust Tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build desktop resources
+        env:
+          THOUGHT_TOUR_BUNDLE_NODE: "0"
+        run: |
+          pnpm build:packages
+          pnpm --filter @thought-tour/web build
+          pnpm --filter @thought-tour/desktop build
+
+      - name: Run desktop TS & Rust unit tests
+        run: |
+          pnpm --filter @thought-tour/desktop test
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml

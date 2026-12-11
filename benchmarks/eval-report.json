@@ -1,11 +1,11 @@
 {
-  "generatedAt": "2026-12-07T03:38:13.869Z",
+  "generatedAt": "2026-12-11T06:34:27.732Z",
   "repoRoot": "thought-tour",
   "graphSummary": {
-    "filesIndexed": 124,
-    "edgesCount": 315,
-    "symbolEdgesCount": 1580,
-    "modulesCount": 9
+    "filesIndexed": 245,
+    "edgesCount": 656,
+    "symbolEdgesCount": 2000,
+    "modulesCount": 11
   },
   "compactionAblation": {
     "turnsEvaluated": 28,
@@ -14,8 +14,8 @@
     "legacyPrefixStableRatio": 0.407,
     "newPrefixStableRatio": 0.926,
     "rawPeakChars": 103883,
-    "newFinalChars": 39382,
-    "avgCharReductionPct": 48.5,
+    "newFinalChars": 39621,
+    "avgCharReductionPct": 48.3,
     "legacyCriticalEntityRetention": 1,
     "newCriticalEntityRetention": 1
   },
@@ -24,24 +24,24 @@
     "literalRecallAt5": 0.292,
     "literalRecallAt8": 0.292,
     "literalMrr": 1,
-    "naivePprRecallAt5": 0.458,
-    "naivePprRecallAt8": 0.708,
-    "naivePprMrr": 0.692,
-    "pprRecallAt5": 0.729,
-    "pprRecallAt8": 0.792,
+    "naivePprRecallAt5": 0.323,
+    "naivePprRecallAt8": 0.448,
+    "naivePprMrr": 0.549,
+    "pprRecallAt5": 0.688,
+    "pprRecallAt8": 0.813,
     "pprMrr": 0.938,
-    "avgBudgetUtilizationPct": 96.5
+    "avgBudgetUtilizationPct": 96.1
   },
   "graphCacheBenchmark": {
-    "filesIndexed": 124,
-    "coldScanMs": 151,
-    "warmHitScanMs": 10,
-    "warmSpeedupRatio": 15.1,
-    "warmHitReusedFiles": 124,
+    "filesIndexed": 245,
+    "coldScanMs": 998,
+    "warmHitScanMs": 147,
+    "warmSpeedupRatio": 6.79,
+    "warmHitReusedFiles": 245,
     "warmHitReparsedFiles": 0,
     "graphEquivalent": true,
     "partialTempFiles": 60,
-    "partialScanMs": 1,
+    "partialScanMs": 25,
     "partialReusedFiles": 59,
     "partialReparsedFiles": 1
   },
@@ -58,9 +58,9 @@
     "antiPatternPrecision": 1,
     "antiPatternRecall": 1,
     "antiPatternF1": 1,
-    "serialWallMs": 35,
-    "parallelWallMs": 18,
-    "parallelSpeedupRatio": 1.94,
+    "serialWallMs": 352,
+    "parallelWallMs": 124,
+    "parallelSpeedupRatio": 2.84,
     "toolCallsSavedByCache": 1,
     "loopGuardsTriggered": 1
   },
@@ -70,7 +70,7 @@
     "postRepairGroundingScore": 1,
     "selfRepairRecoveryRate": 1,
     "agenticChatMultiHopPassRate": 1,
-    "avgTtftMs": 1,
+    "avgTtftMs": 7,
     "avgToolTracesPerChat": 2
   },
   "forkCounterfactualBenchmark": {

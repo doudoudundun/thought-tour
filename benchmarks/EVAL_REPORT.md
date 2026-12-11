@@ -1,7 +1,7 @@
 # ThoughtTour Agent Engineering Evaluation Report
 
-- Generated At: `2026-12-07T03:38:13.869Z`
-- Evaluated Repository: `thought-tour` (124 files, 315 import edges, 1580 AST symbol edges, 9 modules)
+- Generated At: `2026-12-11T06:34:27.732Z`
+- Evaluated Repository: `thought-tour` (245 files, 656 import edges, 2000 AST symbol edges, 11 modules)
 
 ## 1. Context Compaction Ablation (Legacy Truncation vs. Prefix-Stable Working Memory)
 
@@ -10,25 +10,25 @@
 | Prompt Prefix Stability Ratio (28 turns) | 40.7% | 92.6% |
 | Critical Entity Retention | 100.0% | 100.0% |
 | Discrete Epoch Rollovers | continuous mutation | 2 |
-| Avg Prompt Char Reduction vs Uncompressed | baseline | 48.5% |
+| Avg Prompt Char Reduction vs Uncompressed | baseline | 48.3% |
 
 ## 2. Graph Context Packing 3-Way Ablation (Literal vs. Naive PPR vs. Hub-Damped PPR)
 
 | Metric (8 architecture queries) | Literal Substring Search | Naive PPR (`hubDamping: false`) | Hub-Damped PPR (`packGraphContext`) |
 | --- | ---: | ---: | ---: |
-| Recall@5 | 29.2% | 45.8% | 72.9% |
-| Recall@8 | 29.2% | 70.8% | 79.2% |
-| Mean Reciprocal Rank (MRR) | 1.000 | 0.692 | 0.938 |
-| Token Budget Utilization | n/a | n/a | 96.5% (<= 2000 tok) |
+| Recall@5 | 29.2% | 32.3% | 68.8% |
+| Recall@8 | 29.2% | 44.8% | 81.3% |
+| Mean Reciprocal Rank (MRR) | 1.000 | 0.549 | 0.938 |
+| Token Budget Utilization | n/a | n/a | 96.1% (<= 2000 tok) |
 
 ## 3. Incremental CodeGraph Persistent Cache (`mtime + size + sha256`)
 
 | Metric | Value |
 | --- | ---: |
-| Full Repo Cold vs. Warm Hit Scan (124 files) | 151ms -> 10ms (15.1x) |
-| Warm Hit File Reuse / Re-parse | 124 / 0 reparsed |
+| Full Repo Cold vs. Warm Hit Scan (245 files) | 998ms -> 147ms (6.79x) |
+| Warm Hit File Reuse / Re-parse | 245 / 0 reparsed |
 | Cold vs. Warm Graph Output Equivalence | 100% identical (nodes/edges/symbolEdges/blueprint) |
-| Partial Edit Benchmark (1 of 60 files edited) | 59 reused / 1 reparsed (1ms) |
+| Partial Edit Benchmark (1 of 60 files edited) | 59 reused / 1 reparsed (25ms) |
 
 ## 4. AST & Trace Grounding Verifier Benchmark
 
@@ -44,7 +44,7 @@
 | Metric | Value |
 | --- | ---: |
 | Anti-Pattern Detection (Precision / Recall / F1) | 100.0% / 100.0% / 1.000 |
-| Parallel vs. Serial Tool Batch Wall Time | 18ms vs. 35ms (1.94x) |
+| Parallel vs. Serial Tool Batch Wall Time | 124ms vs. 352ms (2.84x) |
 | Duplicate Calls Saved / Loop Guards Triggered | 1 / 1 |
 
 ## 6. Self-Repair & Agentic Tool-Using Narrator Chat E2E
@@ -54,7 +54,7 @@
 | First-Pass vs. Post-Repair Grounding Score | 0.389 -> 1.000 |
 | 1-Shot Self-Repair Recovery Rate (3 cases) | 100.0% |
 | Agentic Multi-Hop Chat Pass Rate / Avg Tool Calls | 100.0% / 2 |
-| Streaming First-Token Latency (Mock SSE TTFT) | 1ms |
+| Streaming First-Token Latency (Mock SSE TTFT) | 7ms |
 
 ## 7. Step-Level Time-Travel Fork & Counterfactual Trajectory Diff
 
