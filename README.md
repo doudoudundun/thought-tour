@@ -163,7 +163,7 @@ pnpm desktop:pack:win
 ```bash
 pnpm build:vscode
 pnpm --filter thought-tour-vscode package:vsix
-code --install-extension apps/vscode-extension/thought-tour-vscode-0.1.0.vsix
+code --install-extension apps/vscode-extension/thought-tour-vscode-0.1.1.vsix
 ```
 
 安装后在 VS Code 命令面板执行 **`ThoughtTour: 打开右侧导读工作台`** 即可与编辑器实时联动（详看 [apps/vscode-extension/README.md](apps/vscode-extension/README.md)）。
@@ -313,7 +313,7 @@ pnpm --filter @thought-tour/eval eval --live --models=deepseek-chat,gpt-4.1-mini
 
 ## 版本发布说明 (Release Notes)
 
-- [**v0.2.0（待发布 / main 分支最新）**](docs/releases/v0.2.0.md)：新增单文件离线交互式 HTML 导览导出、Git Commit/PR 拓扑导览模式、行内 Review 批注与结构化 Fix Prompt 一键派发、Rust 10 语言 AST/高亮与多跳函数调用链（Call Hierarchy）、跨会话全文检索（v2 索引）、轻量更新提醒及 VS Code Marketplace / Open VSX 商店打包就绪。
+- [**v0.1.1**](docs/releases/v0.1.1.md)：新增单文件离线交互式 HTML 导览导出、Git Commit/PR 拓扑导览模式、行内 Review 批注与结构化 Fix Prompt 一键派发、Rust 10 语言 AST/高亮与多跳函数调用链（Call Hierarchy）、跨会话全文检索（v2 索引）、轻量更新提醒及 VS Code Marketplace / Open VSX 商店打包就绪。
 - [**v0.1.0**](docs/releases/v0.1.0.md)：首个公开跨平台发布版（macOS Liquid Glass 桌面端、Windows NSIS 安装包、自包含 VS Code Companion `.vsix`、三栏联动工作台、4 类 Agent 实时监听、时间旅行分叉与 OTel/MCP 开放协议）。
 
 ---
@@ -324,6 +324,6 @@ pnpm --filter @thought-tour/eval eval --live --models=deepseek-chat,gpt-4.1-mini
 - [产品与工作台交互设计](docs/PRD-AND-UI-DESIGN.md)
 - [VS Code 伴生扩展说明](apps/vscode-extension/README.md)
 - [完整评测报告](benchmarks/EVAL_REPORT.md)
-- [版本发布日志目录](docs/releases/v0.2.0.md)
+- [版本发布日志（v0.1.1）](docs/releases/v0.1.1.md)
 
 本项目基于 [MIT License](LICENSE) 开源。如果 ThoughtTour 帮你更轻松地看懂了 Coding Agent 的工作过程或陌生代码库，欢迎点一颗 **Star** 支持！

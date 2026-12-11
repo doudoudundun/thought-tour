@@ -54,6 +54,7 @@ impl EmbeddedServer {
 
         cmd.env("THOUGHT_TOUR_INSTANCE_ID", &instance_id)
             .env("THOUGHT_TOUR_EXIT_ON_STDIN_EOF", "1")
+            .env("THOUGHT_TOUR_APP_VERSION", env!("CARGO_PKG_VERSION"))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());

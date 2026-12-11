@@ -18,6 +18,7 @@ if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
 
 const jsonTargets = [
   "package.json",
+  "apps/server/package.json",
   "apps/desktop/package.json",
   "apps/desktop/src-tauri/tauri.conf.json",
   "apps/vscode-extension/package.json"
@@ -48,7 +49,7 @@ await writeFile(cargoPath, cargoUpdated, "utf8");
 console.log(`Updated apps/desktop/src-tauri/Cargo.toml -> ${version}`);
 
 console.log(`\nVersion synced to ${version}. Next steps:`);
-console.log(`  git add package.json apps/desktop/package.json apps/desktop/src-tauri/tauri.conf.json apps/desktop/src-tauri/Cargo.toml apps/vscode-extension/package.json`);
+console.log(`  git add package.json apps/server/package.json apps/desktop/package.json apps/desktop/src-tauri/tauri.conf.json apps/desktop/src-tauri/Cargo.toml apps/vscode-extension/package.json`);
 console.log(`  git commit -m "chore(release): bump version to v${version}"`);
 console.log(`  git tag v${version}`);
 console.log(`  git push origin main --tags`);

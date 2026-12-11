@@ -2,7 +2,7 @@
   "name": "thought-tour-vscode",
   "displayName": "ThoughtTour Companion",
   "description": "Synchronized VS Code companion for ThoughtTour open-CoT architecture & code-reading workbench.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "thought-tour",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -37,7 +37,9 @@
     "Machine Learning",
     "Other"
   ],
-  "activationEvents": ["onStartupFinished"],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "main": "./dist/extension.js",
   "contributes": {
     "commands": [

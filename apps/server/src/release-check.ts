@@ -34,7 +34,7 @@ export function resolveCurrentAppVersion(): string {
   if (fromEnv) return fromEnv.replace(/^v/i, "");
   try {
     const dir = typeof __dirname === "string" ? __dirname : dirname(fileURLToPath(import.meta.url));
-    for (const rel of ["../package.json", "../../../package.json"]) {
+    for (const rel of ["../package.json", "../../package.json", "../../../package.json"]) {
       try {
         const parsed = JSON.parse(readFileSync(join(dir, rel), "utf8")) as { version?: unknown };
         if (typeof parsed.version === "string" && parsed.version.trim()) {
@@ -47,7 +47,7 @@ export function resolveCurrentAppVersion(): string {
   } catch {
     // ignore
   }
-  return "0.1.0";
+  return "0.1.1";
 }
 
 export async function checkLatestRelease(options: {

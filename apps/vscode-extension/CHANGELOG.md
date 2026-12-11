@@ -2,7 +2,7 @@
 
 All notable changes to the **ThoughtTour Companion** VS Code extension will be documented in this file.
 
-## [Unreleased]
+## [0.1.1] - 2026-12-11
 
 ### Added
 - Single-file offline interactive HTML tour export (embedded Fog-of-War SVG graph, code/diff viewer, narrator cards, pinned notes, and review annotations).

@@ -152,7 +152,7 @@ pnpm desktop:pack:win    # Build Windows NSIS installer
 ```bash
 pnpm build:vscode
 pnpm --filter thought-tour-vscode package:vsix
-code --install-extension apps/vscode-extension/thought-tour-vscode-0.1.0.vsix
+code --install-extension apps/vscode-extension/thought-tour-vscode-0.1.1.vsix
 ```
 
 #### Connect as an MCP Server (Claude Code / Codex)
@@ -256,7 +256,7 @@ Built-in `@thought-tour/eval` runs **10 deterministic & local E2E benchmark suit
 
 ## Release Notes
 
-- [**v0.2.0 (Upcoming / latest on `main`)**](docs/releases/v0.2.0.md): Single-file offline interactive HTML tour export, Git Commit/PR topological walkthroughs, inline Review Annotations with structured Fix Prompt copy & direct Actor dispatch, Rust AST/syntax highlighting + multi-hop Call Hierarchy, cross-session v2 full-text search, lightweight GitHub Release update notification, and VS Code Marketplace / Open VSX publishing readiness.
+- [**v0.1.1**](docs/releases/v0.1.1.md): Single-file offline interactive HTML tour export, Git Commit/PR topological walkthroughs, inline Review Annotations with structured Fix Prompt copy & direct Actor dispatch, Rust AST/syntax highlighting + multi-hop Call Hierarchy, cross-session v2 full-text search, lightweight GitHub Release update notification, and VS Code Marketplace / Open VSX publishing readiness.
 - [**v0.1.0**](docs/releases/v0.1.0.md): Initial public cross-platform release (macOS Liquid Glass desktop app, Windows NSIS installer, self-contained VS Code Companion `.vsix`, synchronized 3-pane workbench, 4-agent live trace ingestion, time-travel forking, MCP server, and OpenTelemetry `gen_ai.*` export).
 
 ---

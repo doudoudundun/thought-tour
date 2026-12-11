@@ -36,7 +36,7 @@ pnpm build:vscode
 pnpm --filter thought-tour-vscode package:vsix
 ```
 
-Then install `apps/vscode-extension/thought-tour-vscode-0.1.0.vsix` via the VS Code Command Palette (**Extensions: Install from VSIX...**) or `code --install-extension apps/vscode-extension/thought-tour-vscode-0.1.0.vsix`.
+Then install `apps/vscode-extension/thought-tour-vscode-0.1.1.vsix` via the VS Code Command Palette (**Extensions: Install from VSIX...**) or `code --install-extension apps/vscode-extension/thought-tour-vscode-0.1.1.vsix`.
 
 ## Publishing to VS Code Marketplace & Open VSX
 
@@ -44,11 +44,11 @@ After packaging the `.vsix` file above:
 
 - **Visual Studio Marketplace**:
   ```sh
-  npx @vscode/vsce publish --packagePath apps/vscode-extension/thought-tour-vscode-0.1.0.vsix -p "$VSCE_PAT"
+  npx @vscode/vsce publish --packagePath apps/vscode-extension/thought-tour-vscode-0.1.1.vsix -p "$VSCE_PAT"
   ```
 - **Open VSX Registry** (for Cursor / Windsurf / VSCodium / Trae):
   ```sh
-  npx ovsx publish apps/vscode-extension/thought-tour-vscode-0.1.0.vsix -p "$OVSX_PAT"
+  npx ovsx publish apps/vscode-extension/thought-tour-vscode-0.1.1.vsix -p "$OVSX_PAT"
   ```
 
 Note: ensure the `publisher` field in `apps/vscode-extension/package.json` matches your registered publisher namespace before publishing.
