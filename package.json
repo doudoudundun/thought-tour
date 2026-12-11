@@ -1,6 +1,6 @@
 {
   "name": "thought-tour-monorepo",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Local-first workbench for open-CoT reasoning models and coding agents (DSH, Claude Code, Codex, Gemini CLI) with Hub-Damped PPR Graph-RAG, verified narration, time-travel fork, MCP server, OpenTelemetry GenAI export, and VS Code companion.",

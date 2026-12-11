@@ -2,7 +2,7 @@
   "name": "thought-tour-vscode",
   "displayName": "ThoughtTour Companion",
   "description": "Synchronized VS Code companion for ThoughtTour open-CoT architecture & code-reading workbench.",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "publisher": "thought-tour",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -64,6 +64,10 @@
         "title": "ThoughtTour: 问拆解助手这段代码 (Ask Narrator)"
       },
       {
+        "command": "thoughtTour.addReviewAnnotation",
+        "title": "ThoughtTour: 添加行内 Review 批注 (Add Review Annotation)"
+      },
+      {
         "command": "thoughtTour.sendToNarrator",
         "title": "ThoughtTour: 放入右侧拆解对话 (Send to Narrator)",
         "icon": "$(paperclip)"
@@ -112,9 +116,14 @@
           "group": "navigation@50"
         },
         {
+          "command": "thoughtTour.addReviewAnnotation",
+          "when": "editorHasSelection",
+          "group": "navigation@51"
+        },
+        {
           "command": "thoughtTour.sendToNarrator",
           "when": "resourceScheme == file",
-          "group": "navigation@51"
+          "group": "navigation@52"
         }
       ],
       "explorer/context": [

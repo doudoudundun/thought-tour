@@ -10,11 +10,12 @@
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10B981?style=flat-square" alt="MIT License" /></a>
+  <a href="https://github.com/doudoudundun/thought-tour/actions/workflows/ci.yml"><img src="https://github.com/doudoudundun/thought-tour/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/Desktop-Tauri%20v2%20(macOS%20%2F%20Windows)-24C8DB?style=flat-square&logo=tauri&logoColor=white" alt="Tauri v2 Desktop" />
   <img src="https://img.shields.io/badge/VS%20Code-Companion%20VSIX-007ACC?style=flat-square&logo=visualstudiocode&logoColor=white" alt="VS Code Companion" />
   <img src="https://img.shields.io/badge/TypeScript-5.7-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript 5.7" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22.15-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22.15" />
-  <img src="https://img.shields.io/badge/MCP-8%20Tools%20%2F%203%20Resources-111827?style=flat-square" alt="MCP Server" />
+  <img src="https://img.shields.io/badge/MCP-10%20Tools%20%2F%203%20Resources-111827?style=flat-square" alt="MCP Server" />
   <img src="https://img.shields.io/badge/OpenTelemetry-gen__ai.*-4F46E5?style=flat-square" alt="OpenTelemetry GenAI" />
 </p>
 
@@ -57,7 +58,7 @@ All three frontends share the same local-first daemon (`127.0.0.1:4318`) with mu
 
 | Surface | Best For | Highlights |
 | --- | --- | --- |
-| **Desktop App (Tauri v2)** `apps/desktop` | Dedicated, distraction-free walkthroughs & live agent monitoring | Embedded server with zero setup; **macOS native Liquid Glass + floating toolbar islands**; Windows NSIS installer; multi-window project switching. |
+| **Desktop App (Tauri v2)** `apps/desktop` | Dedicated, distraction-free walkthroughs & live agent monitoring | Embedded server with zero setup; **macOS native Liquid Glass + floating toolbar islands**; Windows NSIS installer; native `CmdOrCtrl+O` open repo, multi-monitor window state persistence, drag-and-drop folders or static HTML tours, and native Save As export. |
 | **VS Code Companion** `apps/vscode-extension` | Reviewing & steering agents right beside your editor | Self-contained `.vsix`; split-pane workbench synced with editor **CodeLens bridges**, **Overview Ruler markers**, **native Step Diff**, and send-selection/active-file to narrator. |
 | **Standalone Web App** `apps/web` | Zero-install browser usage or remote dev | React 19 dockable binary-tree split workspace (5 presets + custom presets + 15-step undo). |
 
@@ -81,9 +82,9 @@ All three frontends share the same local-first daemon (`127.0.0.1:4318`) with mu
 
 ## Key Capabilities
 
-### 1. 10-Language Static AST Graph, Call Hierarchy & IDE-Grade Code Reading
-- **Multi-language AST & syntax engine**: **TypeScript, JavaScript, Python, Go, Rust, Kotlin, Java, C, C++, and C#**, supporting nearest `tsconfig`/`jsconfig` aliases, workspace package mappings, `Cargo.toml` / `mod` / `use` resolution, barrel re-export resolution, JVM/Gradle & .NET project structures, and two-tier incremental caching (`mtime + size + sha256`).
-- **Function-Level Call Hierarchy**: cycle-safe multi-hop **Incoming / Outgoing** call trees powered by cross-file `symbolEdges`, launched directly from the symbol outline or any code selection.
+### 1. 14-Language Static AST Graph, Call Hierarchy & IDE-Grade Code Reading
+- **Multi-language AST & syntax engine**: **TypeScript, JavaScript, Python, Go, Rust, Kotlin, Java, C, C++, C#, Swift, Dart, PHP, and Ruby**, supporting nearest `tsconfig`/`jsconfig` aliases, workspace package mappings, `Cargo.toml` / `Package.swift` / `pubspec.yaml` / `composer.json` PSR-4 / Ruby `require_relative`, barrel re-export resolution, JVM/Gradle & .NET structures, and two-tier incremental caching (`mtime + size + sha256`).
+- **Function-Level Call Hierarchy & Graph Polish**: cycle-safe multi-hop **Incoming / Outgoing** call trees powered by cross-file `symbolEdges`; Mist Exploration Graph supports **per-module collapse/expand** (with cross-module edge re-routing) and **standalone vector SVG / 2x Retina PNG export**.
 - **Hub-Damped PPR Context Packing**: IDF-saturated seeding, scale-invariant focus anchors, and inverse-degree damping prevent generic hubs like `types.ts` or `index.ts` from crowding core business logic out of Top-K context.
 - **Responsive Code Viewer & Cross-Session Full-Text Search**: virtualized rendering, GPU spotlight sweep, **`Ctrl+F` / `⌘F` find bar**, **`Ctrl+Click` / `⌘+Click` go-to-definition**, selection occurrence highlighting, Overview Ruler markers, click-to-gloss symbols, bridge bookmarks, **`⌘K` / `Ctrl+K` Global Quick Jump**, and **v2 full-text session search** across files, symbols, pinned notes, and review annotations.
 
@@ -99,14 +100,15 @@ All three frontends share the same local-first daemon (`127.0.0.1:4318`) with mu
 
 ### 4. Git/PR Topological Walkthroughs, Inline Review Write-Back & Offline HTML Export
 - **Git Commit / PR Topological Walkthrough**: turn unstaged, staged, `HEAD`, or custom `base..head` diffs into a step-by-step architectural tour ordered by dependency topology (contracts/config → upstream-first core → entrypoints/UI → tests/docs) with changed-symbol and high-fan-in hub callouts.
-- **Inline Review Annotations → Structured Fix Prompt**: select any lines in Code or Diff view to attach `bug / risk / suggestion / question` annotations; compile all unresolved items in the **Review Queue** into a structured Fix Prompt to copy or dispatch straight back to the active Actor / ACP Agent.
+- **Inline Review Annotations → Structured Fix Prompt**: select lines in Web CodeViewer or VS Code editor context menu to attach `bug / risk / suggestion / question` annotations — surfaced as gutter flags, Overview Ruler markers, VS Code CodeLenses, and `⌘K` Quick Jump items; compile all unresolved items in the **Review Queue** into a structured Fix Prompt to copy or dispatch straight back to the active Actor / ACP Agent.
 - **Unified Diff & Command Verification**: inline/split diff rendering, automatic bash `git diff` backfill, Session Net Diff overview, and build/test/typecheck command verification pinned to the timeline.
-- **Markdown & Single-File Offline Interactive HTML Export**: export either a rich `.md` report or a self-contained, zero-dependency, XSS-safe interactive `.html` walkthrough complete with Fog-of-War SVG graph, code/diff viewer, narrator cards, pinned notes, review annotations, dark/light toggle, and keyboard shortcuts.
+- **Single-File Offline Interactive HTML Export & Live Dynamic Round-Trip**: export a self-contained, zero-dependency, XSS-safe interactive `.html` walkthrough complete with Fog-of-War SVG graph, code/diff viewer, narrator cards, pinned notes, and review annotations — AND **re-import any exported `.html` back into a live dynamic session** (via drag-and-drop, "Import Static HTML", or `thought-tour import <file.html>`), hydrating local files, Call Hierarchy, Blast Radius, live Narrator Chat, and Review write-back (with line-aligned snapshot fallback even when the repo isn't cloned locally).
+- **One-Step CLI Workflows**: `thought-tour diff [main..HEAD]` launches straight into a PR topological walkthrough; headless `thought-tour export --diff main..HEAD -o review.html` builds an offline HTML review bundle for CI or PR comments without starting a browser; `thought-tour import review.html` restores any static HTML into a live session.
 
 ### 5. Time-Travel Fork, Hash-Invalidated Repo Memory & Open Protocols
 - **Fork from Step #K**: freeze `[0 .. K-1]` evidence and narrations, steer with custom instructions or a different model/reasoning effort, and compare both runs quantitatively.
 - **Self-invalidating cross-session memory**: persisted in `.thought-tour/repo-memory.json` and checked against file **SHA-256** and live **AST symbols** on every recall — stale facts are immediately invalidated when code changes.
-- **Zero-dependency `stdio` MCP Server**: exposes **8 tools** and **3 resources** so Claude Code, Codex, or other MCP clients can reuse ThoughtTour's graph context packing, impact analysis, and verified repo memory.
+- **Zero-dependency `stdio` MCP Server**: exposes **10 tools** (including multi-hop `get_call_hierarchy` and topological `plan_git_walkthrough`) and **3 resources** so Claude Code, Codex, or other MCP clients can reuse ThoughtTour's graph context packing, call hierarchy, Git review planning, and verified repo memory.
 - **OpenTelemetry GenAI & FinOps**: OTLP/JSON export following `gen_ai.*` semantic conventions with per-session USD cost and KV-cache savings tracking.
 
 ---
@@ -132,6 +134,15 @@ pnpm build
 ```bash
 # Open any local repository in ThoughtTour
 node apps/server/dist/cli.js open /path/to/your/repo
+
+# Launch straight into a topological Git/PR walkthrough
+node apps/server/dist/cli.js diff main..HEAD /path/to/your/repo
+
+# Headless CLI export (no browser / CI-ready)
+node apps/server/dist/cli.js export --diff main..HEAD --repo /path/to/your/repo -o review.html
+
+# Restore a shared static HTML walkthrough back into a live dynamic session
+node apps/server/dist/cli.js import review.html /path/to/your/repo
 
 # Or run server + web in hot-reload dev mode
 pnpm dev
@@ -188,7 +199,7 @@ flowchart TB
 
   subgraph L3["Layer 3 · Local Daemon & Protocols"]
     SRV["apps/server (Multi-Window HTTP/WS · Locks · Scheduler · SecretVault)"]
-    MCP["packages/mcp-server (8 Tools / 3 Resources stdio MCP)"]
+    MCP["packages/mcp-server (10 Tools / 3 Resources stdio MCP)"]
     EVAL["packages/eval (10 Eval Suites + Pareto Matrix)"]
   end
 
@@ -237,8 +248,8 @@ Built-in `@thought-tour/eval` runs **10 deterministic & local E2E benchmark suit
 | Suite | Measured Baseline |
 | --- | --- |
 | **KV-Cache Prefix Stability** | 28-turn stability **`40.7% → 92.6%`**, only `2` discrete epoch rollovers, **`100.0%`** entity retention |
-| **Hub-Damped PPR Graph-RAG** | Recall@5 jumps from Literal **`29.2%`** / Naive PPR **`45.8%`** to **`72.9%`** (`<= 2000` tok), MRR **`0.938`** |
-| **Incremental AST Graph Cache** | 124-file cold vs. warm scan **`151ms → 10ms (15.1x)`**, `100%` graph equivalence |
+| **Hub-Damped PPR Graph-RAG** | Recall@5 jumps from Literal **`29.2%`** / Naive PPR **`32.3%`** to **`68.8%`** (Recall@8 **`81.3%`**) (`<= 2000` tok), MRR **`0.938`** |
+| **Incremental AST Graph Cache** | 245-file cold vs. warm scan **`998ms → 147ms (6.79x)`**, `0` reparsed, `100%` graph equivalence |
 | **AST Verifier & 1-Shot Repair** | 20-case labeled set **F1 `1.000`** (`0.0%` false positives); single-shot repair grounding **`0.389 → 1.000`** |
 | **4-Agent Trace Fidelity & Diagnostics** | **`100.0%`** step/file attribution across DSH / Claude Code / Codex / Gemini CLI; 4 anti-patterns **F1 `1.000`** |
 | **Time-Travel Fork & Memory Invalidation** | Fork at step 4 improves health score **`80 → 90`**; **`0.0%`** stale memory leakage after edits/deletions |
@@ -256,6 +267,7 @@ Built-in `@thought-tour/eval` runs **10 deterministic & local E2E benchmark suit
 
 ## Release Notes
 
+- [**v0.2.0**](docs/releases/v0.2.0.md): Lossless static HTML-to-live dynamic session round-trip, one-step CLI (`diff` / headless `export` / `import`), end-to-end 3-surface Review Annotations (Web gutter/ruler + `⌘K` + VS Code CodeLens/context menu), Tauri v2 desktop polish (native open-repo, window state persistence, drag-and-drop, native Save As), Exploration Graph module folding & SVG/PNG export, 14 languages (adding Swift, Dart, PHP, Ruby), 10 MCP tools, and GitHub CI + optional Marketplace/Open VSX publish jobs.
 - [**v0.1.1**](docs/releases/v0.1.1.md): Single-file offline interactive HTML tour export, Git Commit/PR topological walkthroughs, inline Review Annotations with structured Fix Prompt copy & direct Actor dispatch, Rust AST/syntax highlighting + multi-hop Call Hierarchy, cross-session v2 full-text search, lightweight GitHub Release update notification, and VS Code Marketplace / Open VSX publishing readiness.
 - [**v0.1.0**](docs/releases/v0.1.0.md): Initial public cross-platform release (macOS Liquid Glass desktop app, Windows NSIS installer, self-contained VS Code Companion `.vsix`, synchronized 3-pane workbench, 4-agent live trace ingestion, time-travel forking, MCP server, and OpenTelemetry `gen_ai.*` export).
 

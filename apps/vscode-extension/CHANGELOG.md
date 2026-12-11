@@ -2,6 +2,13 @@
 
 All notable changes to the **ThoughtTour Companion** VS Code extension will be documented in this file.
 
+## [0.2.0] - 2026-12-11
+
+### Added
+- Live `session.reviews` sync with unresolved Review Annotation CodeLenses directly in VS Code editors.
+- Editor context-menu command **ThoughtTour: 添加行内 Review 批注** (`thoughtTour.addReviewAnnotation`) to create `bug / risk / suggestion / question` annotations from any selection.
+- Bundled server & web upgrades: lossless static HTML-to-live dynamic session round-trip import (`POST /api/session/import-html`, drag-and-drop & drawer upload), one-step CLI `diff` / headless `export` / `import`, Exploration Graph per-module collapse/expand & standalone SVG/PNG export, and 14-language AST/Call Hierarchy support (adding Swift, Dart, PHP, and Ruby).
+
 ## [0.1.1] - 2026-12-11
 
 ### Added

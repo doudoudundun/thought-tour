@@ -47,7 +47,7 @@ export function resolveCurrentAppVersion(): string {
   } catch {
     // ignore
   }
-  return "0.1.1";
+  return "0.2.0";
 }
 
 export async function checkLatestRelease(options: {
