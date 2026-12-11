@@ -125,8 +125,17 @@ describe("CLI options & one-step diff / headless export / dynamic HTML import wo
       prRef: "#99"
     });
 
+    expect(parseCli(["pr-review", "#42", "--dry-run", "--json"], {})).toMatchObject({
+      command: "pr-review",
+      prRef: "#42",
+      dryRun: true,
+      jsonOutput: true,
+      browser: false
+    });
+
     expect(() => parseCli(["diff", "--ref", "--exec=evil"], {})).toThrow();
     expect(() => parseCli(["pr", "--flag"], {})).toThrow();
+    expect(() => parseCli(["pr-review", "not-a-pr"], {})).toThrow();
     expect(() => parseCli(["export", "--pr", "not-a-pr"], {})).toThrow();
     expect(() => parseCli(["export", "--session", "latest", "--diff", "HEAD~1..HEAD"], {})).toThrow();
     expect(() => parseCli(["export", "--onboard", "--pr", "12"], {})).toThrow();

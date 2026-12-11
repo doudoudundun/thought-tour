@@ -179,6 +179,9 @@ describe("interactive-html export and dynamic round-trip parse", () => {
     expect(html).toContain("回导动态版");
     expect(html).toContain("保存带批注 HTML");
     expect(html).toContain("tt-rev-modal");
+    expect(html).toContain("tt-qk-modal");
+    expect(html).toContain("tt-qk-btn");
+    expect(html).toContain("openQuickJump");
     expect(html).toContain("tt-view-tabs");
     expect(html).toContain("highlightLine");
     expect(html).toContain("buildOfflinePrMarkdown");

@@ -9,12 +9,13 @@ export const USAGE = [
   "  thought-tour [open] [repoPath] [--port 4318] [--home <dir>] [--dev] [--no-browser] [--no-scan]",
   "  thought-tour diff [ref] [repoPath] [--scope worktree|staged|unstaged|head|ref] [--ref <ref>] [--title <text>] [--max-steps <n>] [--port 4318] [--no-browser]",
   "  thought-tour pr <num|url> [repoPath] [--title <text>] [--max-steps <n>] [--port 4318] [--no-browser]",
+  "  thought-tour pr-review <num|url> [--session <id|latest>] [--repo <dir>] [--dry-run] [--json]",
   "  thought-tour onboard [repoPath] [--title <text>] [--max-steps <n>] [--port 4318] [--no-browser]",
   "  thought-tour export [--diff [ref] | --pr <num|url> | --onboard | --session <id|latest>] [--scope worktree|staged|unstaged|head|ref] [--repo <dir>] [-o <file.html>] [--theme dark|light] [--title <text>] [--max-steps <n>] [--narrate] [--json]",
   "  thought-tour import <tour.html> [repoPath] [--repo <dir>] [--port 4318] [--home <dir>] [--no-browser]"
 ].join("\n");
 
-export type CliCommand = "open" | "diff" | "export" | "import" | "onboard" | "pr";
+export type CliCommand = "open" | "diff" | "export" | "import" | "onboard" | "pr" | "pr-review";
 
 const VALID_DIFF_SCOPES = new Set<WorkspaceGitDiffScope>(["worktree", "staged", "unstaged", "head", "ref"]);
 
@@ -39,6 +40,7 @@ export interface CliOptions {
   title?: string;
   maxSteps?: number;
   narrate?: boolean;
+  dryRun?: boolean;
   jsonOutput?: boolean;
 }
 
@@ -84,7 +86,8 @@ export function parseCli(args: string[], env: NodeJS.ProcessEnv = process.env): 
     args[0] === "export" ||
     args[0] === "import" ||
     args[0] === "onboard" ||
-    args[0] === "pr"
+    args[0] === "pr" ||
+    args[0] === "pr-review"
   ) {
     command = args[0];
     rest = args.slice(1);
@@ -94,7 +97,7 @@ export function parseCli(args: string[], env: NodeJS.ProcessEnv = process.env): 
   let explicitPort: number | undefined;
   let explicitHome: string | undefined;
   let devFlag = false;
-  let browser = command !== "export";
+  let browser = command !== "export" && command !== "pr-review";
   let noScan = false;
   let webDist: string | undefined;
   let skillsDir: string | undefined;
@@ -110,6 +113,7 @@ export function parseCli(args: string[], env: NodeJS.ProcessEnv = process.env): 
   let title: string | undefined;
   let maxSteps: number | undefined;
   let narrate = false;
+  let dryRun = false;
   let jsonOutput = false;
 
   const positionals: string[] = [];
@@ -120,6 +124,7 @@ export function parseCli(args: string[], env: NodeJS.ProcessEnv = process.env): 
     else if (arg === "--no-scan") noScan = true;
     else if (arg === "--dev") devFlag = true;
     else if (arg === "--json") jsonOutput = true;
+    else if (arg === "--dry-run") dryRun = true;
     else if (arg === "--narrate" || arg === "--llm") narrate = true;
     else if (arg === "--onboard") onboard = true;
     else if (arg === "--pr" || arg.startsWith("--pr=")) {
@@ -283,7 +288,7 @@ export function parseCli(args: string[], env: NodeJS.ProcessEnv = process.env): 
     }
     if (positionals[0]) repoPath = positionals[0];
     onboard = true;
-  } else if (command === "pr") {
+  } else if (command === "pr" || command === "pr-review") {
     if (prRef) {
       if (positionals.length > 1 || (positionals.length === 1 && repoPath)) {
         throw new Error("Unexpected argument");
@@ -360,6 +365,7 @@ export function parseCli(args: string[], env: NodeJS.ProcessEnv = process.env): 
     ...(title ? { title } : {}),
     ...(maxSteps !== undefined ? { maxSteps } : {}),
     ...(narrate ? { narrate } : {}),
+    ...(dryRun ? { dryRun } : {}),
     ...(jsonOutput ? { jsonOutput } : {})
   };
 }

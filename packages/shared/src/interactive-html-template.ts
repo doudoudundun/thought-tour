@@ -192,6 +192,12 @@ button:disabled { opacity: 0.42; cursor: not-allowed; }
 .reimport-backdrop.open { display: flex; }
 .reimport-dialog { width: min(540px, 95vw); background: var(--bg-elev); border: 1px solid var(--border-strong); border-radius: 14px; padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; box-shadow: 0 24px 60px rgba(0,0,0,0.5); }
 .reimport-cmd { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-inset); font-family: var(--mono); font-size: 12px; overflow-x: auto; }
+.qk-list { max-height: 360px; overflow: auto; display: flex; flex-direction: column; gap: 4px; }
+.qk-item { width: 100%; text-align: left; justify-content: space-between; padding: 8px 10px; border-radius: 8px; border: 1px solid transparent; background: var(--bg-inset); }
+.qk-item:hover, .qk-item.is-selected { border-color: var(--accent-border); background: var(--accent-soft); }
+.qk-item-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.qk-item-title { font-weight: 600; font-size: 12.5px; color: var(--text-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qk-item-sub { font-family: var(--mono); font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 `;
 
 const OFFLINE_SCRIPT = String.raw`
@@ -928,8 +934,105 @@ const OFFLINE_SCRIPT = String.raw`
     }, 2800);
   };
   $("tt-search").oninput = (e) => { filter = e.target.value || ""; renderSidebar(); };
+
+  // Global Cmd+K / Ctrl+K Quick Jump Palette across steps, files, phases, and review annotations
+  const qkModal = $("tt-qk-modal");
+  const qkInput = $("tt-qk-input");
+  const qkList = $("tt-qk-list");
+  let qkItems = [];
+  let qkSel = 0;
+
+  function buildQuickJumpCatalog() {
+    const out = [];
+    steps.forEach((s, idx) => {
+      out.push({
+        kind: "步骤 #" + (idx + 1),
+        title: s.title,
+        sub: s.primaryFile || s.toolSummary || "",
+        hay: [s.title, s.primaryFile, s.why, s.whatFound, s.transitionLabel].filter(Boolean).join(" ").toLowerCase(),
+        run: () => { showOverview = false; select(idx); }
+      });
+    });
+    if (data.dossier && Array.isArray(data.dossier.phases)) {
+      data.dossier.phases.forEach((p) => {
+        out.push({
+          kind: "阶段",
+          title: p.title,
+          sub: "#" + (p.startStep + 1) + "–#" + (p.endStep + 1) + " · " + (p.summary || ""),
+          hay: [p.title, p.summary].filter(Boolean).join(" ").toLowerCase(),
+          run: () => { showOverview = false; select(p.startStep || 0); }
+        });
+      });
+    }
+    (data.reviewAnnotations || []).forEach((a) => {
+      out.push({
+        kind: a.resolved ? "已解决批注" : (KIND_LABELS[a.kind] || "批注"),
+        title: a.comment,
+        sub: a.file + ":L" + a.startLine + (a.author ? " · @" + a.author.replace(/^@/, "") : ""),
+        hay: [a.file, a.comment, a.author, a.kind].filter(Boolean).join(" ").toLowerCase(),
+        run: () => {
+          const idx = fileToStep.has(a.file) ? fileToStep.get(a.file) : active;
+          showOverview = false;
+          select(idx);
+          setTimeout(() => jumpToCodeLine(a.startLine), 40);
+        }
+      });
+    });
+    return out;
+  }
+
+  function renderQuickJump() {
+    const q = (qkInput.value || "").trim().toLowerCase();
+    const all = buildQuickJumpCatalog();
+    qkItems = (q ? all.filter((it) => it.hay.includes(q)) : all).slice(0, 40);
+    if (qkSel >= qkItems.length) qkSel = Math.max(0, qkItems.length - 1);
+    if (!qkItems.length) {
+      qkList.innerHTML = '<div style="padding:14px;text-align:center;color:var(--muted);">无匹配结果</div>';
+      return;
+    }
+    qkList.innerHTML = qkItems.map((it, i) =>
+      '<button type="button" class="qk-item' + (i === qkSel ? ' is-selected' : '') + '" data-qk-idx="' + i + '">' +
+      '<div class="qk-item-main"><div class="qk-item-title">' + esc(it.title) + '</div><div class="qk-item-sub">' + esc(it.sub) + '</div></div>' +
+      '<span class="badge">' + esc(it.kind) + '</span></button>'
+    ).join("");
+    qkList.querySelectorAll("[data-qk-idx]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.getAttribute("data-qk-idx"));
+        const target = qkItems[idx];
+        qkModal.classList.remove("open");
+        if (target) target.run();
+      });
+    });
+  }
+
+  function openQuickJump() {
+    qkSel = 0;
+    qkInput.value = "";
+    qkModal.classList.add("open");
+    renderQuickJump();
+    qkInput.focus();
+  }
+
+  $("tt-qk-btn").onclick = openQuickJump;
+  $("tt-qk-close").onclick = () => { qkModal.classList.remove("open"); };
+  qkModal.onclick = (e) => { if (e.target === qkModal) qkModal.classList.remove("open"); };
+  qkInput.oninput = () => { qkSel = 0; renderQuickJump(); };
+  qkInput.onkeydown = (e) => {
+    if (e.key === "ArrowDown") { e.preventDefault(); if (qkItems.length) { qkSel = (qkSel + 1) % qkItems.length; renderQuickJump(); } }
+    else if (e.key === "ArrowUp") { e.preventDefault(); if (qkItems.length) { qkSel = (qkSel - 1 + qkItems.length) % qkItems.length; renderQuickJump(); } }
+    else if (e.key === "Enter") { e.preventDefault(); const target = qkItems[qkSel]; qkModal.classList.remove("open"); if (target) target.run(); }
+    else if (e.key === "Escape") { e.preventDefault(); qkModal.classList.remove("open"); }
+  };
+
   window.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if (qkModal.classList.contains("open")) qkModal.classList.remove("open");
+      else openQuickJump();
+      return;
+    }
     if (e.key === "Escape") {
+      if (qkModal.classList.contains("open")) { qkModal.classList.remove("open"); return; }
       if (revModal.classList.contains("open")) { revModal.classList.remove("open"); return; }
       if (modal.classList.contains("open")) { modal.classList.remove("open"); return; }
     }
@@ -971,6 +1074,7 @@ export function renderInteractiveTourHtmlDocument(params: InteractiveHtmlTemplat
     <span class="badge" id="tt-counter">0 / 0</span>
     <button id="tt-next" class="primary" title="下一步 (→)">下一步 →</button>
     <button id="tt-play" title="自动播放 (Space)">▶ 播放</button>
+    <button id="tt-qk-btn" title="全局快跳步骤/文件/批注 (⌘K / Ctrl+K)">⌘K 快跳</button>
     <button id="tt-overview">概览 / 批注</button>
     <button id="tt-save-html" title="将新增/修改的离线 Review 批注写入单文件 HTML 并下载，发回 ThoughtTour 即可自动合并修复">💾 保存带批注 HTML</button>
     <button id="tt-reimport" title="将此离线静态 HTML 回导到 ThoughtTour 动态工作台">⇄ 回导动态版</button>
@@ -1017,9 +1121,19 @@ export function renderInteractiveTourHtmlDocument(params: InteractiveHtmlTemplat
   </section>
 </main>
 <footer class="footer">
-  <span>快捷键：<code>←</code> / <code>→</code> 切步 · <code>Space</code> 播放 · 点击行号加批注 · 点击精讲中的 <code>L行号</code> 可直达定位</span>
+  <span>快捷键：<code>⌘K</code> 全局快跳 · <code>←</code> / <code>→</code> 切步 · <code>Space</code> 播放 · 点击行号加批注 · 点击精讲中的 <code>L行号</code> 可直达定位</span>
   <span>Built with <a href="https://github.com/doudoudundun/thought-tour" target="_blank" rel="noopener noreferrer">ThoughtTour</a></span>
 </footer>
+<div class="reimport-backdrop" id="tt-qk-modal" role="dialog" aria-modal="true" aria-label="全局快跳 (⌘K)">
+  <div class="reimport-dialog" style="width:min(580px,95vw);">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+      <strong style="font-size:14.5px;">⌘K 全局快跳（步骤 · 阶段 · 文件 · 批注）</strong>
+      <button id="tt-qk-close" type="button" class="small">Esc</button>
+    </div>
+    <input class="search" id="tt-qk-input" type="search" placeholder="输入文件名、函数名、阶段或批注关键词…" />
+    <div class="qk-list" id="tt-qk-list"></div>
+  </div>
+</div>
 <div class="reimport-backdrop" id="tt-reimport-modal" role="dialog" aria-modal="true" aria-label="回导到 ThoughtTour 动态工作台">
   <div class="reimport-dialog">
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">

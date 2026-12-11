@@ -15,7 +15,11 @@ import { readRepositoryText } from "@thought-tour/trace-ingest";
 import type { CliOptions } from "./cli-options.js";
 import { buildGitWalkthroughPlan } from "./git-walkthrough.js";
 import { buildRepoOnboardingPlan } from "./onboarding-tour.js";
-import { resolvePrDiffAndMetadata } from "./pr-walkthrough.js";
+import {
+  resolvePrDiffAndMetadata,
+  submitGitHubPendingReview,
+  type SubmitGitHubPendingReviewResult
+} from "./pr-walkthrough.js";
 import { SecretVault } from "./secrets.js";
 import type { ThoughtTourServer } from "./server.js";
 import { SessionHistory } from "./session-history.js";
@@ -499,4 +503,38 @@ export async function prepareCliStartupSession(
   }
 
   return null;
+}
+
+/**
+ * Headlessly creates a GitHub Pull Request PENDING draft review from a saved ThoughtTour session's
+ * unresolved inline review annotations.
+ */
+export async function runHeadlessPrReview(options: CliOptions): Promise<SubmitGitHubPendingReviewResult> {
+  if (!options.prRef) {
+    throw new Error("缺少 GitHub PR 编号或链接。");
+  }
+  const vault = await loadSecretVault(options.configPath);
+  const history = new SessionHistory(resolveSessionsDir(options.configPath));
+  let targetId = options.sessionId ?? "latest";
+  if (targetId === "latest") {
+    const list = await history.list();
+    if (!list.length) throw new Error("未找到任何已保存的 ThoughtTour 会话。");
+    targetId = list[0].id;
+  }
+  const loaded = await history.load(targetId);
+  if (!loaded) {
+    throw new Error(`未找到 ID 为 "${targetId}" 的历史会话。`);
+  }
+  const session = vault.safe(loaded);
+  const repoRoot = options.repoRoot ?? session.repoRoot ?? resolve(".");
+  return submitGitHubPendingReview(
+    repoRoot,
+    options.prRef,
+    session.reviewAnnotations ?? [],
+    vault.redact,
+    {
+      sessionTitle: session.title,
+      dryRun: Boolean(options.dryRun)
+    }
+  );
 }

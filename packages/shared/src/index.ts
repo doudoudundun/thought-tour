@@ -8,4 +8,5 @@ export * from "./command-verification.js";
 export * from "./reading-order.js";
 export * from "./call-hierarchy.js";
 export * from "./git-topology.js";
+export * from "./review-reconcile.js";
 export * from "./interactive-html.js";

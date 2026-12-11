@@ -1,8 +1,11 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import {
   hasSecretPathSegment,
   parseUnifiedDiff,
+  type ReviewAnnotation,
+  type ReviewAnnotationKind,
+  type StepFileEditDiff,
   type WorkspaceGitDiffResponse
 } from "@thought-tour/shared";
 import type { GitWalkthroughPlan } from "./git-walkthrough.js";
@@ -211,4 +214,241 @@ export function formatPrWalkthroughComment(
   }
   lines.push("_Generated headlessly by [ThoughtTour](https://github.com/doudoudundun/thought-tour)_");
   return lines.join("\n");
+}
+
+export interface GitHubPendingReviewComment {
+  path: string;
+  line: number;
+  side: "RIGHT";
+  start_line?: number;
+  start_side?: "RIGHT";
+  body: string;
+}
+
+export interface GitHubPendingReviewPayload {
+  body: string;
+  comments: GitHubPendingReviewComment[];
+  inlineCount: number;
+  summaryCount: number;
+  totalCount: number;
+}
+
+export interface SubmitGitHubPendingReviewResult {
+  dryRun: boolean;
+  pr: PrMetadata;
+  repoFullName?: string;
+  reviewId?: number;
+  reviewUrl?: string;
+  payload: GitHubPendingReviewPayload;
+}
+
+const REVIEW_KIND_LABEL_ZH: Record<ReviewAnnotationKind, string> = {
+  bug: "🔴 缺陷 Bug",
+  risk: "🟠 风险 Risk",
+  suggestion: "💡 建议 Suggestion",
+  question: "❓ 疑问 Question"
+};
+
+function normFile(file: string): string {
+  return file.trim().replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+}
+
+/**
+ * Maps unresolved review annotations onto GitHub Pull Request Pending Review inline comments
+ * when their target lines fall inside a PR diff hunk, rolling any off-hunk annotations into the
+ * review body so zero review items are ever lost.
+ */
+export function buildGitHubPendingReviewPayload(
+  annotations: readonly ReviewAnnotation[],
+  diffFiles: readonly StepFileEditDiff[],
+  options: { sessionTitle?: string; redact?: (text: string) => string } = {}
+): GitHubPendingReviewPayload {
+  const redact = options.redact ?? ((t: string) => t);
+  const open = annotations.filter((a) => !a.resolved && a.file && !hasSecretPathSegment(a.file));
+  const diffByFile = new Map<string, StepFileEditDiff>();
+  for (const f of diffFiles) {
+    diffByFile.set(normFile(f.filePath), f);
+  }
+
+  const comments: GitHubPendingReviewComment[] = [];
+  const summaryOnly: ReviewAnnotation[] = [];
+
+  for (const ann of open) {
+    const filePath = normFile(ann.file);
+    const startLine = Math.max(1, ann.startLine);
+    const endLine = Math.max(startLine, ann.endLine);
+    const diff = diffByFile.get(filePath);
+    const label = REVIEW_KIND_LABEL_ZH[ann.kind] ?? ann.kind;
+    const authorSuffix = ann.author ? ` · _@${ann.author.replace(/^@/, "")}_` : "";
+    const commentText = redact(ann.comment.trim());
+
+    let matchedHunk: StepFileEditDiff["hunks"][number] | undefined;
+    if (diff && diff.changeKind !== "delete") {
+      matchedHunk = diff.hunks.find((h) =>
+        h.lines.some((l) => l.kind !== "del" && l.newLine === endLine)
+      );
+    }
+
+    if (matchedHunk) {
+      const startInSameHunk =
+        startLine < endLine &&
+        matchedHunk.lines.some((l) => l.kind !== "del" && l.newLine === startLine);
+      comments.push({
+        path: filePath,
+        line: endLine,
+        side: "RIGHT",
+        ...(startInSameHunk ? { start_line: startLine, start_side: "RIGHT" as const } : {}),
+        body: `**[${label}]**${authorSuffix}\n\n${commentText}`
+      });
+    } else {
+      summaryOnly.push(ann);
+    }
+  }
+
+  const bodyLines: string[] = [
+    `## 🧭 ThoughtTour PR 审查草稿${options.sessionTitle ? ` · ${redact(options.sessionTitle)}` : ""}`,
+    "",
+    `共整理 **${open.length}** 条未解决审查意见（其中 **${comments.length}** 条已精准挂载到 PR Diff 行内，**${summaryOnly.length}** 条汇总于下方）。`
+  ];
+
+  if (summaryOnly.length) {
+    bodyLines.push("", "### 补充审查意见（不在本次 Diff 上下文行内）");
+    for (const ann of summaryOnly) {
+      const range = ann.endLine > ann.startLine ? `L${ann.startLine}-L${ann.endLine}` : `L${ann.startLine}`;
+      const label = REVIEW_KIND_LABEL_ZH[ann.kind] ?? ann.kind;
+      const authorSuffix = ann.author ? ` · _@${ann.author.replace(/^@/, "")}_` : "";
+      bodyLines.push(`- **[${label}]** \`${normFile(ann.file)}:${range}\`${authorSuffix}：${redact(ann.comment.trim())}`);
+    }
+  }
+
+  bodyLines.push("", "_Draft created by [ThoughtTour](https://github.com/doudoudundun/thought-tour) — 请在 GitHub 页面复核后点击 Submit Review 发布。_");
+
+  return {
+    body: bodyLines.join("\n"),
+    comments,
+    inlineCount: comments.length,
+    summaryCount: summaryOnly.length,
+    totalCount: open.length
+  };
+}
+
+export type ExecStdinFn = (
+  file: string,
+  args: string[],
+  stdinText: string,
+  options: { cwd: string; timeout: number }
+) => Promise<{ stdout: string; stderr: string }>;
+
+const defaultExecWithStdin: ExecStdinFn = (file, args, stdinText, options) =>
+  new Promise((resolve, reject) => {
+    const child = spawn(file, args, {
+      cwd: options.cwd,
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`Command timed out: ${file}`));
+    }, options.timeout);
+    child.stdout.on("data", (chunk) => { stdout += String(chunk); });
+    child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve({ stdout, stderr });
+      else reject(new Error(stderr.trim() || `${file} exited with code ${code}`));
+    });
+    child.stdin.end(stdinText, "utf8");
+  });
+
+/**
+ * Creates a GitHub Pull Request **PENDING** draft review (never auto-submits public comments)
+ * via `gh api repos/{owner}/{repo}/pulls/{num}/reviews` using inline hunk comments + fallback summary.
+ */
+export async function submitGitHubPendingReview(
+  repoRoot: string,
+  prInput: string,
+  annotations: readonly ReviewAnnotation[],
+  redact: (text: string) => string,
+  options: {
+    sessionTitle?: string;
+    dryRun?: boolean;
+    execFn?: ExecCommandFn;
+    execStdinFn?: ExecStdinFn;
+  } = {}
+): Promise<SubmitGitHubPendingReviewResult> {
+  const execFn = options.execFn ?? defaultExec;
+  const execStdinFn = options.execStdinFn ?? defaultExecWithStdin;
+  const parsed = parsePrIdentifier(prInput);
+  if (!parsed) {
+    throw new Error(`无效的 GitHub PR 编号或链接："${prInput}"`);
+  }
+
+  const { diffResp, pr } = await resolvePrDiffAndMetadata(repoRoot, prInput, redact, execFn);
+  const payload = buildGitHubPendingReviewPayload(annotations, diffResp.diff?.files ?? [], {
+    sessionTitle: options.sessionTitle,
+    redact
+  });
+  if (payload.totalCount === 0) {
+    throw new Error("当前没有未解决的 Review 批注可推送到 GitHub PR。");
+  }
+
+  let repoFullName = parsed.repo;
+  if (!repoFullName && pr.url) {
+    const m = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\//i.exec(pr.url);
+    if (m) repoFullName = m[1];
+  }
+  if (!repoFullName) {
+    const repoView = await execFn("gh", ["repo", "view", "--json", "nameWithOwner"], {
+      cwd: repoRoot,
+      maxBuffer: 256 * 1024,
+      timeout: 10_000
+    });
+    const parsedRepo = JSON.parse(repoView.stdout) as { nameWithOwner?: string };
+    repoFullName = parsedRepo.nameWithOwner?.trim();
+  }
+  if (!repoFullName || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repoFullName)) {
+    throw new Error("无法解析目标 GitHub 仓库（owner/repo），请直接传入完整的 GitHub PR 链接。");
+  }
+
+  if (options.dryRun) {
+    return {
+      dryRun: true,
+      pr,
+      repoFullName,
+      payload
+    };
+  }
+
+  // Omitting `event` makes GitHub create a PENDING draft review for human verification before submission.
+  const apiBody = JSON.stringify({
+    body: payload.body,
+    ...(payload.comments.length ? { comments: payload.comments } : {})
+  });
+  const apiRes = await execStdinFn(
+    "gh",
+    [
+      "api",
+      `repos/${repoFullName}/pulls/${pr.number}/reviews`,
+      "--method",
+      "POST",
+      "--input",
+      "-"
+    ],
+    apiBody,
+    { cwd: repoRoot, timeout: 25_000 }
+  );
+  const created = JSON.parse(apiRes.stdout || "{}") as { id?: number; html_url?: string };
+  return {
+    dryRun: false,
+    pr,
+    repoFullName,
+    ...(typeof created.id === "number" ? { reviewId: created.id } : {}),
+    ...(created.html_url ? { reviewUrl: created.html_url } : pr.url ? { reviewUrl: pr.url } : {}),
+    payload
+  };
 }

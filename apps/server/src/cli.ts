@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
-import { prepareCliStartupSession, runHeadlessExport } from "./cli-commands.js";
+import { prepareCliStartupSession, runHeadlessExport, runHeadlessPrReview } from "./cli-commands.js";
 import { parseCli, USAGE, type CliOptions } from "./cli-options.js";
 import { startServer } from "./server.js";
 
@@ -36,6 +36,22 @@ async function main(): Promise<void> {
     } else {
       const kb = (exported.bytes / 1024).toFixed(1);
       console.log(`Exported ThoughtTour interactive HTML -> ${exported.outputPath} (${exported.stepCount} steps, ${kb} KB)`);
+    }
+    return;
+  }
+
+  if (options.command === "pr-review") {
+    const res = await runHeadlessPrReview(options);
+    if (options.jsonOutput) {
+      console.log(JSON.stringify(res, null, 2));
+    } else if (res.dryRun) {
+      console.log(
+        `[Dry Run] PR #${res.pr.number}: ${res.payload.inlineCount} inline comments + ${res.payload.summaryCount} summary items ready.`
+      );
+    } else {
+      console.log(
+        `Created GitHub PENDING review on PR #${res.pr.number} (${res.payload.inlineCount} inline + ${res.payload.summaryCount} summary): ${res.reviewUrl || ""}`
+      );
     }
     return;
   }
