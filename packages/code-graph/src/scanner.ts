@@ -73,8 +73,8 @@ const BINARY_EXTENSIONS = new Set([
 ]);
 const SCANNER_SKIPPED_EXTENSIONS = new Set([".svg", ".map", ".lock"]);
 const MANIFEST =
-  /(?:^|\/)(?:package\.json|go\.mod|Cargo\.toml|[tj]sconfig[^/]*\.json|settings\.gradle(?:\.kts)?|build\.gradle(?:\.kts)?|CMakeLists\.txt|Android\.mk|Application\.mk|[^/]+\.csproj|[^/]+\.sln)$/i;
-const GRAPH_CONFIG = /^(?:settings\.gradle.*|build\.gradle.*|Cargo\.toml|pyproject\.toml)$/i;
+  /(?:^|\/)(?:package\.json|go\.mod|Cargo\.toml|Package\.swift|pubspec\.yaml|composer\.json|Gemfile|[tj]sconfig[^/]*\.json|settings\.gradle(?:\.kts)?|build\.gradle(?:\.kts)?|CMakeLists\.txt|Android\.mk|Application\.mk|[^/]+\.csproj|[^/]+\.sln)$/i;
+const GRAPH_CONFIG = /^(?:settings\.gradle.*|build\.gradle.*|Cargo\.toml|pyproject\.toml|Package\.swift|pubspec\.yaml|composer\.json|Gemfile)$/i;
 const GRADLE_MANIFEST_RE = /(?:^|\/)(?:settings|build)\.gradle(?:\.kts)?$/i;
 const AUXILIARY_PATH_RE =
   /(?:^|\/)(?:docs?|scripts?|tools?|figma|samples|examples|demos|benchmarks|fixtures|testdata|__fixtures__|migrations?)(?:\/|$)/i;
@@ -157,6 +157,17 @@ export function detectLanguage(relPath: string): LanguageKind {
       return "cpp";
     case ".cs":
       return "csharp";
+    case ".swift":
+      return "swift";
+    case ".dart":
+      return "dart";
+    case ".php":
+    case ".phtml":
+      return "php";
+    case ".rb":
+    case ".rake":
+    case ".gemspec":
+      return "ruby";
     case ".json":
     case ".jsonc":
       return "json";
@@ -252,7 +263,11 @@ function isSourceLanguage(language: LanguageKind): boolean {
     language === "java" ||
     language === "c" ||
     language === "cpp" ||
-    language === "csharp"
+    language === "csharp" ||
+    language === "swift" ||
+    language === "dart" ||
+    language === "php" ||
+    language === "ruby"
   );
 }
 

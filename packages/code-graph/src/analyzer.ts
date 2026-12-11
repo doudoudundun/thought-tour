@@ -736,6 +736,9 @@ async function scanCodeGraphWithCache(
   const jvmFqcnMap = new Map<string, string[]>();
   const jvmPackageFiles = new Map<string, string[]>();
   const cppFiles: string[] = [];
+  const swiftModuleFiles = new Map<string, string[]>();
+  const dartPackageRoots = new Map<string, string>();
+  const phpPsr4Prefixes: Array<{ prefix: string; dir: string }> = [];
   const addJvmFqcn = (fqcn: string, relPath: string) => {
     if (!fqcn) return;
     const list = jvmFqcnMap.get(fqcn) ?? [];
@@ -743,12 +746,55 @@ async function scanCodeGraphWithCache(
     jvmFqcnMap.set(fqcn, list);
   };
 
+  for (const manifest of scan.manifests) {
+    const base = basename(manifest.relPath).toLowerCase();
+    const mDir = posix.dirname(manifest.relPath);
+    if (base === "pubspec.yaml") {
+      const nameMatch = /^[ \t]*name[ \t]*:[ \t]*["']?([A-Za-z_][A-Za-z0-9_]*)["']?/m.exec(manifest.content);
+      if (nameMatch) {
+        dartPackageRoots.set(nameMatch[1], mDir === "." ? "lib" : posix.join(mDir, "lib"));
+      }
+    } else if (base === "composer.json") {
+      try {
+        const parsed = JSON.parse(manifest.content) as { autoload?: { "psr-4"?: Record<string, string | string[]> } };
+        const psr4 = parsed.autoload?.["psr-4"];
+        if (psr4 && typeof psr4 === "object") {
+          for (const [ns, rawDir] of Object.entries(psr4)) {
+            const firstDir = Array.isArray(rawDir) ? rawDir[0] : rawDir;
+            if (typeof firstDir !== "string") continue;
+            const normPrefix = ns.replace(/\\+/g, ".").replace(/\.$/, "");
+            const normDir = mDir === "." ? firstDir.replace(/\/+$/, "") : posix.join(mDir, firstDir.replace(/\/+$/, ""));
+            if (normPrefix) phpPsr4Prefixes.push({ prefix: normPrefix, dir: normDir });
+          }
+        }
+      } catch {
+        // Ignore malformed composer.json
+      }
+    }
+  }
+
   for (const file of targetFiles) {
     if (file.language === "c" || file.language === "cpp") {
       cppFiles.push(file.relPath);
       continue;
     }
-    if (file.language !== "kotlin" && file.language !== "java" && file.language !== "csharp") continue;
+    if (file.language === "swift") {
+      const spmMatch = /(?:^|\/)Sources\/([^/]+)\//i.exec(file.relPath);
+      if (spmMatch) {
+        const list = swiftModuleFiles.get(spmMatch[1]) ?? [];
+        list.push(file.relPath);
+        swiftModuleFiles.set(spmMatch[1], list);
+      }
+      continue;
+    }
+    if (
+      file.language !== "kotlin" &&
+      file.language !== "java" &&
+      file.language !== "csharp" &&
+      file.language !== "php"
+    ) {
+      continue;
+    }
     const meta = metadataByFile.get(file.relPath);
     if (!meta?.packageName) continue;
 
@@ -757,7 +803,7 @@ async function scanCodeGraphWithCache(
     jvmPackageFiles.set(meta.packageName, pkgList);
 
     const fileName = basename(file.relPath);
-    const stem = fileName.replace(/\.(?:kt|kts|java|cs)$/i, "");
+    const stem = fileName.replace(/\.(?:kt|kts|java|cs|php|phtml)$/i, "");
     if (stem) {
       addJvmFqcn(`${meta.packageName}.${stem}`, file.relPath);
       if (file.language === "kotlin") {
@@ -810,6 +856,59 @@ async function scanCodeGraphWithCache(
       } else if (file.language === "c" || file.language === "cpp") {
         const resolved = resolveCCppInclude(file.relPath, imp.specifier, fileSet, cppFiles, declaredModules);
         targets = resolved ? [resolved] : [];
+      } else if (file.language === "dart") {
+        const spec = imp.specifier;
+        let resolved: string | null = null;
+        if (spec.startsWith("package:")) {
+          const rest = spec.slice("package:".length);
+          const slashIdx = rest.indexOf("/");
+          if (slashIdx > 0) {
+            const pkgName = rest.slice(0, slashIdx);
+            const relSub = rest.slice(slashIdx + 1);
+            const pkgLibDir = dartPackageRoots.get(pkgName);
+            const candidate = pkgLibDir ? posix.normalize(posix.join(pkgLibDir, relSub)) : posix.normalize(posix.join("lib", relSub));
+            if (fileSet.has(candidate)) resolved = candidate;
+          }
+        } else {
+          const candidate = posix.normalize(posix.join(posix.dirname(file.relPath), spec));
+          if (fileSet.has(candidate)) resolved = candidate;
+        }
+        targets = resolved ? [resolved] : [];
+      } else if (file.language === "ruby") {
+        const spec = imp.specifier.replace(/\.rb$/i, "");
+        const candidates = spec.startsWith(".")
+          ? [posix.normalize(posix.join(posix.dirname(file.relPath), `${spec}.rb`))]
+          : [
+              posix.normalize(posix.join("lib", `${spec}.rb`)),
+              posix.normalize(`${spec}.rb`),
+              posix.normalize(posix.join(posix.dirname(file.relPath), `${spec}.rb`))
+            ];
+        const found = candidates.find((c) => fileSet.has(c));
+        targets = found ? [found] : [];
+      } else if (file.language === "swift") {
+        const modName = imp.specifier.split(".")[0];
+        const modFiles = (swiftModuleFiles.get(modName) ?? []).filter((c) => c !== file.relPath);
+        targets = modFiles.slice(0, 6);
+      } else if (file.language === "php") {
+        if (imp.kind === "require") {
+          const candidate = posix.normalize(posix.join(posix.dirname(file.relPath), imp.specifier));
+          targets = fileSet.has(candidate) ? [candidate] : [];
+        } else {
+          let resolvedTargets = jvmFqcnMap.get(imp.specifier);
+          if (!resolvedTargets?.length) {
+            for (const { prefix, dir } of phpPsr4Prefixes) {
+              if (imp.specifier.startsWith(`${prefix}.`)) {
+                const sub = imp.specifier.slice(prefix.length + 1).replace(/\./g, "/");
+                const candidate = posix.normalize(posix.join(dir, `${sub}.php`));
+                if (fileSet.has(candidate)) {
+                  resolvedTargets = [candidate];
+                  break;
+                }
+              }
+            }
+          }
+          targets = resolvedTargets ?? [];
+        }
       } else if (file.language === "kotlin" || file.language === "java" || file.language === "csharp") {
         if (imp.specifier.endsWith(".*")) {
           const pkg = imp.specifier.slice(0, -2);
@@ -871,6 +970,15 @@ async function scanCodeGraphWithCache(
                   targetFile: target,
                   importedName: binding.importedName
                 });
+              }
+            }
+            if (file.language === "swift" || file.language === "dart" || file.language === "ruby") {
+              const targetMeta = metadataByFile.get(target);
+              for (const sym of targetMeta?.symbols ?? []) {
+                if (!sym.exported || sym.kind === "method") continue;
+                if (!localMap.has(sym.name)) {
+                  localMap.set(sym.name, { targetFile: target, importedName: sym.name });
+                }
               }
             }
           }
@@ -940,8 +1048,15 @@ async function scanCodeGraphWithCache(
     for (const ref of meta.symbolRefs) {
       const binding = localMap.get(ref.localName);
       if (!binding) continue;
-      const rawTargetSym =
+      let rawTargetSym =
         binding.importedName === "*" ? ref.memberName : binding.importedName;
+      if (binding.importedName !== "*" && ref.memberName) {
+        const qualified = `${binding.importedName}.${ref.memberName}`;
+        const targetMeta = metadataByFile.get(binding.targetFile);
+        if (targetMeta?.symbols.some((s) => s.name === qualified)) {
+          rawTargetSym = qualified;
+        }
+      }
       if (!rawTargetSym) continue;
       const { targetFile, targetSymbol } = resolveDefiningTarget(
         binding.targetFile,

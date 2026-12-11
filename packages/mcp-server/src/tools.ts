@@ -1,7 +1,21 @@
+import { execFile } from "node:child_process";
 import { realpath } from "node:fs/promises";
-import { recallRepoMemories, scanCodeGraph } from "@thought-tour/code-graph";
+import { promisify } from "node:util";
+import { computeBlastRadius, recallRepoMemories, scanCodeGraph } from "@thought-tour/code-graph";
 import { analyzeTrajectoryDiagnostics, generateHeuristicSessionDossier } from "@thought-tour/narrator";
-import type { AgentSourceId, CodeGraph } from "@thought-tour/shared";
+import {
+  computeCallHierarchy,
+  findDiffChangedSymbols,
+  GIT_WALKTHROUGH_LAYERS,
+  hasSecretPathSegment,
+  parseUnifiedDiff,
+  sortDiffFilesTopologically,
+  validateGitDiffRef,
+  type AgentSourceId,
+  type CodeGraph,
+  type CodeNode,
+  type WorkspaceGitDiffScope
+} from "@thought-tour/shared";
 import {
   defaultAgentHomes,
   discoverAgentSessions,
@@ -10,6 +24,20 @@ import {
   resolveAllowedAgentSessionPath,
   type AgentHomes
 } from "@thought-tour/trace-ingest";
+
+const runGit = promisify(execFile);
+const VALID_GIT_SCOPES = new Set<WorkspaceGitDiffScope>(["worktree", "staged", "unstaged", "head", "ref"]);
+
+function safeRelativeRepoPath(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim() || value.length > 4096 || /[\x00-\x1f\\:]/.test(value)) {
+    return null;
+  }
+  const normalized = value.trim();
+  if (normalized.split("/").some((part) => !part || part === "." || part === "..") || hasSecretPathSegment(normalized)) {
+    return null;
+  }
+  return normalized;
+}
 
 export interface McpToolDefinition {
   name: string;
@@ -133,6 +161,37 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         query: { type: "string", description: "Optional architectural topic or symbol query" },
         focusFiles: { type: "array", items: { type: "string" }, description: "Optional repo-relative focus file paths" },
         limit: { type: "integer", description: "Max active memories to return (default 8)" }
+      }
+    }
+  },
+  {
+    name: "get_call_hierarchy",
+    description:
+      "Trace cycle-safe multi-hop incoming callers and outgoing callees of a symbol across 10 languages (including Rust, TypeScript, Python, Go, Java, Kotlin, C/C++, C#) using AST symbol edges.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        file: { type: "string", description: "Repository-relative file path defining the symbol" },
+        symbol: { type: "string", description: "Exact symbol name (function, method, class, struct, trait)" },
+        depth: { type: "integer", description: "Max traversal depth 1-5 (default 3)" }
+      },
+      required: ["file", "symbol"]
+    }
+  },
+  {
+    name: "plan_git_walkthrough",
+    description:
+      "Produce an upstream-first topological code-review plan for Git changes (contracts/config -> core implementation -> entrypoints/UI -> tests/docs) with changed symbols and downstream blast-radius hub risk.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        scope: {
+          type: "string",
+          enum: ["worktree", "staged", "unstaged", "head", "ref"],
+          description: "Git diff scope (default worktree)"
+        },
+        ref: { type: "string", description: "Git revision or range when scope is 'ref' (e.g. main..HEAD)" },
+        maxFiles: { type: "integer", description: "Max changed files to include (default 30, max 60)" }
       }
     }
   }
@@ -278,6 +337,166 @@ export function createMcpToolProvider(options: McpProviderOptions) {
             )
           }
         ]
+      };
+    }
+
+    if (name === "get_call_hierarchy") {
+      const file = safeRelativeRepoPath(args.file);
+      if (!file) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Invalid or restricted repository-relative file path." }]
+        };
+      }
+      const symbol = typeof args.symbol === "string" ? args.symbol.trim() : "";
+      if (!symbol || symbol.length > 256) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "symbol is required." }]
+        };
+      }
+      const rawDepth = typeof args.depth === "number" ? Math.trunc(args.depth) : 3;
+      const maxDepth = Math.max(1, Math.min(5, Number.isFinite(rawDepth) ? rawDepth : 3));
+      const hierarchy = computeCallHierarchy(graph, file, symbol, { maxDepth });
+      return {
+        content: [{ type: "text", text: JSON.stringify(hierarchy, null, 2) }]
+      };
+    }
+
+    if (name === "plan_git_walkthrough") {
+      const rawScope = typeof args.scope === "string" ? args.scope.trim() : "worktree";
+      if (!VALID_GIT_SCOPES.has(rawScope as WorkspaceGitDiffScope)) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Invalid scope. Expected worktree, staged, unstaged, head, or ref." }]
+        };
+      }
+      const scope = rawScope as WorkspaceGitDiffScope;
+      const ref = scope === "ref" ? validateGitDiffRef(typeof args.ref === "string" ? args.ref : undefined) : null;
+      if (scope === "ref" && !ref) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Invalid or missing git ref for scope='ref'." }]
+        };
+      }
+      const maxFiles = Math.max(
+        1,
+        Math.min(60, typeof args.maxFiles === "number" && Number.isFinite(args.maxFiles) ? Math.trunc(args.maxFiles) : 30)
+      );
+
+      let gitArgs: string[];
+      if (scope === "staged") {
+        gitArgs = ["diff", "--cached", "--no-color", "--unified=1", "--no-ext-diff"];
+      } else if (scope === "unstaged") {
+        gitArgs = ["diff", "--no-color", "--unified=1", "--no-ext-diff"];
+      } else if (scope === "head") {
+        gitArgs = ["show", "--format=", "--no-color", "--unified=1", "--no-ext-diff", "HEAD"];
+      } else if (scope === "ref" && ref) {
+        gitArgs = ["diff", "--no-color", "--unified=1", "--no-ext-diff", ref];
+      } else {
+        gitArgs = ["diff", "--no-color", "--unified=1", "--no-ext-diff", "HEAD"];
+      }
+
+      let rawDiff = "";
+      try {
+        const res = await runGit("git", gitArgs, {
+          cwd: graph.repoRoot,
+          maxBuffer: 4 * 1024 * 1024,
+          timeout: 10_000
+        });
+        rawDiff = res.stdout;
+      } catch (err) {
+        // Fallback for unborn HEAD when requesting worktree diff
+        if (scope === "worktree") {
+          try {
+            const res = await runGit("git", ["diff", "--no-color", "--unified=1", "--no-ext-diff"], {
+              cwd: graph.repoRoot,
+              maxBuffer: 4 * 1024 * 1024,
+              timeout: 10_000
+            });
+            rawDiff = res.stdout;
+          } catch {
+            return {
+              content: [{
+                type: "text",
+                text: JSON.stringify({
+                  available: false,
+                  scope,
+                  reason: err instanceof Error ? err.message : "Repository is not a git worktree."
+                }, null, 2)
+              }]
+            };
+          }
+        } else {
+          return {
+            content: [{
+              type: "text",
+              text: JSON.stringify({
+                available: false,
+                scope,
+                ...(ref ? { ref } : {}),
+                reason: err instanceof Error ? err.message : "Git diff failed."
+              }, null, 2)
+            }]
+          };
+        }
+      }
+
+      const parsed = parseUnifiedDiff(rawDiff);
+      const safeFiles = (parsed?.files ?? []).filter((f) => Boolean(safeRelativeRepoPath(f.filePath)));
+      if (!safeFiles.length) {
+        return {
+          content: [{
+            type: "text",
+            text: JSON.stringify({
+              available: true,
+              scope,
+              ...(ref ? { ref } : {}),
+              totalFiles: 0,
+              orderedFiles: []
+            }, null, 2)
+          }]
+        };
+      }
+
+      const nodeById = new Map<string, CodeNode>(graph.nodes.map((n) => [n.id, n]));
+      const ordered = sortDiffFilesTopologically(safeFiles, graph).slice(0, maxFiles);
+      const orderedFiles = ordered.map((item, idx) => {
+        const node = nodeById.get(item.file.filePath);
+        const layerMeta = GIT_WALKTHROUGH_LAYERS[item.layer] ?? GIT_WALKTHROUGH_LAYERS[1];
+        const changedSymbols = findDiffChangedSymbols(item.file, node);
+        const blast = computeBlastRadius(graph, item.file.filePath, 2);
+        return {
+          order: idx + 1,
+          file: item.file.filePath,
+          changeKind: item.file.changeKind,
+          layer: layerMeta.en,
+          layerLabel: layerMeta.short,
+          additions: item.file.additions,
+          deletions: item.file.deletions,
+          changedSymbols,
+          upstreamChanged: item.upstreamChanged,
+          downstreamChanged: item.downstreamChanged,
+          inDegree: node?.inDegree ?? 0,
+          blastRadiusCount: blast.downstream.length,
+          directDownstream: blast.directDownstream.slice(0, 8),
+          isHubRisk: (node?.inDegree ?? 0) >= 4 || blast.downstream.length >= 6
+        };
+      });
+
+      return {
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            available: true,
+            scope,
+            ...(ref ? { ref } : {}),
+            totalFiles: safeFiles.length,
+            totalAdditions: safeFiles.reduce((acc, f) => acc + f.additions, 0),
+            totalDeletions: safeFiles.reduce((acc, f) => acc + f.deletions, 0),
+            orderedFiles
+          }, null, 2)
+        }]
       };
     }
 

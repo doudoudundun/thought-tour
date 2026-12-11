@@ -7,3 +7,5 @@ export * from "./diff-utils.js";
 export * from "./command-verification.js";
 export * from "./reading-order.js";
 export * from "./call-hierarchy.js";
+export * from "./git-topology.js";
+export * from "./interactive-html.js";

@@ -9,6 +9,10 @@ export type LanguageKind =
   | "c"
   | "cpp"
   | "csharp"
+  | "swift"
+  | "dart"
+  | "php"
+  | "ruby"
   | "css"
   | "html"
   | "yaml"
@@ -691,7 +695,8 @@ export type TourSourceKind =
   | "open-cot-api"
   | "local-guided"
   | "acp-agent"
-  | "git-diff";
+  | "git-diff"
+  | "html-import";
 
 export type TourSessionStatus =
   | "idle"
