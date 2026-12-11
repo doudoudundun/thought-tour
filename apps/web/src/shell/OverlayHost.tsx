@@ -35,6 +35,7 @@ export interface OverlayHostProps {
   actorMaxSteps: number;
   isStreaming: boolean;
   isVsCodeEmbed?: boolean;
+  theme?: "dark" | "light";
   actorAttachments?: readonly ChatAttachment[];
   narratorAttachments?: readonly ChatAttachment[];
   onChangeChatMode: (mode: ChatLayoutMode) => void;
@@ -74,6 +75,7 @@ export function OverlayHost({
   actorMaxSteps,
   isStreaming,
   isVsCodeEmbed = false,
+  theme = "dark",
   actorAttachments = [],
   narratorAttachments = [],
   onChangeChatMode,
@@ -146,6 +148,7 @@ export function OverlayHost({
           onFocusWindow={wb.focusOrSwitchWindow}
           onDeleteSaved={wb.deleteSavedSession}
           onOpenHandoffDrawer={onOpenHandoffDrawer}
+          onExportInteractiveHtml={(target) => wb.exportInteractiveHtml(target, theme)}
         />
       </Suspense>
     );

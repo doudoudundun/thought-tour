@@ -19,7 +19,10 @@ import type {
   ImportedConversationMessage,
   ModelApiStyle,
   ReasoningEffort,
+  ReleaseCheckResponse,
   RemoteModelListResponse,
+  ReviewAnnotation,
+  ReviewAnnotationKind,
   SavedSessionSummary,
   ServerWsEvent,
   SessionDossier,
@@ -31,10 +34,12 @@ import type {
   WorkspaceBrowseResponse,
   WorkspaceFileEntry,
   WorkspaceFilesResponse,
+  WorkspaceGitDiffScope,
   WorkspacePickResponse,
   WorkspaceWindowSummary
 } from "@thought-tour/shared";
 import { ApiError, apiFetch } from "../lib/apiFetch.js";
+import { downloadInteractiveTourHtml } from "../lib/exportInteractiveHtml.js";
 import { buildFileCacheKey, FileContentCache } from "../lib/fileCache.js";
 import { captureSessionRequest } from "../lib/sessionRequest.js";
 import { isStepNavigationKey } from "../lib/workbenchNavigation.js";
@@ -273,6 +278,8 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
   const [trajectoryDiff, setTrajectoryDiff] = useState<TrajectoryDiffReport | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [creatingGitWalkthrough, setCreatingGitWalkthrough] = useState(false);
+  const [releaseUpdate, setReleaseUpdate] = useState<ReleaseCheckResponse | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const receivedWsState = useRef(false);
@@ -621,6 +628,11 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
                     filteredNoiseSteps: parsed.filteredNoiseSteps
                   }
                 : prev
+            );
+            break;
+          case "session.reviews":
+            setSession((prev) =>
+              prev ? { ...prev, reviewAnnotations: parsed.reviewAnnotations } : prev
             );
             break;
           case "chat.tool":
@@ -1776,6 +1788,181 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
     }
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    const dismissedVersion =
+      typeof window !== "undefined"
+        ? window.localStorage.getItem("thought-tour:dismissed-release") ?? ""
+        : "";
+    void apiFetch<ReleaseCheckResponse>("/api/meta/update")
+      .then((res) => {
+        if (!active) return;
+        if (res.hasUpdate && res.latestVersion && res.latestVersion !== dismissedVersion) {
+          setReleaseUpdate(res);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const dismissReleaseUpdate = useCallback(() => {
+    setReleaseUpdate((prev) => {
+      if (prev?.latestVersion && typeof window !== "undefined") {
+        try {
+          window.localStorage.setItem("thought-tour:dismissed-release", prev.latestVersion);
+        } catch {
+          // ignore storage errors
+        }
+      }
+      return null;
+    });
+  }, []);
+
+  const createGitWalkthrough = useCallback(
+    async (payload: { scope: WorkspaceGitDiffScope; ref?: string; title?: string }) => {
+      const reqEpoch = windowEpochRef.current;
+      setCreatingGitWalkthrough(true);
+      setError(null);
+      try {
+        const res = await apiFetch<{ session: TourSession }>("/api/tour/git-diff", {
+          method: "POST",
+          body: JSON.stringify(payload)
+        });
+        if (windowEpochRef.current !== reqEpoch) return null;
+        setSession(res.session);
+        setInspection(null);
+        setTrajectoryDiff(null);
+        return res.session;
+      } catch (err) {
+        if (windowEpochRef.current === reqEpoch) {
+          setError(err instanceof Error ? err.message : "生成变更拓扑导览失败");
+        }
+        throw err;
+      } finally {
+        if (windowEpochRef.current === reqEpoch) setCreatingGitWalkthrough(false);
+      }
+    },
+    []
+  );
+
+  const addReviewAnnotation = useCallback(
+    async (payload: {
+      file: string;
+      startLine: number;
+      endLine: number;
+      kind: ReviewAnnotationKind;
+      comment: string;
+      codeSnippet?: string;
+      stepIndex?: number;
+    }) => {
+      const request = captureSessionRequest(windowEpochRef, sessionIdRef);
+      setError(null);
+      try {
+        const res = await apiFetch<{
+          annotation: ReviewAnnotation;
+          reviewAnnotations: ReviewAnnotation[];
+        }>("/api/session/reviews", {
+          method: "POST",
+          body: JSON.stringify(payload)
+        });
+        if (!request.isCurrent()) return;
+        setSession((prev) =>
+          prev && prev.id === request.sessionId
+            ? { ...prev, reviewAnnotations: res.reviewAnnotations }
+            : prev
+        );
+        return res.annotation;
+      } catch (err) {
+        if (!request.isCurrent()) return;
+        setError(err instanceof Error ? err.message : "保存 Review 批注失败");
+        throw err;
+      }
+    },
+    []
+  );
+
+  const toggleReviewAnnotation = useCallback(async (id: string, resolved?: boolean) => {
+    const request = captureSessionRequest(windowEpochRef, sessionIdRef);
+    setError(null);
+    try {
+      const res = await apiFetch<{ reviewAnnotations: ReviewAnnotation[] }>(
+        `/api/session/reviews/${encodeURIComponent(id)}/toggle`,
+        { method: "POST", body: JSON.stringify(resolved === undefined ? {} : { resolved }) }
+      );
+      if (!request.isCurrent()) return;
+      setSession((prev) =>
+        prev && prev.id === request.sessionId
+          ? { ...prev, reviewAnnotations: res.reviewAnnotations }
+          : prev
+      );
+    } catch (err) {
+      if (!request.isCurrent()) return;
+      setError(err instanceof Error ? err.message : "更新批注状态失败");
+      throw err;
+    }
+  }, []);
+
+  const deleteReviewAnnotation = useCallback(async (id: string) => {
+    const request = captureSessionRequest(windowEpochRef, sessionIdRef);
+    setError(null);
+    try {
+      const res = await apiFetch<{ reviewAnnotations: ReviewAnnotation[] }>(
+        `/api/session/reviews/${encodeURIComponent(id)}`,
+        { method: "DELETE" }
+      );
+      if (!request.isCurrent()) return;
+      setSession((prev) =>
+        prev && prev.id === request.sessionId
+          ? { ...prev, reviewAnnotations: res.reviewAnnotations }
+          : prev
+      );
+    } catch (err) {
+      if (!request.isCurrent()) return;
+      setError(err instanceof Error ? err.message : "删除批注失败");
+      throw err;
+    }
+  }, []);
+
+  const exportInteractiveHtml = useCallback(
+    async (targetSession: TourSession | null = session, theme: "dark" | "light" = "dark") => {
+      if (!targetSession) return;
+      const snippets = new Map<string, FileContentResponse>();
+      const uniqueFiles = [
+        ...new Set(targetSession.steps.map((s) => s.primaryFile).filter((f): f is string => Boolean(f)))
+      ].slice(0, 24);
+      const repoRoot = graph?.repoRoot ?? targetSession.repoRoot;
+      const scannedAt = graph?.scannedAt ?? "";
+
+      await Promise.all(
+        uniqueFiles.map(async (relPath) => {
+          const cacheKey = buildFileCacheKey({ relPath, repoRoot, scannedAt });
+          const cached = fileCacheRef.current?.get(cacheKey);
+          if (cached) {
+            snippets.set(relPath, cached);
+            return;
+          }
+          try {
+            const loaded = await apiFetch<FileContentResponse>(
+              `/api/file?relPath=${encodeURIComponent(relPath)}`
+            );
+            fileCacheRef.current?.set(cacheKey, { relPath, repoRoot, scannedAt }, loaded);
+            snippets.set(relPath, loaded);
+          } catch {
+            // Fall back to preview if file is unavailable or outside workspace
+          }
+        })
+      );
+      downloadInteractiveTourHtml(targetSession, {
+        graph,
+        fileSnippets: snippets,
+        theme
+      });
+    },
+    [graph, session]
+  );
+
   const inspectFile = useCallback((relPath: string, line?: number) => {
     setInspection({ scope: inspectionScope, path: relPath, line });
   }, [inspectionScope]);
@@ -1861,6 +2048,14 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
     narrateBatch,
     pinStepNote,
     unpinStepNote,
+    addReviewAnnotation,
+    toggleReviewAnnotation,
+    deleteReviewAnnotation,
+    createGitWalkthrough,
+    creatingGitWalkthrough,
+    exportInteractiveHtml,
+    releaseUpdate,
+    dismissReleaseUpdate,
     refreshDossier,
     selectStep,
     nextStep,

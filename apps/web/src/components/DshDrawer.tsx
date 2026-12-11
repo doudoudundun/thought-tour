@@ -3,6 +3,7 @@ import {
   ArrowUpRight,
   Download,
   ExternalLink,
+  FileCode2,
   FileUp,
   FolderGit2,
   History,
@@ -17,9 +18,12 @@ import type {
   AgentSourceId,
   DshSessionSummary,
   SavedSessionSummary,
+  SessionSearchHit,
+  SessionSearchResponse,
   TourSession,
   WorkspaceWindowSummary
 } from "@thought-tour/shared";
+import { apiFetch } from "../lib/apiFetch.js";
 import { downloadTourMarkdown } from "../lib/exportTour.js";
 import {
   formatBytes,
@@ -48,6 +52,7 @@ interface DshDrawerProps {
   onFocusWindow?: (windowId: string, notice?: string) => void;
   onDeleteSaved: (sessionId: string) => Promise<void>;
   onOpenHandoffDrawer?: () => void;
+  onExportInteractiveHtml?: (session: TourSession) => Promise<void> | void;
 }
 
 const SOURCE_LABELS: Record<SavedSessionSummary["sourceKind"], string> = {
@@ -57,7 +62,19 @@ const SOURCE_LABELS: Record<SavedSessionSummary["sourceKind"], string> = {
   "dsh-replay": "DSH 回放",
   "dsh-live": "DSH Live",
   "agent-replay": "Agent 回放",
-  "agent-live": "Agent Live"
+  "agent-live": "Agent Live",
+  "git-diff": "Git/PR 导览"
+};
+
+const SEARCH_FIELD_LABELS: Record<string, string> = {
+  title: "标题",
+  task: "任务",
+  file: "文件",
+  symbol: "符号",
+  note: "笔记",
+  review: "批注",
+  turn: "轮次",
+  step: "步骤"
 };
 
 const AGENT_LABELS: Record<AgentSourceId, string> = {
@@ -93,7 +110,8 @@ export function DshDrawer({
   onOpenSavedInNewWindow,
   onFocusWindow,
   onDeleteSaved,
-  onOpenHandoffDrawer
+  onOpenHandoffDrawer,
+  onExportInteractiveHtml
 }: DshDrawerProps) {
   const [tab, setTab] = useState<"saved" | "dsh">("saved");
   const [query, setQuery] = useState("");
@@ -103,6 +121,9 @@ export function DshDrawer({
   const [loadingSavedId, setLoadingSavedId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [exportingHtml, setExportingHtml] = useState(false);
+  const [searchHits, setSearchHits] = useState<SessionSearchHit[] | null>(null);
+  const [searchingLibrary, setSearchingLibrary] = useState(false);
 
   useEffect(() => {
     if (!open) {
@@ -116,6 +137,42 @@ export function DshDrawer({
   useEffect(() => {
     setConfirmDeleteId(null);
   }, [tab]);
+
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (!open || tab !== "saved" || trimmed.length < 2) {
+      setSearchHits(null);
+      setSearchingLibrary(false);
+      return;
+    }
+    const controller = new AbortController();
+    setSearchingLibrary(true);
+    const timer = window.setTimeout(() => {
+      const params = new URLSearchParams({ q: trimmed, limit: "30" });
+      if (repoFilter === "current" && currentRepoRoot) {
+        params.set("repoRoot", currentRepoRoot);
+      }
+      void apiFetch<SessionSearchResponse>(`/api/sessions/search?${params.toString()}`, {
+        signal: controller.signal
+      })
+        .then((res) => {
+          if (!controller.signal.aborted) {
+            setSearchHits(res.hits);
+            setSearchingLibrary(false);
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setSearchHits(null);
+            setSearchingLibrary(false);
+          }
+        });
+    }, 180);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [currentRepoRoot, open, query, repoFilter, tab]);
 
   useEffect(() => {
     if (!open) return;
@@ -146,20 +203,29 @@ export function DshDrawer({
     agentCounts[agent] = (agentCounts[agent] ?? 0) + 1;
   }
 
-  const filteredSaved = savedSessions.filter((s) => {
-    if (effectiveRepoFilter === "current" && normalizedRepo) {
-      if (!s.repoRoot || normalizePath(s.repoRoot) !== normalizedRepo) return false;
+  const searchMatchMap = new Map<string, SessionSearchHit["matches"]>();
+  if (searchHits) {
+    for (const hit of searchHits) {
+      searchMatchMap.set(hit.session.id, hit.matches);
     }
-    if (!lower) return true;
-    const agentLabel = s.agentSource ? (AGENT_LABELS[s.agentSource] ?? String(s.agentSource)).toLowerCase() : "";
-    return (
-      (s.title ?? "").toLowerCase().includes(lower) ||
-      (s.task ?? "").toLowerCase().includes(lower) ||
-      (s.repoRoot ?? "").toLowerCase().includes(lower) ||
-      (s.actorModel ?? "").toLowerCase().includes(lower) ||
-      agentLabel.includes(lower)
-    );
-  });
+  }
+
+  const filteredSaved = searchHits
+    ? searchHits.map((hit) => hit.session)
+    : savedSessions.filter((s) => {
+        if (effectiveRepoFilter === "current" && normalizedRepo) {
+          if (!s.repoRoot || normalizePath(s.repoRoot) !== normalizedRepo) return false;
+        }
+        if (!lower) return true;
+        const agentLabel = s.agentSource ? (AGENT_LABELS[s.agentSource] ?? String(s.agentSource)).toLowerCase() : "";
+        return (
+          (s.title ?? "").toLowerCase().includes(lower) ||
+          (s.task ?? "").toLowerCase().includes(lower) ||
+          (s.repoRoot ?? "").toLowerCase().includes(lower) ||
+          (s.actorModel ?? "").toLowerCase().includes(lower) ||
+          agentLabel.includes(lower)
+        );
+      });
 
   const filteredAgents = sessions.filter((s) => {
     const agent = (s.agent ?? "dsh") as AgentSourceId;
@@ -429,14 +495,33 @@ export function DshDrawer({
                   {currentSession.title || currentSession.task}
                 </div>
               </div>
-              <button
-                type="button"
-                className="btn btn-sm drawer-export-btn"
-                onClick={() => downloadTourMarkdown(currentSession)}
-              >
-                <Download size={13} />
-                <span>导出 Markdown</span>
-              </button>
+              <div className="drawer-export-group">
+                {onExportInteractiveHtml && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm drawer-export-btn"
+                    disabled={exportingHtml}
+                    onClick={() => {
+                      setExportingHtml(true);
+                      void Promise.resolve(onExportInteractiveHtml(currentSession)).finally(() =>
+                        setExportingHtml(false)
+                      );
+                    }}
+                    title="导出单个零依赖离线可交互 HTML 导览文件（内置迷雾图、代码/Diff 与精讲）"
+                  >
+                    <FileCode2 size={13} />
+                    <span>{exportingHtml ? "打包 HTML…" : "交互式 HTML"}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm drawer-export-btn"
+                  onClick={() => downloadTourMarkdown(currentSession)}
+                >
+                  <Download size={13} />
+                  <span>导出 Markdown</span>
+                </button>
+              </div>
             </div>
           )}
 
@@ -522,6 +607,19 @@ export function DshDrawer({
                           <span className="session-subagent-count">子任务 ×{item.subagentCount}</span>
                         )}
                       </div>
+
+                      {searchMatchMap.get(item.id)?.length ? (
+                        <div className="session-search-matches">
+                          {searchMatchMap.get(item.id)!.slice(0, 3).map((m, mIdx) => (
+                            <span key={`${m.field}:${mIdx}`} className="session-search-chip" title={m.snippet}>
+                              <strong>{SEARCH_FIELD_LABELS[m.field] ?? m.field}</strong>
+                              <span className="session-search-chip-text">{m.snippet}</span>
+                            </span>
+                          ))}
+                        </div>
+                      ) : searchingLibrary && lower.length >= 2 ? (
+                        <div className="session-search-hint">正在全文检索文件、符号与笔记…</div>
+                      ) : null}
 
                       <div className="session-row-foot">
                         <div

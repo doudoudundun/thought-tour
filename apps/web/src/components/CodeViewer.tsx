@@ -15,6 +15,8 @@ import {
   CornerUpLeft,
   ExternalLink,
   FileCode2,
+  Flag,
+  GitBranch,
   Lightbulb,
   Navigation,
   Paperclip,
@@ -26,6 +28,8 @@ import { extractStepEditDiff } from "@thought-tour/shared";
 import type {
   CodeGraph,
   FileContentResponse,
+  ReviewAnnotation,
+  ReviewAnnotationKind,
   SymbolKind,
   TourSession,
   TourStep,
@@ -48,6 +52,7 @@ import {
   type SelectionOccurrenceQuery
 } from "../lib/stepPresentation.js";
 import { CodeOverviewRuler } from "../features/code/CodeOverviewRuler.js";
+import { CallHierarchyPanel } from "../features/code/CallHierarchyPanel.js";
 import {
   buildOverviewRulerMarkers,
   extractIdentifierAtOffset,
@@ -97,6 +102,17 @@ interface CodeViewerProps {
     endLine?: number;
     text?: string;
   }) => void;
+  reviewAnnotations?: ReviewAnnotation[];
+  onAddReviewAnnotation?: (payload: {
+    file: string;
+    startLine: number;
+    endLine: number;
+    kind: ReviewAnnotationKind;
+    comment: string;
+    codeSnippet?: string;
+    stepIndex?: number;
+  }) => Promise<unknown> | void;
+  onOpenReviewQueue?: () => void;
 }
 
 const LINE_HEIGHT = 23;
@@ -476,7 +492,10 @@ export const CodeViewer = memo(function CodeViewer({
   onResetToStepFile,
   onSelectStep,
   onAskSelection,
-  onSendToNarrator
+  onSendToNarrator,
+  reviewAnnotations = [],
+  onAddReviewAnnotation,
+  onOpenReviewQueue
 }: CodeViewerProps) {
   const [focusMode, setFocusMode] = useState(true);
   const [focusSweep, setFocusSweep] = useState<{
@@ -531,6 +550,21 @@ export const CodeViewer = memo(function CodeViewer({
     top: number;
     left: number;
   } | null>(null);
+  const [callHierarchyTarget, setCallHierarchyTarget] = useState<{
+    file: string;
+    symbol: string;
+  } | null>(null);
+  const [reviewDraft, setReviewDraft] = useState<{
+    file: string;
+    startLine: number;
+    endLine: number;
+    codeSnippet: string;
+    kind: ReviewAnnotationKind;
+    comment: string;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [savingReview, setSavingReview] = useState(false);
   const viewerRef = useRef<HTMLElement>(null);
   const findBarRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
@@ -1216,7 +1250,7 @@ export const CodeViewer = memo(function CodeViewer({
       }
     }
 
-    if (!selected || (!onAskSelection && !onSendToNarrator)) {
+    if (!selected || (!onAskSelection && !onSendToNarrator && !onAddReviewAnnotation)) {
       setSelectionPrompt(null);
       return;
     }
@@ -2102,21 +2136,39 @@ export const CodeViewer = memo(function CodeViewer({
                   )}
                   <div className="symbol-list">
                     {filteredSymbols.map((sym) => (
-                      <button
+                      <div
                         key={`${sym.kind}:${sym.name}:${sym.startLine}`}
-                        type="button"
-                        className="symbol-row"
-                        onClick={() => {
-                          onSelectFile(displayedFile, sym.startLine);
-                          setSymbolOpen(false);
-                        }}
+                        className="symbol-row-wrap"
                       >
-                        <span className={`symbol-kind is-${sym.kind}`}>
-                          {SYMBOL_KIND_SHORT[sym.kind]}
-                        </span>
-                        <span className="symbol-name">{sym.name}</span>
-                        <span className="symbol-ln">L{sym.startLine}</span>
-                      </button>
+                        <button
+                          type="button"
+                          className="symbol-row"
+                          onClick={() => {
+                            onSelectFile(displayedFile, sym.startLine);
+                            setSymbolOpen(false);
+                          }}
+                        >
+                          <span className={`symbol-kind is-${sym.kind}`}>
+                            {SYMBOL_KIND_SHORT[sym.kind]}
+                          </span>
+                          <span className="symbol-name">{sym.name}</span>
+                          <span className="symbol-ln">L{sym.startLine}</span>
+                        </button>
+                        {graph && (
+                          <button
+                            type="button"
+                            className="symbol-call-btn"
+                            title={`查看 ${sym.name} 的调用链`}
+                            aria-label={`查看 ${sym.name} 的调用链`}
+                            onClick={() => {
+                              setCallHierarchyTarget({ file: displayedFile, symbol: sym.name });
+                              setSymbolOpen(false);
+                            }}
+                          >
+                            <GitBranch size={11} />
+                          </button>
+                        )}
+                      </div>
                     ))}
                     {!filteredSymbols.length && (
                       <div className="symbol-empty">没有匹配的符号</div>
@@ -2125,6 +2177,19 @@ export const CodeViewer = memo(function CodeViewer({
                 </div>
               )}
             </div>
+          )}
+          {displayedFile && reviewAnnotations.some((a) => a.file === displayedFile && !a.resolved) && onOpenReviewQueue && (
+            <button
+              type="button"
+              className="code-external is-review-badge"
+              onClick={onOpenReviewQueue}
+              title="查看当前文件的 Review 批注清单"
+            >
+              <Flag size={12} />
+              <span>
+                批注 ({reviewAnnotations.filter((a) => a.file === displayedFile && !a.resolved).length})
+              </span>
+            </button>
           )}
           {displayedFile && onSendToNarrator && (
             <button
@@ -2701,35 +2766,50 @@ export const CodeViewer = memo(function CodeViewer({
         </div>
       )}
 
-      {selectionPrompt && displayedFile && (onAskSelection || onSendToNarrator || selectionDefinitions.length > 0) && (
+      {selectionPrompt && displayedFile && (onAskSelection || onSendToNarrator || onAddReviewAnnotation || selectionDefinitions.length > 0) && (
         <div
           className="code-selection-actions"
           style={{ top: selectionPrompt.top, left: selectionPrompt.left }}
           onMouseDown={(e) => e.preventDefault()}
         >
           {selectionDefinitions.length > 0 && (
-            <button
-              type="button"
-              className="code-selection-ask-pill is-definition"
-              onClick={() => {
-                triggerDefinitionJump(
-                  selectionPrompt.selectedText.trim(),
-                  selectionDefinitions,
-                  { top: selectionPrompt.top + 34, left: selectionPrompt.left }
-                );
-              }}
-              title={
-                selectionDefinitions.length === 1
-                  ? `跳转到定义 ${selectionDefinitions[0].file}:${selectionDefinitions[0].line}（或按住 Ctrl/Cmd 点击符号）`
-                  : `找到 ${selectionDefinitions.length} 处同名定义，点击选择跳转`
-              }
-            >
-              <Navigation size={12} />
-              <span>
-                跳定义
-                {selectionDefinitions.length > 1 ? ` (${selectionDefinitions.length})` : ""}
-              </span>
-            </button>
+            <>
+              <button
+                type="button"
+                className="code-selection-ask-pill is-definition"
+                onClick={() => {
+                  triggerDefinitionJump(
+                    selectionPrompt.selectedText.trim(),
+                    selectionDefinitions,
+                    { top: selectionPrompt.top + 34, left: selectionPrompt.left }
+                  );
+                }}
+                title={
+                  selectionDefinitions.length === 1
+                    ? `跳转到定义 ${selectionDefinitions[0].file}:${selectionDefinitions[0].line}（或按住 Ctrl/Cmd 点击符号）`
+                    : `找到 ${selectionDefinitions.length} 处同名定义，点击选择跳转`
+                }
+              >
+                <Navigation size={12} />
+                <span>
+                  跳定义
+                  {selectionDefinitions.length > 1 ? ` (${selectionDefinitions.length})` : ""}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="code-selection-ask-pill is-secondary"
+                onClick={() => {
+                  const first = selectionDefinitions[0];
+                  setCallHierarchyTarget({ file: first.file, symbol: first.symbolName });
+                  setSelectionPrompt(null);
+                }}
+                title={`追踪 ${selectionDefinitions[0].symbolName} 的上下游调用链`}
+              >
+                <GitBranch size={12} />
+                <span>调用链</span>
+              </button>
+            </>
           )}
           {onAskSelection && (
             <button
@@ -2790,6 +2870,131 @@ export const CodeViewer = memo(function CodeViewer({
               </span>
             </button>
           )}
+          {onAddReviewAnnotation && (
+            <button
+              type="button"
+              className="code-selection-ask-pill is-review"
+              onClick={() => {
+                setReviewDraft({
+                  file: displayedFile,
+                  startLine: selectionPrompt.startLine,
+                  endLine: selectionPrompt.endLine,
+                  codeSnippet: selectionPrompt.selectedText.slice(0, 1200),
+                  kind: "risk",
+                  comment: "",
+                  top: Math.max(48, selectionPrompt.top + 36),
+                  left: Math.max(12, Math.min(selectionPrompt.left, 320))
+                });
+                setSelectionPrompt(null);
+              }}
+              title="对选中代码添加 Review 批注，稍后一键生成结构化 Fix Prompt 回写给 Agent"
+            >
+              <Flag size={12} />
+              <span>批注</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {reviewDraft && onAddReviewAnnotation && (
+        <div
+          className="code-review-composer"
+          style={{ top: reviewDraft.top, left: reviewDraft.left }}
+          role="dialog"
+          aria-label="添加行内 Review 批注"
+        >
+          <div className="code-review-composer-head">
+            <span className="code-review-composer-loc input-mono">
+              {reviewDraft.file.split("/").pop()}:L{reviewDraft.startLine}
+              {reviewDraft.endLine > reviewDraft.startLine ? `–${reviewDraft.endLine}` : ""}
+            </span>
+            <div className="code-review-kind-pills">
+              {([
+                ["bug", "缺陷"],
+                ["risk", "风险"],
+                ["suggestion", "建议"],
+                ["question", "疑问"]
+              ] as const).map(([k, label]) => (
+                <button
+                  key={k}
+                  type="button"
+                  className={`code-review-kind-pill is-${k} ${reviewDraft.kind === k ? "is-active" : ""}`}
+                  onClick={() => setReviewDraft((prev) => (prev ? { ...prev, kind: k } : prev))}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="code-review-close"
+              onClick={() => setReviewDraft(null)}
+              aria-label="取消批注"
+            >
+              <X size={13} />
+            </button>
+          </div>
+          <textarea
+            className="code-review-textarea"
+            rows={3}
+            autoFocus
+            placeholder="写下问题原因或期望修复方式（Ctrl+Enter 保存）…"
+            value={reviewDraft.comment}
+            onChange={(e) =>
+              setReviewDraft((prev) => (prev ? { ...prev, comment: e.target.value } : prev))
+            }
+            onKeyDown={(e) => {
+              if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && reviewDraft.comment.trim() && !savingReview) {
+                e.preventDefault();
+                setSavingReview(true);
+                void Promise.resolve(
+                  onAddReviewAnnotation({
+                    file: reviewDraft.file,
+                    startLine: reviewDraft.startLine,
+                    endLine: reviewDraft.endLine,
+                    kind: reviewDraft.kind,
+                    comment: reviewDraft.comment.trim(),
+                    codeSnippet: reviewDraft.codeSnippet,
+                    stepIndex: activeStep?.index
+                  })
+                ).finally(() => {
+                  setSavingReview(false);
+                  setReviewDraft(null);
+                });
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                setReviewDraft(null);
+              }
+            }}
+          />
+          <div className="code-review-composer-foot">
+            <span className="code-review-hint">保存后可在顶部「Review 清单」一键生成 Fix Prompt</span>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={!reviewDraft.comment.trim() || savingReview}
+              onClick={() => {
+                if (!reviewDraft.comment.trim() || savingReview) return;
+                setSavingReview(true);
+                void Promise.resolve(
+                  onAddReviewAnnotation({
+                    file: reviewDraft.file,
+                    startLine: reviewDraft.startLine,
+                    endLine: reviewDraft.endLine,
+                    kind: reviewDraft.kind,
+                    comment: reviewDraft.comment.trim(),
+                    codeSnippet: reviewDraft.codeSnippet,
+                    stepIndex: activeStep?.index
+                  })
+                ).finally(() => {
+                  setSavingReview(false);
+                  setReviewDraft(null);
+                });
+              }}
+            >
+              保存批注
+            </button>
+          </div>
         </div>
       )}
 
@@ -2851,6 +3056,16 @@ export const CodeViewer = memo(function CodeViewer({
             })}
           </div>
         </div>
+      )}
+
+      {callHierarchyTarget && graph && (
+        <CallHierarchyPanel
+          graph={graph}
+          target={callHierarchyTarget}
+          onSelectLocation={(file, line) => onSelectFile(file, line)}
+          onFocusSymbol={(file, symbol) => setCallHierarchyTarget({ file, symbol })}
+          onClose={() => setCallHierarchyTarget(null)}
+        />
       )}
 
       {touchingSteps.length > 0 && (

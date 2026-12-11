@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronRight,
+  Compass,
   FileDiff,
   GitBranch,
   LoaderCircle,
@@ -69,6 +70,11 @@ interface ChangesOverviewModalProps {
     channel: ChatChannel,
     payload: { label: string; relPath?: string; diffText: string }
   ) => void;
+  onCreateGitWalkthrough?: (payload: {
+    scope: WorkspaceGitDiffScope;
+    ref?: string;
+  }) => Promise<unknown>;
+  creatingWalkthrough?: boolean;
 }
 
 export function ChangesOverviewModal({
@@ -79,7 +85,9 @@ export function ChangesOverviewModal({
   onClose,
   onSelectStep,
   onInspectFile,
-  onSendDiffToChat
+  onSendDiffToChat,
+  onCreateGitWalkthrough,
+  creatingWalkthrough = false
 }: ChangesOverviewModalProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const hasSessionEdits = Boolean(sessionId && summary && summary.totalEditSteps > 0);
@@ -330,6 +338,22 @@ export function ChangesOverviewModal({
               </form>
             )}
             <div className="changes-git-toolbar-right">
+              {Boolean(gitDiff?.files.length) && onCreateGitWalkthrough && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={creatingWalkthrough}
+                  title="按 AST 依赖拓扑排序（契约 → 上游依赖 → 下游调用方 → 测试）一键生成可步进审查导览"
+                  onClick={() => {
+                    void onCreateGitWalkthrough({
+                      scope: gitScope,
+                      ...(gitScope === "ref" ? { ref: gitSubmittedRef } : {})
+                    }).then(() => onClose());
+                  }}
+                >
+                  <Compass size={12} /> {creatingWalkthrough ? "生成导览中…" : "生成变更拓扑导览"}
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-sm"

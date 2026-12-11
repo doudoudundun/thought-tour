@@ -46,6 +46,9 @@ const LazyFolderBrowserModal = lazyWithReload(() =>
 const LazyQuickJumpModal = lazyWithReload(() =>
   import("./components/QuickJumpModal.js").then((m) => ({ default: m.QuickJumpModal }))
 );
+const LazyReviewQueueDrawer = lazyWithReload(() =>
+  import("./components/ReviewQueueDrawer.js").then((m) => ({ default: m.ReviewQueueDrawer }))
+);
 
 const MAX_STEPS_STORAGE_KEY = "thought-tour:actor-max-steps";
 
@@ -109,6 +112,7 @@ export function App() {
   const [changesOverviewTab, setChangesOverviewTab] = useState<ChangesOverviewTab | null>(null);
   const [folderBrowser, setFolderBrowser] = useState<{ initialDir?: string; notice?: string } | null>(null);
   const [quickJumpOpen, setQuickJumpOpen] = useState(false);
+  const [reviewQueueOpen, setReviewQueueOpen] = useState(false);
   const codePaneRef = useRef<HTMLDivElement | null>(null);
   const onPaneDockedRef = useRef<(pane: WorkbenchPaneId) => void>(() => {});
 
@@ -154,6 +158,7 @@ export function App() {
     setForkDraft(null);
     setChangesOverviewTab(null);
     setQuickJumpOpen(false);
+    setReviewQueueOpen(false);
   }, [wb.session?.id, wb.windowId]);
 
   // Global Ctrl+K / Cmd+K quick-jump palette shortcut
@@ -535,6 +540,15 @@ export function App() {
     setQuickJumpOpen(false);
   }, []);
 
+  const handleOpenReviewQueue = useCallback(() => {
+    setReviewQueueOpen(true);
+  }, []);
+
+  const handleExportInteractiveHtml = useCallback(
+    (targetSession: NonNullable<typeof wb.session>) => wb.exportInteractiveHtml(targetSession, theme),
+    [theme, wb.exportInteractiveHtml]
+  );
+
   const handleOpenChangesOverview = useCallback((initialTab?: ChangesOverviewTab) => {
     setChangesOverviewTab(initialTab ?? "git");
   }, []);
@@ -616,6 +630,14 @@ export function App() {
   );
   const isStreaming =
     wb.runningTask || wb.session?.status === "running" || wb.session?.status === "watching";
+  const reviewAnnotations = useMemo(
+    () => wb.session?.reviewAnnotations ?? [],
+    [wb.session?.reviewAnnotations]
+  );
+  const unresolvedReviewCount = useMemo(
+    () => reviewAnnotations.filter((item) => !item.resolved).length,
+    [reviewAnnotations]
+  );
 
   const renderPane = useCallback(
     (pane: WorkbenchPaneId): DockPaneDescriptor => {
@@ -650,6 +672,9 @@ export function App() {
                       onSelectStep={handleCodeSelectStep}
                       onAskSelection={askSelection}
                       onSendToNarrator={handleSendToNarratorFromCode}
+                      reviewAnnotations={reviewAnnotations}
+                      onAddReviewAnnotation={wb.addReviewAnnotation}
+                      onOpenReviewQueue={handleOpenReviewQueue}
                     />
                   </Suspense>
                 </div>
@@ -716,6 +741,7 @@ export function App() {
                 onForkStep={handleOpenForkModal}
                 onFocusStage={handleFocusStage}
                 onAnalyzeStage={handleAnalyzeStage}
+                onExportInteractiveHtml={handleExportInteractiveHtml}
               />
             ) : (
               <div className="dock-empty-pane">
@@ -921,8 +947,11 @@ export function App() {
       handleTogglePinBlast,
       handleCloseChatPane,
       handleOpenHandoffDrawer,
+      handleOpenReviewQueue,
+      handleExportInteractiveHtml,
       handleChatAnalyzeSession,
       requestVsCodePickAttachments,
+      reviewAnnotations,
       wb
     ]
   );
@@ -976,6 +1005,11 @@ export function App() {
         onOpenDshDrawer={handleOpenDshDrawer}
         onOpenConfigDrawer={handleOpenConfigDrawer}
         onOpenQuickJump={handleOpenQuickJump}
+        unresolvedReviewCount={unresolvedReviewCount}
+        totalReviewCount={reviewAnnotations.length}
+        onOpenReviewQueue={handleOpenReviewQueue}
+        releaseUpdate={wb.releaseUpdate}
+        onDismissReleaseUpdate={wb.dismissReleaseUpdate}
       />
 
       {wb.error && (
@@ -1030,6 +1064,7 @@ export function App() {
         actorMaxSteps={actorMaxSteps}
         isStreaming={isStreaming}
         isVsCodeEmbed={embedParams.isVsCodeEmbed}
+        theme={theme}
         actorAttachments={actorAttachments}
         narratorAttachments={narratorAttachments}
         onChangeChatMode={setChatMode}
@@ -1071,6 +1106,13 @@ export function App() {
               handleInspectFile(file);
             }}
             onSendDiffToChat={handleSendDiffToChat}
+            onCreateGitWalkthrough={async (payload) => {
+              const created = await wb.createGitWalkthrough(payload);
+              if (created) {
+                setChangesOverviewTab(null);
+              }
+            }}
+            creatingWalkthrough={wb.creatingGitWalkthrough}
           />
         </Suspense>
       )}
@@ -1126,6 +1168,29 @@ export function App() {
             onClose={handleCloseQuickJump}
             onSelectStep={handleSelectStepVoid}
             onSelectFile={handleInspectFile}
+          />
+        </Suspense>
+      )}
+
+      {reviewQueueOpen && (
+        <Suspense fallback={null}>
+          <LazyReviewQueueDrawer
+            open={reviewQueueOpen}
+            sessionTitle={wb.session?.title}
+            annotations={reviewAnnotations}
+            onClose={() => setReviewQueueOpen(false)}
+            onJumpToLocation={(file, line) => {
+              revealChangesCodePane();
+              handleInspectFile(file, line);
+              setReviewQueueOpen(false);
+            }}
+            onToggleResolved={wb.toggleReviewAnnotation}
+            onDelete={wb.deleteReviewAnnotation}
+            onDispatchFixPrompt={async (prompt) => {
+              setReviewQueueOpen(false);
+              openChat("actor");
+              await handleSendActor(prompt, false);
+            }}
           />
         </Suspense>
       )}

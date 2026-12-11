@@ -174,4 +174,26 @@ describe("syntaxHighlight tokenizer", () => {
     expect(pairs(csLines[3])).toContain("type:string");
     expect(pairs(csLines[4])).toContain("kw:#endregion");
   });
+
+  it("tokenizes Rust lifetimes, attributes, raw strings, macros, and builtin types", () => {
+    const rsLines = tokenizeDocument(
+      [
+        "#[derive(Debug, Clone)]",
+        "pub struct Server<'a> { host: &'a str }",
+        `pub fn greet() -> Result<String, ()> { println!(r#"hi"#); Ok(String::from('x')) }`
+      ].join("\n"),
+      "rust"
+    );
+    expect(pairs(rsLines[0])).toEqual(["tag:#[derive(Debug, Clone)]"]);
+    expect(pairs(rsLines[1])).toContain("kw:pub");
+    expect(pairs(rsLines[1])).toContain("kw:struct");
+    expect(pairs(rsLines[1])).toContain("type:Server");
+    expect(pairs(rsLines[1])).toContain("attr:'a");
+    expect(pairs(rsLines[1])).toContain("type:str");
+    expect(pairs(rsLines[2])).toContain("fn:greet");
+    expect(pairs(rsLines[2])).toContain("type:Result");
+    expect(pairs(rsLines[2])).toContain("fn:println!");
+    expect(pairs(rsLines[2])).toContain('str:r#"hi"#');
+    expect(pairs(rsLines[2])).toContain("str:'x'");
+  });
 });

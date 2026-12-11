@@ -6,6 +6,7 @@ import {
   Compass,
   Copy,
   Download,
+  FileCode2,
   Flame,
   HelpCircle,
   Search,
@@ -17,6 +18,7 @@ import type { SessionPhase, SessionStageKind, StepActionKind, SubagentRunSummary
 import { SubagentRunCard } from "../../components/SubagentRunCard.js";
 import { DiffCounts } from "../../components/UnifiedDiff.js";
 import { downloadStageMarkdown, downloadTourMarkdown } from "../../lib/exportTour.js";
+import { downloadInteractiveTourHtml } from "../../lib/exportInteractiveHtml.js";
 import type { ReadingOrderModel, StepOrderMode } from "../../lib/readingOrder.js";
 import { SUBAGENT_STATUS_LABELS, type StepEvidenceResult } from "../../lib/stepPresentation.js";
 import {
@@ -119,6 +121,7 @@ export interface GuidePopoversProps {
   onFocusStage?: (phase: SessionPhase) => void;
   onAnalyzeStage?: (phase: SessionPhase) => void;
   onOpenIntentOverlay?: () => void;
+  onExportInteractiveHtml?: (session: TourSession) => Promise<void> | void;
   onClose: () => void;
 }
 
@@ -171,6 +174,7 @@ export function GuidePopovers({
   onFocusStage,
   onAnalyzeStage,
   onOpenIntentOverlay,
+  onExportInteractiveHtml,
   onClose
 }: GuidePopoversProps) {
   if (popover === "none") return null;
@@ -377,15 +381,32 @@ export function GuidePopovers({
                 </button>
               )}
               {session && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => downloadTourMarkdown(session)}
-                  title="导出当前完整导览报告 (.md)"
-                >
-                  <Download size={12} />
-                  <span>导出 .md</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => downloadTourMarkdown(session)}
+                    title="导出当前完整导览报告 (.md)"
+                  >
+                    <Download size={12} />
+                    <span>导出 .md</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      if (onExportInteractiveHtml) {
+                        void onExportInteractiveHtml(session);
+                      } else {
+                        downloadInteractiveTourHtml(session);
+                      }
+                    }}
+                    title="导出单文件离线交互式导览网页 (.html)，包含探索图谱、源码、解说卡片与批注"
+                  >
+                    <FileCode2 size={12} />
+                    <span>导出 .html</span>
+                  </button>
+                </>
               )}
               <button
                 type="button"

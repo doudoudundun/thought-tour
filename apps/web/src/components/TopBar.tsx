@@ -6,6 +6,7 @@ import {
   ExternalLink,
   FileDiff,
   FileUp,
+  Flag,
   FolderGit2,
   FolderOpen,
   FolderTree,
@@ -28,6 +29,7 @@ import type {
   ChatChannel,
   ClientsStatus,
   CodeGraph,
+  ReleaseCheckResponse,
   SessionChangeSummary,
   TourSession,
   WorkspaceWindowSummary
@@ -89,6 +91,11 @@ interface TopBarProps {
   onOpenDshDrawer: () => void;
   onOpenConfigDrawer: () => void;
   onOpenQuickJump?: () => void;
+  unresolvedReviewCount?: number;
+  totalReviewCount?: number;
+  onOpenReviewQueue?: () => void;
+  releaseUpdate?: ReleaseCheckResponse | null;
+  onDismissReleaseUpdate?: () => void;
 }
 
 function IconTooltip({
@@ -154,7 +161,12 @@ export const TopBar = memo(function TopBar({
   onOpenHandoffDrawer,
   onOpenDshDrawer,
   onOpenConfigDrawer,
-  onOpenQuickJump
+  onOpenQuickJump,
+  unresolvedReviewCount = 0,
+  totalReviewCount = 0,
+  onOpenReviewQueue,
+  releaseUpdate = null,
+  onDismissReleaseUpdate
 }: TopBarProps) {
   const [repoOpen, setRepoOpen] = useState(false);
   const [windowsOpen, setWindowsOpen] = useState(false);
@@ -923,6 +935,45 @@ export const TopBar = memo(function TopBar({
               </div>
             )}
           </div>
+        )}
+        {releaseUpdate?.hasUpdate && releaseUpdate.latestVersion && releaseUpdate.releaseUrl && (
+          <div className="topbar-update-pill" role="status">
+            <a
+              href={releaseUpdate.releaseUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={`发现 ThoughtTour 新版 v${releaseUpdate.latestVersion}（当前 v${releaseUpdate.currentVersion}），点击前往 GitHub Release 下载`}
+            >
+              新版 v{releaseUpdate.latestVersion}
+            </a>
+            {onDismissReleaseUpdate && (
+              <button
+                type="button"
+                className="topbar-update-dismiss"
+                onClick={onDismissReleaseUpdate}
+                aria-label="忽略此版本提示"
+                title="忽略此版本提示"
+              >
+                <X size={10} />
+              </button>
+            )}
+          </div>
+        )}
+        {onOpenReviewQueue && totalReviewCount > 0 && (
+          <button
+            type="button"
+            className={`topbar-review-btn has-tooltip${unresolvedReviewCount > 0 ? " has-pending" : ""}`}
+            onClick={onOpenReviewQueue}
+            aria-label={`Review 批注清单（待处理 ${unresolvedReviewCount}）`}
+          >
+            <Flag size={13} />
+            <span>Review {unresolvedReviewCount > 0 ? unresolvedReviewCount : totalReviewCount}</span>
+            <IconTooltip
+              title="Review 批注与 Fix Prompt"
+              desc={`待处理 ${unresolvedReviewCount} / 共 ${totalReviewCount} 条，一键生成修复指令`}
+              align="right"
+            />
+          </button>
         )}
         {onOpenHandoffDrawer && (
           <button

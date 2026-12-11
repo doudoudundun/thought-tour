@@ -82,10 +82,13 @@ import {
   type ReasoningEffort,
   type RemoteModelListResponse,
   type RepoMemoryEntry,
+  type ReviewAnnotation,
+  type ReviewAnnotationKind,
   type SavedSessionSummary,
   type ServerWsEvent,
   type SessionDossier,
   type SessionForkOrigin,
+  type SessionSearchResponse,
   type FilteredNoiseStepRecord,
   type StepNoiseClassification,
   type StepNoiseReason,
@@ -713,6 +716,28 @@ export class WorkbenchState {
     return list.map((item) => {
       const owner = this.windowHooks?.findSessionOwner(item.id);
       return owner ? { ...item, openInWindowId: owner.id } : item;
+    });
+  }
+
+  async searchSavedSessions(
+    query: string,
+    options: { repoRoot?: string; limit?: number } = {}
+  ): Promise<SessionSearchResponse> {
+    if (this.windowHooks) {
+      await this.windowHooks.flushAllSessions();
+    } else {
+      await this.flushSession();
+    }
+    const result = await this.sessionHistory.search(query, options);
+    if (!this.windowHooks) return this.safe(result);
+    return this.safe({
+      ...result,
+      hits: result.hits.map((hit) => {
+        const owner = this.windowHooks?.findSessionOwner(hit.session.id);
+        return owner
+          ? { ...hit, session: { ...hit.session, openInWindowId: owner.id } }
+          : hit;
+      })
     });
   }
 
@@ -1988,6 +2013,74 @@ export class WorkbenchState {
     this.scheduleSessionSave();
     this.broadcast({ type: "step.notes", stepIndex, pinnedNotes });
     return pinnedNotes;
+  }
+
+  addReviewAnnotation(
+    session: TourSession,
+    input: {
+      file: string;
+      startLine: number;
+      endLine: number;
+      kind: ReviewAnnotationKind;
+      comment: string;
+      codeSnippet?: string;
+      stepIndex?: number;
+    }
+  ): { annotation: ReviewAnnotation; reviewAnnotations: ReviewAnnotation[] } {
+    if (this.session !== session) throw new InputError("No active session", 404);
+    const comment = this.redact(input.comment.trim()).slice(0, 4_000).trim();
+    if (!comment) throw new InputError("Invalid review comment");
+    const codeSnippet = input.codeSnippet
+      ? this.redact(input.codeSnippet.trim()).slice(0, 2_000)
+      : undefined;
+    const now = new Date().toISOString();
+    const annotation: ReviewAnnotation = {
+      id: randomUUID(),
+      file: input.file,
+      startLine: input.startLine,
+      endLine: Math.max(input.startLine, input.endLine),
+      kind: input.kind,
+      comment,
+      ...(codeSnippet ? { codeSnippet } : {}),
+      ...(input.stepIndex !== undefined ? { stepIndex: input.stepIndex } : {}),
+      resolved: false,
+      createdAt: now
+    };
+    const reviewAnnotations = [...(session.reviewAnnotations ?? []), annotation].slice(-100);
+    session.reviewAnnotations = reviewAnnotations;
+    session.updatedAt = now;
+    this.scheduleSessionSave();
+    this.broadcast({ type: "session.reviews", reviewAnnotations });
+    return { annotation, reviewAnnotations };
+  }
+
+  toggleReviewAnnotation(
+    session: TourSession,
+    annotationId: string,
+    resolved?: boolean
+  ): ReviewAnnotation[] {
+    if (this.session !== session) throw new InputError("No active session", 404);
+    const list = session.reviewAnnotations ?? [];
+    const idx = list.findIndex((item) => item.id === annotationId);
+    if (idx < 0) throw new InputError("Review annotation not found", 404);
+    const next = list.map((item, i) =>
+      i === idx ? { ...item, resolved: resolved ?? !item.resolved } : item
+    );
+    session.reviewAnnotations = next;
+    session.updatedAt = new Date().toISOString();
+    this.scheduleSessionSave();
+    this.broadcast({ type: "session.reviews", reviewAnnotations: next });
+    return next;
+  }
+
+  deleteReviewAnnotation(session: TourSession, annotationId: string): ReviewAnnotation[] {
+    if (this.session !== session) throw new InputError("No active session", 404);
+    const next = (session.reviewAnnotations ?? []).filter((item) => item.id !== annotationId);
+    session.reviewAnnotations = next;
+    session.updatedAt = new Date().toISOString();
+    this.scheduleSessionSave();
+    this.broadcast({ type: "session.reviews", reviewAnnotations: next });
+    return next;
   }
 
   select(index: number, disableFollow = true): void {

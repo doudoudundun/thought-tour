@@ -119,6 +119,7 @@ interface GuideDockProps {
   onForkStep?: (stepIndex: number) => void;
   onFocusStage?: (phase: SessionPhase) => void;
   onAnalyzeStage?: (phase: SessionPhase) => void;
+  onExportInteractiveHtml?: (session: TourSession) => Promise<void> | void;
 }
 
 function renderActionIcon(kind: StepActionKind) {
@@ -185,7 +186,8 @@ export const GuideDock = memo(function GuideDock({
   onAskStep,
   onForkStep,
   onFocusStage,
-  onAnalyzeStage
+  onAnalyzeStage,
+  onExportInteractiveHtml
 }: GuideDockProps) {
   const [renarrating, setRenarrating] = useState(false);
   const [copiedStep, setCopiedStep] = useState<string | null>(null);
@@ -1122,6 +1124,7 @@ export const GuideDock = memo(function GuideDock({
         onFocusStage={onFocusStage}
         onAnalyzeStage={onAnalyzeStage}
         onOpenIntentOverlay={onOpenIntentOverlay}
+        onExportInteractiveHtml={onExportInteractiveHtml}
         onClose={closePopover}
       />
     </div>

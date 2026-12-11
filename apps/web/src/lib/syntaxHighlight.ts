@@ -620,8 +620,25 @@ const CSHARP_BUILTIN_TYPES = new Set([
   "TimeSpan"
 ]);
 
-const FN_DECL_KWS = new Set(["function", "def", "func", "fun"]);
-const TYPE_DECL_KWS = new Set(["interface", "class", "type", "enum", "struct", "union", "object", "record", "typealias"]);
+const RUST_KEYWORDS = new Set([
+  "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else",
+  "enum", "extern", "fn", "for", "if", "impl", "in", "let", "loop", "match",
+  "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static",
+  "struct", "super", "trait", "type", "union", "unsafe", "use", "where", "while"
+]);
+
+const RUST_LITERALS = new Set(["true", "false"]);
+
+const RUST_BUILTIN_TYPES = new Set([
+  "bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "isize",
+  "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64",
+  "String", "Vec", "Option", "Result", "Box", "Arc", "Rc", "Mutex", "RwLock",
+  "Path", "PathBuf", "HashMap", "HashSet", "BTreeMap", "BTreeSet", "Duration",
+  "Instant", "Cow", "Pin", "Future", "Some", "None", "Ok", "Err"
+]);
+
+const FN_DECL_KWS = new Set(["function", "def", "func", "fun", "fn"]);
+const TYPE_DECL_KWS = new Set(["interface", "class", "type", "enum", "struct", "union", "object", "record", "typealias", "trait"]);
 const PROP_CTX_BEFORE = new Set(["", "{", ",", ";", "(", "readonly", "public", "private", "protected"]);
 const JSX_BEFORE = new Set(["", "return", "=>", "(", "[", "{", "}", ">", ",", "?", ":", "=", "&&", "||", "!", ";"]);
 
@@ -735,7 +752,7 @@ function lookaheadJsxOpen(line: string, ltIndex: number, prevSig: string): boole
 
 function scanScriptLine(
   line: string,
-  lang: "ts" | "py" | "go" | "kt" | "java" | "cpp" | "cs" | "other",
+  lang: "ts" | "py" | "go" | "rs" | "kt" | "java" | "cpp" | "cs" | "other",
   state: LexerState
 ): SyntaxToken[] {
   const out: SyntaxToken[] = [];
@@ -748,43 +765,49 @@ function scanScriptLine(
       ? PY_KEYWORDS
       : lang === "go"
         ? GO_KEYWORDS
-        : lang === "kt"
-          ? KOTLIN_KEYWORDS
-          : lang === "java"
-            ? JAVA_KEYWORDS
-            : lang === "cpp"
-              ? CPP_KEYWORDS
-              : lang === "cs"
-                ? CSHARP_KEYWORDS
-                : TS_KEYWORDS;
+        : lang === "rs"
+          ? RUST_KEYWORDS
+          : lang === "kt"
+            ? KOTLIN_KEYWORDS
+            : lang === "java"
+              ? JAVA_KEYWORDS
+              : lang === "cpp"
+                ? CPP_KEYWORDS
+                : lang === "cs"
+                  ? CSHARP_KEYWORDS
+                  : TS_KEYWORDS;
   const litSet =
     lang === "py"
       ? PY_LITERALS
       : lang === "go"
         ? GO_LITERALS
-        : lang === "kt"
-          ? KOTLIN_LITERALS
-          : lang === "java"
-            ? JAVA_LITERALS
-            : lang === "cpp"
-              ? CPP_LITERALS
-              : lang === "cs"
-                ? CSHARP_LITERALS
-                : TS_LITERALS;
+        : lang === "rs"
+          ? RUST_LITERALS
+          : lang === "kt"
+            ? KOTLIN_LITERALS
+            : lang === "java"
+              ? JAVA_LITERALS
+              : lang === "cpp"
+                ? CPP_LITERALS
+                : lang === "cs"
+                  ? CSHARP_LITERALS
+                  : TS_LITERALS;
   const builtinTypes =
     lang === "py"
       ? PY_BUILTIN_TYPES
       : lang === "go"
         ? GO_BUILTIN_TYPES
-        : lang === "kt"
-          ? KOTLIN_BUILTIN_TYPES
-          : lang === "java"
-            ? JAVA_BUILTIN_TYPES
-            : lang === "cpp"
-              ? CPP_BUILTIN_TYPES
-              : lang === "cs"
-                ? CSHARP_BUILTIN_TYPES
-                : TS_BUILTIN_TYPES;
+        : lang === "rs"
+          ? RUST_BUILTIN_TYPES
+          : lang === "kt"
+            ? KOTLIN_BUILTIN_TYPES
+            : lang === "java"
+              ? JAVA_BUILTIN_TYPES
+              : lang === "cpp"
+                ? CPP_BUILTIN_TYPES
+                : lang === "cs"
+                  ? CSHARP_BUILTIN_TYPES
+                  : TS_BUILTIN_TYPES;
 
   while (i < line.length) {
     if (state.blockComment === "c") {
@@ -986,6 +1009,51 @@ function scanScriptLine(
       continue;
     }
 
+    // Rust raw strings r#"..."# / br#"..."#, attributes #[...], and lifetimes 'a vs char literals 'x'
+    if (lang === "rs") {
+      if (ch === "#" && (line[i + 1] === "[" || (line[i + 1] === "!" && line[i + 2] === "["))) {
+        const closeBracket = line.indexOf("]", i);
+        const end = closeBracket > i ? closeBracket + 1 : line.length;
+        pushToken(out, "tag", line.slice(i, end));
+        i = end;
+        prevSig = "tag";
+        prevKind = "tag";
+        continue;
+      }
+      if ((ch === "r" || (ch === "b" && line[i + 1] === "r")) && (line[i + 1] === '"' || line[i + 1] === "#" || line[i + 2] === '"' || line[i + 2] === "#")) {
+        const rawMatch = /^b?r(#*)"/.exec(line.slice(i));
+        if (rawMatch) {
+          const closing = '"' + rawMatch[1];
+          const closeIdx = line.indexOf(closing, i + rawMatch[0].length);
+          const end = closeIdx >= 0 ? closeIdx + closing.length : line.length;
+          pushToken(out, "str", line.slice(i, end));
+          i = end;
+          prevSig = '"';
+          prevKind = "str";
+          continue;
+        }
+      }
+      if (ch === "'") {
+        // Char literal: 'a' or '\n' or '\x7f'; otherwise lifetime/label: 'a, 'static, '_
+        const charMatch = /^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\])'/.exec(line.slice(i));
+        if (charMatch) {
+          pushToken(out, "str", charMatch[0]);
+          i += charMatch[0].length;
+          prevSig = "'";
+          prevKind = "str";
+          continue;
+        }
+        const lifeMatch = /^'[A-Za-z_][A-Za-z0-9_]*/.exec(line.slice(i));
+        if (lifeMatch) {
+          pushToken(out, "attr", lifeMatch[0]);
+          i += lifeMatch[0].length;
+          prevSig = lifeMatch[0];
+          prevKind = "attr";
+          continue;
+        }
+      }
+    }
+
     // Strings
     if (ch === '"' || ch === "'") {
       const end = readQuoted(line, i, ch);
@@ -1083,6 +1151,14 @@ function scanScriptLine(
         kind = "fn";
       } else if (builtinTypes.has(word) || isPascalCase(word)) {
         kind = "type";
+      }
+
+      if (lang === "rs" && nextCh === "!") {
+        pushToken(out, "fn", word + "!");
+        i = nextWs + 1;
+        prevSig = word + "!";
+        prevKind = "fn";
+        continue;
       }
 
       pushToken(out, kind, word);
@@ -1497,6 +1573,8 @@ export function tokenizeDocument(
         return scanScriptLine(line, "py", state);
       case "go":
         return scanScriptLine(line, "go", state);
+      case "rust":
+        return scanScriptLine(line, "rs", state);
       case "kotlin":
         return scanScriptLine(line, "kt", state);
       case "java":

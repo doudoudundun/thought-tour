@@ -2469,3 +2469,424 @@
   background: var(--accent-soft);
   color: var(--accent);
 }
+
+/* Symbol outline Call Hierarchy trigger */
+.symbol-row-wrap {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.symbol-row-wrap > .symbol-row {
+  flex: 1;
+  min-width: 0;
+}
+
+.symbol-call-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: color 0.14s, background 0.14s, border-color 0.14s;
+}
+
+.symbol-call-btn:hover,
+.symbol-call-btn:focus-visible {
+  color: var(--teal);
+  background: var(--teal-soft);
+  border-color: var(--term-symbol-border);
+  outline: none;
+}
+
+/* Function-level Call Hierarchy Panel */
+.call-hierarchy-panel {
+  flex: none;
+  border-bottom: 1px solid var(--border-strong);
+  background: var(--bg-panel-elevated);
+  display: flex;
+  flex-direction: column;
+  max-height: min(260px, 38vh);
+}
+
+.call-hierarchy-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.call-hierarchy-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-strong);
+}
+
+.call-hierarchy-title svg {
+  flex: none;
+  color: var(--teal);
+}
+
+.call-hierarchy-title strong {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.call-hierarchy-target-loc {
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+.call-hierarchy-target-loc:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.call-hierarchy-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.call-hierarchy-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.call-hierarchy-tab:hover {
+  color: var(--text-strong);
+  border-color: var(--border-strong);
+}
+
+.call-hierarchy-tab.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.call-hierarchy-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.call-hierarchy-close:hover {
+  background: var(--bg-hover);
+  color: var(--text-strong);
+}
+
+.call-hierarchy-body {
+  overflow-y: auto;
+  padding: 6px 10px 8px;
+}
+
+.call-hierarchy-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.call-hierarchy-list.is-depth-1,
+.call-hierarchy-list.is-depth-2,
+.call-hierarchy-list.is-depth-3 {
+  margin-left: 16px;
+  padding-left: 8px;
+  border-left: 1px dashed var(--border-strong);
+}
+
+.call-hierarchy-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.call-hierarchy-toggle,
+.call-hierarchy-spacer {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.call-hierarchy-toggle {
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.call-hierarchy-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text-strong);
+}
+
+.call-hierarchy-jump {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.call-hierarchy-jump:hover {
+  background: var(--bg-hover);
+  border-color: var(--border);
+}
+
+.call-hierarchy-sym {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.call-hierarchy-kind {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--bg-inset);
+  color: var(--text-muted);
+}
+
+.call-hierarchy-kind.is-call {
+  background: var(--teal-soft);
+  color: var(--teal);
+}
+
+.call-hierarchy-kind.is-type {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.call-hierarchy-loc {
+  margin-left: auto;
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+
+.call-hierarchy-pivot {
+  flex: none;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg-inset);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.call-hierarchy-pivot:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.call-hierarchy-empty {
+  padding: 8px 6px;
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+
+/* Inline Review Annotation trigger & composer */
+.code-selection-ask-pill.is-review {
+  border-color: var(--amber-border);
+  color: var(--amber);
+}
+
+.code-selection-ask-pill.is-review:hover {
+  background: var(--amber-soft);
+  color: var(--text-strong);
+}
+
+.code-external.is-review-badge {
+  border: 1px solid var(--amber-border);
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.code-external.is-review-badge:hover {
+  filter: brightness(1.08);
+  color: var(--text-strong);
+}
+
+.code-review-composer {
+  position: absolute;
+  z-index: calc(var(--z-pane-popover) + 2);
+  width: min(380px, calc(100% - 24px));
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--amber-border);
+  background: var(--bg-surface-solid);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  animation: fadeSlideDown 140ms ease-out;
+}
+
+.code-review-composer-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.code-review-composer-loc {
+  font-size: 11px;
+  color: var(--text-strong);
+  font-weight: 600;
+}
+
+.code-review-kind-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.code-review-kind-pill {
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.code-review-kind-pill.is-active.is-bug {
+  border-color: rgba(251, 113, 133, 0.5);
+  background: var(--rose-soft);
+  color: var(--rose);
+}
+
+.code-review-kind-pill.is-active.is-risk {
+  border-color: var(--amber-border);
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.code-review-kind-pill.is-active.is-suggestion {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.code-review-kind-pill.is-active.is-question {
+  border-color: var(--term-symbol-border);
+  background: var(--teal-soft);
+  color: var(--teal);
+}
+
+.code-review-close {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.code-review-close:hover {
+  background: var(--bg-hover);
+  color: var(--text-strong);
+}
+
+.code-review-textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 64px;
+  padding: 8px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-inset);
+  color: var(--text-strong);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.5;
+  outline: none;
+}
+
+.code-review-textarea:focus {
+  border-color: var(--accent-border);
+}
+
+.code-review-composer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.code-review-hint {
+  font-size: 11px;
+  color: var(--text-dim);
+}

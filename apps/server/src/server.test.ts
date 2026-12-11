@@ -1530,7 +1530,7 @@ describe("ThoughtTour server", () => {
       version: number;
       entries: Record<string, { mtimeMs: number; size: number; summary: SavedSessionSummary }>;
     };
-    expect(indexBefore.version).toBe(1);
+    expect(indexBefore.version).toBe(2);
     expect(indexBefore.entries[created.id]?.summary.stepCount).toBe(7);
 
     // Replace summary inside .index.json without touching session file -> second GET /api/sessions uses cached summary
