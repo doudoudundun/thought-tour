@@ -4,7 +4,9 @@ import { open, readdir, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import {
+  hasSecretPathSegment,
   isNoisePath,
+  isSecretPathSegment,
   parseUnifiedDiff,
   renderStepEditDiffUnified,
   type ChatAttachment,
@@ -33,14 +35,13 @@ const MAX_FILE_BYTES = 512 * 1024;
 const MAX_WORKSPACE_FILES = 2000;
 const runGit = promisify(execFile);
 export const MAX_DISCOVERED_CANDIDATES = 6;
-const SECRET_COMPONENT = /^(?:\.git|\.dsh|\.thought-tour|\.ssh|\.aws|\.gnupg|\.env(?:\..*)?|\.credentials(?:\..*)?|\.npmrc|\.netrc|id_(?:rsa|ed25519)|.*\.(?:pem|key|p12|pfx))$/i;
 
 export class RepositoryPathError extends Error {}
 
 export function relativeRepositoryPath(root: string, path: string): string {
   const rel = relative(root, path);
   if (!rel || rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)
-    || rel.split(sep).some((component) => SECRET_COMPONENT.test(component))) {
+    || hasSecretPathSegment(root) || hasSecretPathSegment(rel)) {
     throw new RepositoryPathError("Path is outside the allowed repository files");
   }
   return rel.split(sep).join("/");
@@ -67,7 +68,6 @@ export function createDiffFileContentResolver(root: string, redact = (text: stri
   return (path: string): string | undefined => {
     try {
       const realRoot = realpathSync(root);
-      if (realRoot.split(sep).some((component) => SECRET_COMPONENT.test(component))) return undefined;
       const requested = resolveRelative(realRoot, path);
       if (relativeRepositoryPath(realRoot, requested) !== path) return undefined;
       const absolutePath = realpathSync(requested);
@@ -200,7 +200,7 @@ async function probeTextFileInRepository(realRoot: string, path: string): Promis
 
 export async function listWorkspaceFiles(graph: CodeGraph): Promise<WorkspaceFilesResponse> {
   const repoRoot = graph.repoRoot;
-  if (await realpath(repoRoot) !== repoRoot || repoRoot.split(sep).some((component) => SECRET_COMPONENT.test(component))) {
+  if (await realpath(repoRoot) !== repoRoot || hasSecretPathSegment(repoRoot)) {
     throw new RepositoryPathError("Workspace path is no longer allowed");
   }
   const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
@@ -220,7 +220,7 @@ export async function listWorkspaceFiles(graph: CodeGraph): Promise<WorkspaceFil
 
     for (const entry of entries) {
       const name = entry.name;
-      if (SECRET_COMPONENT.test(name) || name === ".DS_Store") continue;
+      if (isSecretPathSegment(name) || name === ".DS_Store") continue;
       const absPath = resolve(dir, name);
       if (entry.isDirectory()) {
         if (!name.startsWith(".") && !isIgnoredDirectory(name) && await walk(absPath)) return true;
@@ -434,7 +434,7 @@ export async function observeTool(
           requestedMod.includes("\\") ||
           isAbsolute(requestedMod) ||
           /^[a-z]:/i.test(requestedMod) ||
-          requestedMod.split("/").some((part) => !part || part === "." || part === ".." || SECRET_COMPONENT.test(part))
+          requestedMod.split("/").some((part) => !part || part === "." || part === ".." || isSecretPathSegment(part))
         ) {
           throw new RepositoryPathError("Invalid module path");
         }

@@ -452,6 +452,7 @@ export function createCodexSessionFeed(
     const clean = raw.trim();
     if (!clean || isCodexBoilerplate(clean) || clean === lastUserPrompt) return;
     lastUserPrompt = clean;
+    lastAssistantText = "";
     acc.addUserPrompt(clean, ts);
   };
 
@@ -498,6 +499,8 @@ export function createCodexSessionFeed(
         } else if (evType === "agent_message") {
           const piece = first(payload.message, payload.text);
           if (piece) {
+            lastUserPrompt = "";
+            acc.recordTurnReply(piece);
             assistant = piece.slice(0, 16_000);
             acc.setThought(reasoning, assistant);
           }
@@ -514,7 +517,9 @@ export function createCodexSessionFeed(
         if (role === "user") {
           pushPrompt(bodyText, timestamp);
         } else if (role === "assistant" && bodyText && bodyText !== lastAssistantText) {
+          lastUserPrompt = "";
           lastAssistantText = bodyText;
+          acc.recordTurnReply(bodyText);
           assistant = bodyText.slice(0, 16_000);
           acc.setThought(reasoning, assistant);
           acc.emitThoughtMessage("message:" + index, timestamp, reasoning, assistant);

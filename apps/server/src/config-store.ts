@@ -46,6 +46,27 @@ export function validEndpointUrl(value: string): boolean {
   }
 }
 
+export function sameManualEndpoint(
+  saved: ModelEndpointConfig,
+  baseUrl: string,
+  apiStyle: ModelApiStyle | undefined
+): boolean {
+  if (saved.source !== "manual" ||
+    (saved.apiStyle ?? "openai-completions") !== (apiStyle ?? "openai-completions")) return false;
+  if (!saved.baseUrl || !baseUrl) return saved.baseUrl === baseUrl;
+  const normalize = (value: string) => {
+    const url = new URL(value);
+    url.pathname = url.pathname.replace(/\/+$/, "");
+    return url.href;
+  };
+  return validEndpointUrl(saved.baseUrl) && validEndpointUrl(baseUrl)
+    && normalize(saved.baseUrl) === normalize(baseUrl);
+}
+
+export function usableManualKey(value: string): string {
+  return /^(?:[•*]+|\[redacted\])$/i.test(value) ? "" : value;
+}
+
 export function textField(value: unknown, max: number): string {
   if (typeof value !== "string" || value.length > max) {
     throw new InputError("Invalid configuration text field");
@@ -173,20 +194,15 @@ export function updateEndpoint(
     }
     apiStyle = patch.apiStyle as ModelApiStyle;
   }
-  const providedKey = patch.apiKey !== undefined ? textField(patch.apiKey, 4096) : "";
-  const apiKey =
-    providedKey && !/^(?:[•*]+|\[redacted\])$/i.test(providedKey)
-      ? providedKey
-      : same
-        ? previous.apiKey
-        : "";
+  const providedKey = patch.apiKey !== undefined ? usableManualKey(textField(patch.apiKey, 4096)) : "";
+  const reuseCredentials = !providedKey && sameManualEndpoint(previous, baseUrl, apiStyle);
   return {
     source,
     ...(apiStyle ? { apiStyle } : {}),
     baseUrl,
-    apiKey,
+    apiKey: providedKey || (reuseCredentials ? previous.apiKey : ""),
     model: patch.model !== undefined ? textField(patch.model, 256) : same ? previous.model : "",
-    headers: patch.headers !== undefined ? validHeaders(patch.headers) : same ? previous.headers : undefined,
+    headers: patch.headers !== undefined ? validHeaders(patch.headers) : reuseCredentials ? previous.headers : undefined,
     reasoningEffort
   };
 }

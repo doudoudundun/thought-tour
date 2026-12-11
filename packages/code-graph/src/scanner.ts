@@ -1,14 +1,10 @@
 import { constants, type Stats } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { basename, extname, join, posix, relative, sep } from "node:path";
-import type { LanguageKind } from "@thought-tour/shared";
+import { hasSecretPathSegment, type LanguageKind } from "@thought-tour/shared";
 
 const IGNORED_DIRS = new Set([
   "node_modules",
-  ".git",
-  ".dsh",
-  ".ssh",
-  ".aws",
   "dist",
   "build",
   "out",
@@ -18,7 +14,6 @@ const IGNORED_DIRS = new Set([
   ".idea",
   ".kotlin",
   ".tmp",
-  ".claude",
   ".agents",
   ".ai",
   ".zcode",
@@ -37,7 +32,6 @@ const IGNORED_DIRS = new Set([
   ".venv",
   "venv",
   "vendor",
-  ".thought-tour",
   ".svelte-kit",
   ".cache",
   "target",
@@ -78,7 +72,6 @@ const BINARY_EXTENSIONS = new Set([
   ".lib", ".pdb", ".obj", ".pch", ".ilk", ".idb", ".suo", ".user"
 ]);
 const SCANNER_SKIPPED_EXTENSIONS = new Set([".svg", ".map", ".lock"]);
-const SECRET_COMPONENT = /^(?:\.(?:git|dsh|thought-tour|claude|codex|gemini|ssh|aws|gnupg|npmrc|netrc)|\.env(?:\..*)?|\.?credentials(?:\..*)?|\.?secrets?(?:\.ya?ml|\.json|\.toml)?|id_(?:rsa|ed25519|ecdsa|dsa)(?:\..*)?|.*\.(?:pem|key|p12|pfx))$/i;
 const MANIFEST =
   /(?:^|\/)(?:package\.json|go\.mod|[tj]sconfig[^/]*\.json|settings\.gradle(?:\.kts)?|build\.gradle(?:\.kts)?|CMakeLists\.txt|Android\.mk|Application\.mk|[^/]+\.csproj|[^/]+\.sln)$/i;
 const GRAPH_CONFIG = /^(?:settings\.gradle.*|build\.gradle.*|Cargo\.toml|pyproject\.toml)$/i;
@@ -182,16 +175,14 @@ export function detectLanguage(relPath: string): LanguageKind {
 }
 
 export function isIgnoredDirectory(name: string): boolean {
-  return IGNORED_DIRS.has(name.toLowerCase());
+  return hasSecretPathSegment(name) || IGNORED_DIRS.has(name.toLowerCase());
 }
 
 export function hasBinaryFileExtension(path: string): boolean {
   return BINARY_EXTENSIONS.has(extname(path).toLowerCase());
 }
 
-export function isSecretPath(path: string): boolean {
-  return path.split(/[\\/]/).some((part) => SECRET_COMPONENT.test(part.replace(/[. ]+$/, "")));
-}
+export { hasSecretPathSegment as isSecretPath };
 
 function skipDirectory(name: string, parent: string): boolean {
   const lower = name.toLowerCase();
@@ -200,7 +191,7 @@ function skipDirectory(name: string, parent: string): boolean {
 }
 
 function skipEntry(name: string): boolean {
-  return isSecretPath(name) || name === ".DS_Store" || name === "pnpm-lock.yaml"
+  return hasSecretPathSegment(name) || name === ".DS_Store" || name === "pnpm-lock.yaml"
     || name === "package-lock.json" || name.startsWith(".tmp");
 }
 
@@ -214,7 +205,7 @@ export function isGraphConfigPath(path: string): boolean {
 
 export function normalizeGraphRefreshPath(path: string): string | undefined {
   const input = path.replace(/\\/g, "/");
-  if (!input || posix.isAbsolute(input) || /[\x00-\x1f:]/.test(input) || isSecretPath(input)) return undefined;
+  if (!input || posix.isAbsolute(input) || /[\x00-\x1f:]/.test(input) || hasSecretPathSegment(input)) return undefined;
   const normalized = posix.normalize(input);
   if (normalized === "." || normalized === ".." || normalized.startsWith("../") || normalized.endsWith("/")) return undefined;
   const parts = normalized.split("/");

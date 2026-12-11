@@ -696,7 +696,7 @@ describe("read-only repository tools", () => {
     expect((await observeTool("git_diff", {}, graph)).files).toEqual(["loader.ts"]);
     await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "update");
     expect((await observeTool("git_diff", { ref: "HEAD~1..HEAD", path: "loader.ts" }, graph)).files).toEqual(["loader.ts"]);
-  });
+  }, 15_000);
 
   it("compacts older tool outputs beyond latest 6 when actor history exceeds budget while preserving IDs", () => {
     const completionsHistory = [

@@ -45,6 +45,7 @@ import {
   resolveProviderEndpoint,
   runAcpTextPrompt,
   type AgentHomes,
+  type DshSessionWatchUpdateMeta,
   type DshEndpoint
 } from "@thought-tour/trace-ingest";
 import {
@@ -98,7 +99,7 @@ import {
   type WorkspaceWindowSummary
 } from "@thought-tour/shared";
 import { ChatStreamBuffer, type ChatDelta } from "./chat-stream.js";
-import { InputError, validEndpointUrl } from "./config-store.js";
+import { InputError, sameManualEndpoint, usableManualKey, validEndpointUrl } from "./config-store.js";
 import { buildNarratorInput, NarrationScheduler } from "./narration-scheduler.js";
 import { SecretVault } from "./secrets.js";
 import { compactSubagentRuns, hasSessionContent, SESSION_ID, SessionHistory } from "./session-history.js";
@@ -336,15 +337,6 @@ export class WorkbenchState {
     return this.hub.updateConfig(raw);
   }
 
-  manualApiKey(role?: "actor" | "narrator"): string {
-    const roles: Array<"actor" | "narrator"> = role ? [role] : ["actor", "narrator"];
-    for (const item of roles) {
-      const configured = this.config[item];
-      if (configured.source === "manual" && configured.apiKey) return configured.apiKey;
-    }
-    return "";
-  }
-
   async fetchProviderModels(input: {
     source: "dsh" | "manual" | "acp";
     dshProviderId?: string;
@@ -354,6 +346,7 @@ export class WorkbenchState {
     baseUrl?: string;
     apiKey?: string;
     apiStyle?: ModelApiStyle;
+    headers?: Record<string, string> | null;
     role?: "actor" | "narrator";
   }): Promise<RemoteModelListResponse> {
     if (input.source === "acp") {
@@ -389,21 +382,15 @@ export class WorkbenchState {
     if (!baseUrl || !validEndpointUrl(baseUrl)) {
       throw new InputError("Invalid endpoint URL");
     }
-    const providedKey = (input.apiKey ?? "").trim();
-    const usableProvided =
-      providedKey && !/^(?:[•*]+|\[redacted\])$/i.test(providedKey) ? providedKey : "";
-    const savedKey = usableProvided ? "" : this.manualApiKey(input.role);
-    const apiKey = usableProvided || savedKey;
-    if (savedKey) this.secrets.add([savedKey]);
-
     const apiStyle: ModelApiStyle = input.apiStyle ?? "openai-completions";
     if (!["openai-completions", "openai-responses", "anthropic-messages"].includes(apiStyle)) {
       throw new InputError("Invalid API style");
     }
-    const headers =
-      !usableProvided && input.role && this.config[input.role].source === "manual"
-        ? this.config[input.role].headers ?? {}
-        : {};
+    const providedKey = usableManualKey((input.apiKey ?? "").trim());
+    const saved = input.role ? this.config[input.role] : undefined;
+    const reuse = !providedKey && saved && sameManualEndpoint(saved, baseUrl, apiStyle) ? saved : undefined;
+    const apiKey = providedKey || reuse?.apiKey || "";
+    const headers = (input.headers === undefined ? reuse?.headers : input.headers) ?? {};
     const result = await fetchRemoteProviderModels({ baseUrl, apiKey, headers, apiStyle });
     if (apiKey || Object.keys(headers).length > 0) {
       const vault = new SecretVault();
@@ -921,9 +908,7 @@ export class WorkbenchState {
         if (
           !session.dossier ||
           sessionMutated ||
-          dossierHasHighIssue ||
-          /探索定位\s*·\s*tests\b/.test(session.dossier.summary) ||
-          session.dossier.phases.some((phase) => /探索定位\s*·\s*tests\b/.test(phase.title))
+          dossierHasHighIssue
         ) {
           session.dossier = this.narrator.analyzeSessionInstant(input);
         } else if (
@@ -1176,6 +1161,11 @@ export class WorkbenchState {
       session.steps.length !== dossier.stepCount
     ) {
       return;
+    }
+    const language = this.config.narrator.language === "en" ? "en" : "zh";
+    if (dossier.source === "llm" &&
+      auditDossierQuality(dossier, session.steps, language).some((issue) => issue.severity === "high")) {
+      dossier = this.narrator.analyzeSessionInstant(this.dossierInput(session));
     }
     session.dossier = dossier;
     session.updatedAt = new Date().toISOString();
@@ -1469,7 +1459,7 @@ export class WorkbenchState {
   syncSessionTurns(
     session: TourSession,
     externalTurns?: readonly ConversationTurnSummary[]
-  ): void {
+  ): boolean {
     const byIndex = new Map<number, ConversationTurnSummary>();
     for (const t of session.turns ?? []) {
       if (t.turnIndex > 0) byIndex.set(t.turnIndex, { ...t });
@@ -1509,24 +1499,24 @@ export class WorkbenchState {
       }
     }
     const sorted = [...byIndex.values()].sort((a, b) => a.turnIndex - b.turnIndex);
-    if (sorted.length) {
-      session.turns = sorted;
-    }
+    if (!sorted.length || JSON.stringify(sorted) === JSON.stringify(session.turns)) return false;
+    session.turns = sorted;
+    return true;
   }
 
   syncExternalActorMessages(
     session: TourSession,
     stepsToSync: readonly TourStep[],
-    externalTurns?: readonly ConversationTurnSummary[]
+    externalTurns?: DshSessionWatchUpdateMeta["turns"]
   ): void {
-    if (this.session !== session || !stepsToSync.length) return;
-    const summarizeTurn = (turnSteps: readonly TourStep[]) => {
+    if (this.session !== session || (!stepsToSync.length && !externalTurns?.length)) return;
+    const summarizeTurn = (turnSteps: readonly TourStep[], reply?: string) => {
       const latest = [...turnSteps].reverse();
       const summary = latest.find((step) => step.actionKind === "summary" && step.assistantText)?.assistantText;
       const plan = latest.find((step) => step.toolName === "propose_edit")?.toolOutputPreview;
       const evidence = turnSteps.slice(-5).map((step) => step.toolSummary).join("\n");
       return {
-        content: (summary || plan || evidence || "No exploration steps were recorded.").slice(0, 8_000),
+        content: this.redact(reply || summary || plan || evidence).slice(0, 8_000),
         reasoning: latest.find((step) => step.rawReasoning)?.rawReasoning.slice(0, 4_000),
         stepRange: turnSteps.length
           ? { from: turnSteps[0].index, to: turnSteps[turnSteps.length - 1].index }
@@ -1536,41 +1526,43 @@ export class WorkbenchState {
       };
     };
 
-    const promptByTurn = new Map<number, string>();
-    for (const t of externalTurns ?? session.turns ?? []) {
-      if (t.turnIndex > 0 && t.prompt) promptByTurn.set(t.turnIndex, t.prompt);
-    }
-
-    const touchedTurns = [...new Set(
-      stepsToSync.map((s) => (typeof s.turnIndex === "number" && s.turnIndex > 0 ? s.turnIndex : 1))
-    )].sort((a, b) => a - b);
+    const turnByIndex = new Map((session.turns ?? []).map((turn) => [turn.turnIndex, turn]));
+    const externalByIndex = new Map((externalTurns ?? []).map((turn) => [turn.turnIndex, turn]));
+    const touchedTurns = [...new Set([
+      ...stepsToSync.map((s) => (typeof s.turnIndex === "number" && s.turnIndex > 0 ? s.turnIndex : 1)),
+      ...externalByIndex.keys()
+    ])].filter((index) => index > 0).sort((a, b) => a - b);
 
     for (const turnIdx of touchedTurns) {
       const allTurnSteps = session.steps.filter(
         (s) => (typeof s.turnIndex === "number" && s.turnIndex > 0 ? s.turnIndex : 1) === turnIdx
       );
-      if (!allTurnSteps.length) continue;
-      const summary = summarizeTurn(allTurnSteps);
-      const turnStart = allTurnSteps[0].index;
-      const turnEnd = allTurnSteps[allTurnSteps.length - 1].index;
-      const existingAssistant = (session.actorMessages ?? []).find(
-        (m) =>
-          m.role === "assistant" &&
-          m.stepRange &&
-          m.stepRange.from <= turnEnd &&
-          m.stepRange.to >= turnStart
+      const summary = summarizeTurn(allTurnSteps, externalByIndex.get(turnIdx)?.assistantText);
+      const messages = session.actorMessages ?? [];
+      const assistantIndex = messages.findIndex((message) =>
+        message.role === "assistant" && (message.turnIndex === turnIdx ||
+          (message.turnIndex === undefined && message.stepRange && summary.stepRange &&
+            message.stepRange.from <= summary.stepRange.to && message.stepRange.to >= summary.stepRange.from))
       );
-      if (existingAssistant) {
+      const existingAssistant = messages[assistantIndex];
+      const preceding = messages[assistantIndex - 1];
+      const existingUser = messages.find((message) => message.role === "user" && message.turnIndex === turnIdx)
+        ?? (preceding?.role === "user" ? preceding : undefined);
+      const externalPrompt = externalByIndex.get(turnIdx)?.prompt;
+      const prompt = this.redact(turnIdx === 1 && session.task ? session.task :
+        externalPrompt || turnByIndex.get(turnIdx)?.prompt || allTurnSteps[0]?.turnPrompt || `第 ${turnIdx} 轮对话`);
+      if (!existingUser) {
+        this.appendChatMessage(session, { channel: "actor", role: "user", content: prompt, turnIndex: turnIdx });
+      } else if (existingUser.turnIndex === turnIdx && externalPrompt && existingUser.content !== prompt) {
+        this.updateChatMessage(session, "actor", existingUser.id, { content: prompt });
+      }
+      if (!summary.content) continue;
+      if (!existingAssistant) {
+        this.appendChatMessage(session, { channel: "actor", role: "assistant", turnIndex: turnIdx, ...summary });
+      } else if (existingAssistant.content !== summary.content || existingAssistant.reasoning !== summary.reasoning ||
+        existingAssistant.stepRange?.from !== summary.stepRange?.from ||
+        existingAssistant.stepRange?.to !== summary.stepRange?.to) {
         this.updateChatMessage(session, "actor", existingAssistant.id, summary);
-      } else {
-        const prompt =
-          turnIdx === 1 && !(session.actorMessages?.length)
-            ? session.task
-            : (promptByTurn.get(turnIdx) ||
-                allTurnSteps[0].turnPrompt ||
-                (turnIdx === 1 ? session.task : `第 ${turnIdx} 轮对话`));
-        this.appendChatMessage(session, { channel: "actor", role: "user", content: prompt });
-        this.appendChatMessage(session, { channel: "actor", role: "assistant", ...summary });
       }
     }
   }
@@ -1635,10 +1627,13 @@ export class WorkbenchState {
             rollingHistory.push(item);
             cleanAdded.push(item);
           }
-          if (cleanAdded.length > 0) {
-            this.addStepsBatch(session, cleanAdded);
-            this.syncSessionTurns(session, meta?.turns);
-            this.syncExternalActorMessages(session, cleanAdded, meta?.turns);
+          const turnsChanged = this.syncSessionTurns(session, meta?.turns);
+          this.addStepsBatch(session, cleanAdded);
+          this.syncExternalActorMessages(session, cleanAdded, meta?.turns);
+          if (turnsChanged) {
+            session.updatedAt = new Date().toISOString();
+            this.scheduleSessionSave();
+            this.broadcast(this.sessionEvent());
           }
           this.syncSubagentRuns(session, meta?.subagentRuns);
         }).catch(() => undefined);
@@ -1723,15 +1718,16 @@ export class WorkbenchState {
       cleanAdded.push(item);
     }
 
+    const turnsChanged = this.syncSessionTurns(session, parsed.turns);
     if (cleanAdded.length > 0) {
       this.addStepsBatch(session, cleanAdded);
-      this.syncSessionTurns(session, parsed.turns);
-      this.syncExternalActorMessages(session, cleanAdded, parsed.turns);
       if (parsed.turns && parsed.turns.length > 1) {
         this.refreshDossier(session);
       }
-    } else if (metadataChanged || parsed.turns?.length) {
-      this.syncSessionTurns(session, parsed.turns);
+    }
+    this.syncExternalActorMessages(session, cleanAdded, parsed.turns);
+    if (metadataChanged || turnsChanged || cleanAdded.length) {
+      session.updatedAt = new Date().toISOString();
       this.scheduleSessionSave();
       this.broadcast(this.sessionEvent());
     }
@@ -1954,7 +1950,7 @@ export class WorkbenchState {
       throw new InputError("Step not found", 404);
     }
     if (typeof input.content !== "string") throw new InputError("Invalid note content");
-    const content = this.redact(input.content.trim().slice(0, 12_000));
+    const content = this.redact(input.content.trim()).slice(0, 12_000);
     if (!content) throw new InputError("Invalid note content");
     if (input.question !== undefined && typeof input.question !== "string") {
       throw new InputError("Invalid note question");
@@ -1962,7 +1958,7 @@ export class WorkbenchState {
     if (input.sourceMessageId !== undefined && typeof input.sourceMessageId !== "string") {
       throw new InputError("Invalid source message ID");
     }
-    const question = input.question ? this.redact(input.question.trim().slice(0, 1_000)) : undefined;
+    const question = input.question ? this.redact(input.question.trim()).slice(0, 1_000) : undefined;
     const sourceMessageId = input.sourceMessageId?.trim().slice(0, 200) || undefined;
     const now = new Date().toISOString();
     const note: StepPinnedNote = {

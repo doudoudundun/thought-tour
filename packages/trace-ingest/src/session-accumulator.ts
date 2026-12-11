@@ -136,11 +136,15 @@ export function pathInside(root: string, target: string): boolean {
   return rel !== "" && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
 }
 
+export interface ParsedAgentTurn extends ConversationTurnSummary {
+  assistantText?: string;
+}
+
 export interface ParsedAgentSession {
   meta: AgentSessionSummary;
   steps: TourStep[];
   userPrompts: string[];
-  turns?: ConversationTurnSummary[];
+  turns?: ParsedAgentTurn[];
   subagentRuns?: SubagentRunSummary[];
 }
 
@@ -161,8 +165,9 @@ export interface ToolResultRecord {
 export interface SessionAccumulator {
   readonly steps: TourStep[];
   readonly userPrompts: string[];
-  readonly turns: ConversationTurnSummary[];
+  readonly turns: ParsedAgentTurn[];
   addUserPrompt(rawPrompt: string, timestamp?: string): void;
+  recordTurnReply(text: string): void;
   setThought(reasoning: string, assistant: string): void;
   trackCall(id: string, name: string, input: JsonRecord, reasoningOverride?: string, assistantOverride?: string): void;
   recordResult(record: ToolResultRecord): TourStep | undefined;
@@ -190,7 +195,7 @@ export function createSessionAccumulator(meta: AgentSessionSummary, graph?: Code
   const pending = new Map<string, { name: string; input: JsonRecord; reasoning: string; assistant: string }>();
   const completed = new Set<string>();
   const userPrompts: string[] = [];
-  const turns: ConversationTurnSummary[] = [];
+  const turns: ParsedAgentTurn[] = [];
   const runs = new Map<string, SubagentRunSummary>();
   const delegationSteps = new Map<TourStep, string>();
   let currentTurnIndex = 0;
@@ -337,6 +342,10 @@ export function createSessionAccumulator(meta: AgentSessionSummary, graph?: Code
         prompt: currentTurnPrompt,
         ...(timestamp ? { startedAt: timestamp } : {})
       });
+    },
+    recordTurnReply(text: string) {
+      const turn = turns.at(-1);
+      if (turn && text.trim()) turn.assistantText = text.slice(0, 16_000);
     },
     setThought(nextReasoning: string, nextAssistant: string) {
       reasoning = nextReasoning;

@@ -11,6 +11,7 @@ export interface CliOptions {
   webDist?: string;
   skillsDir?: string;
   configPath?: string;
+  allowedOrigins?: string[];
 }
 
 function readFlagValue(args: string[], index: number, flag: string): { value: string; nextIndex: number } {
@@ -82,6 +83,10 @@ export function parseCli(args: string[], env: NodeJS.ProcessEnv = process.env): 
   const envHome = env.THOUGHT_TOUR_HOME?.trim();
   const resolvedHome =
     explicitHome ?? (envHome ? resolve(envHome) : devMode ? join(homedir(), ".thought-tour-dev") : undefined);
+  const webPort = Number(env.THOUGHT_TOUR_WEB_PORT || 5173);
+  const allowedOrigins = devMode && Number.isInteger(webPort) && webPort > 0 && webPort <= 65535
+    ? ["127.0.0.1", "localhost", "[::1]"].map((host) => new URL("http://" + host + ":" + webPort).origin)
+    : undefined;
 
   return {
     repoRoot: noScan ? undefined : resolve(repoPath || "."),
@@ -89,6 +94,7 @@ export function parseCli(args: string[], env: NodeJS.ProcessEnv = process.env): 
     browser,
     webDist,
     skillsDir,
+    ...(allowedOrigins ? { allowedOrigins } : {}),
     ...(resolvedHome ? { configPath: join(resolvedHome, "config.json") } : {})
   };
 }

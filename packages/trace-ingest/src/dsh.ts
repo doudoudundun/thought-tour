@@ -1,7 +1,7 @@
 import { watch, type FSWatcher } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { isInjectedUserPrompt, type CodeGraph, type ConversationTurnSummary, type DshSessionSummary, type SubagentRunSummary, type TourStep } from "@thought-tour/shared";
+import { isInjectedUserPrompt, type CodeGraph, type DshSessionSummary, type SubagentRunSummary, type TourStep } from "@thought-tour/shared";
 import { getDshHome } from "./dsh-credentials.js";
 import {
   createSessionAccumulator,
@@ -341,7 +341,7 @@ export async function parseDshSessionFile(
 
 export interface DshSessionWatchUpdateMeta {
   userPrompts: string[];
-  turns?: ConversationTurnSummary[];
+  turns?: ParsedAgentSession["turns"];
   subagentRuns?: SubagentRunSummary[];
 }
 
@@ -374,6 +374,7 @@ export class DshSessionWatcher {
   private incrementalReads = 0;
   private fullReparses = 0;
   private subagentFingerprint = "[]";
+  private turnsFingerprint = "[[],[]]";
 
   constructor(private readonly logPath: string, private readonly options: DshSessionWatcherOptions) {
     this.seen = new Set(options.initialSteps?.map((s) => s.id));
@@ -514,9 +515,14 @@ export class DshSessionWatcher {
       });
       this.fingerprint = stamp;
       const subagentFingerprint = JSON.stringify(updateMeta?.subagentRuns ?? []);
+      const turnsFingerprint = JSON.stringify([updateMeta?.turns ?? [], updateMeta?.userPrompts ?? []]);
       const subagentsChanged = updateMeta && subagentFingerprint !== this.subagentFingerprint;
-      if (updateMeta) this.subagentFingerprint = subagentFingerprint;
-      if (added.length || subagentsChanged) this.options.onSteps(added, updateMeta);
+      const turnsChanged = updateMeta && turnsFingerprint !== this.turnsFingerprint;
+      if (updateMeta) {
+        this.subagentFingerprint = subagentFingerprint;
+        this.turnsFingerprint = turnsFingerprint;
+      }
+      if (added.length || subagentsChanged || turnsChanged) this.options.onSteps(added, updateMeta);
     } catch {
       if (!this.stopped) this.options.onError?.();
     } finally {

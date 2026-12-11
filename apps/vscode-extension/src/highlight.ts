@@ -1,4 +1,4 @@
-import type { TourSession, TourStep } from "@thought-tour/shared";
+import { isSecretPathSegment, type TourSession, type TourStep } from "@thought-tour/shared";
 import { stepHasNativeDiff } from "./step-diff-logic";
 
 export interface TermMatch {
@@ -35,9 +35,6 @@ export interface ExplanationLineRef {
   term?: string;
 }
 
-const SENSITIVE_SEGMENT =
-  /^(?:\.(?:git|dsh|claude|codex|gemini|ssh|aws|gnupg)|\.env(?:\..*)?|\.?credentials(?:\..*)?|\.?secrets?(?:\.ya?ml|\.json|\.toml)?|id_(?:rsa|ed25519|ecdsa|dsa)(?:\..*)?|.*\.(?:pem|key|p12|pfx))$/i;
-
 const IDENTIFIER_ONLY = /^[A-Za-z_$][\w$]*$/;
 const IGNORE_TERMS = new Set([
   "L1",
@@ -68,7 +65,7 @@ export function safeRelativePath(value: unknown): value is string {
   if (typeof value !== "string" || !value.trim() || value.length > 4096 || /[\x00-\x1f\\:]/.test(value)) {
     return false;
   }
-  return value.split("/").every((part) => part && part !== "." && part !== ".." && !SENSITIVE_SEGMENT.test(part));
+  return value.split("/").every((part) => part && part !== "." && part !== ".." && !isSecretPathSegment(part));
 }
 
 function isWordChar(ch: string | undefined): boolean {

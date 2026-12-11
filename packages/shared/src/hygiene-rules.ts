@@ -13,7 +13,18 @@ import type {
  */
 export const NARRATOR_RULE_VERSION = 3;
 
-export const DOSSIER_RULE_VERSION = 2;
+export const DOSSIER_RULE_VERSION = 3;
+
+export const SECRET_PATH_SEGMENT_RE =
+  /^(?:\.(?:git|dsh|thought-tour|claude|codex|gemini|ssh|aws|gnupg|npmrc|netrc)|\.env.*|\.?credentials.*|\.?secrets?(?:\.ya?ml|\.json|\.toml)?|id_(?:rsa|ed25519|ecdsa|dsa).*|.*\.(?:pem|key|p12|pfx))$/is;
+
+export function isSecretPathSegment(segment: string): boolean {
+  return SECRET_PATH_SEGMENT_RE.test(segment.replace(/[. ]+$/, ""));
+}
+
+export function hasSecretPathSegment(path: string): boolean {
+  return path.split(/[\\/]/).some(isSecretPathSegment);
+}
 
 /**
  * Canonical non-production / noise path matcher shared across trace-ingest,
@@ -299,6 +310,7 @@ export type QualityIssueCode =
   | "invalid_discarded_hypothesis"
   | "stale_step_citation"
   | "noise_subgoal"
+  | "noise_phase_title"
   | "raw_markdown_dossier_summary"
   | "duplicate_phase_title"
   | "english_cot_in_dossier"
@@ -661,6 +673,21 @@ export function auditDossierQuality(
         field: "dossier.summary",
         message: "阶段概览总摘要 (dossier.summary) 混入了原始 Markdown 列表/表格或截断英文片段",
         suggestion: "使用纯中文阶段脉络与结构化结论摘要，剔除原始 Markdown 碎片"
+      });
+    }
+  }
+
+  for (const [field, value] of [
+    ["dossier.summary", dossier.summary],
+    ...dossier.phases.map((phase) => ["dossier.phases", phase.title] as const)
+  ] as const) {
+    if (value && [...value.matchAll(/探索定位\s*·\s*([a-z0-9_/-]+)/gi)].some((match) => isNoiseModule(match[1]))) {
+      issues.push({
+        code: "noise_phase_title",
+        severity: "high",
+        field,
+        message: "阶段概览将非核心目录用作探索阶段标题",
+        suggestion: "用相关核心实现或实际探索动作描述阶段"
       });
     }
   }

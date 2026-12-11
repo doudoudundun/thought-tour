@@ -12,14 +12,13 @@ import type {
   RepoMemoryValidationResult,
   TourSession
 } from "@thought-tour/shared";
+import { isSecretPathSegment } from "@thought-tour/shared";
 import { hashContentSha256 } from "./graph-cache.js";
 
 export const REPO_MEMORY_VERSION = 1 as const;
 const MAX_MEMORY_BYTES = 2 * 1024 * 1024;
 const MAX_ANCHOR_FILE_BYTES = 512 * 1024;
 const MAX_MEMORY_ENTRIES = 80;
-const SECRET_COMPONENT =
-  /^(?:\.git|\.dsh|\.thought-tour|\.ssh|\.aws|\.gnupg|\.env(?:\..*)?|\.credentials(?:\..*)?|\.npmrc|\.netrc|id_(?:rsa|ed25519)|.*\.(?:pem|key|p12|pfx))$/i;
 
 export interface RepoMemoryIoOptions {
   memoryPath?: string;
@@ -67,7 +66,7 @@ function isSafeRepoRelativePath(relPath: string): boolean {
     return false;
   }
   const parts = relPath.split("/");
-  return parts.every((part) => Boolean(part) && part !== "." && part !== ".." && !SECRET_COMPONENT.test(part));
+  return parts.every((part) => Boolean(part) && part !== "." && part !== ".." && !isSecretPathSegment(part));
 }
 
 function insideRoot(realRoot: string, targetPath: string): boolean {

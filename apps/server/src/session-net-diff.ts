@@ -2,10 +2,10 @@ import { execFile } from "node:child_process";
 import { lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
-import { isSecretPath } from "@thought-tour/code-graph";
 import {
   aggregateSessionChanges,
   buildStepEditDiffFromFileEdits,
+  hasSecretPathSegment,
   isNoisePath,
   parseUnifiedDiff,
   renderStepEditDiffUnified,
@@ -60,7 +60,7 @@ export interface SessionNetDiff {
 }
 
 async function isSafeWorktreeFile(root: string, file: string): Promise<boolean> {
-  if (isSecretPath(file) || /[\x00-\x1f\x7f:]/.test(file)) return false;
+  if (hasSecretPathSegment(file) || /[\x00-\x1f\x7f:]/.test(file)) return false;
   const parts = file.split("/");
   let absolute = root;
   for (const [index, part] of parts.entries()) {
@@ -181,7 +181,7 @@ export async function buildWorkspaceGitDiff(
   if (!root) {
     return unavailable("当前工作区不可用，无法读取 Git Diff。");
   }
-  if (isSecretPath(root)) {
+  if (hasSecretPathSegment(root)) {
     return { repoRoot, available: true, scope, diff: null };
   }
 
@@ -248,13 +248,13 @@ export async function buildWorkspaceGitDiff(
     const filterList = async (rawZero: string, into: Set<string>) => {
       for (const entry of rawZero.split("\0")) {
         if (!entry) continue;
-        if (isSecretPath(entry)) {
+        if (hasSecretPathSegment(entry)) {
           omittedSecretCount += 1;
           continue;
         }
         const normalized = normalizeCandidateRepoPath(entry, root);
         if (!normalized) continue;
-        if (isSecretPath(normalized)) {
+        if (hasSecretPathSegment(normalized)) {
           omittedSecretCount += 1;
           continue;
         }
@@ -340,11 +340,11 @@ export async function buildSessionNetDiff(session: TourSession, redact: (text: s
   if (!changes.length || !isAbsolute(session.repoRoot)) return empty;
   const root = await realpath(session.repoRoot).catch(() => undefined);
   if (!root) return unavailable("当前工作区不可用，无法计算净改动。");
-  if (isSecretPath(root)) return empty;
+  if (hasSecretPathSegment(root)) return empty;
 
   const candidates = new Set<string>();
   for (const { filePath } of changes) {
-    if (isSecretPath(filePath)) continue;
+    if (hasSecretPathSegment(filePath)) continue;
     const normalized = normalizeCandidateRepoPath(filePath, root);
     if (normalized) candidates.add(normalized);
   }

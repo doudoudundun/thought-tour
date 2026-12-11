@@ -646,7 +646,7 @@ describe("dissection skills and session intent", () => {
     const hydrated = enrichDossierWithHeuristics(legacy, {
       session: { task: "Trace full data flow across apps/server and apps/web", steps },
       graph,
-      language: "zh"
+      language: "en"
     });
     expect(hydrated.source).toBe("llm");
     expect(hydrated.goal).toBe("Legacy LLM goal");

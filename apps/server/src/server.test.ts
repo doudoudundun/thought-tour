@@ -4,7 +4,9 @@ import { once } from "node:events";
 import { createServer, request, type ServerResponse } from "node:http";
 import { WebSocket } from "ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readRepositoryText, RepositoryPathError } from "@thought-tour/trace-ingest";
 import {
+  DOSSIER_RULE_VERSION,
   validateOtelTracePayload,
   type ChatMessage,
   type CodeGraph,
@@ -14,6 +16,7 @@ import {
   type RepoMemoryValidationResult,
   type SavedSessionSummary,
   type ServerWsEvent,
+  type StepPinnedNote,
   type TourSession,
   type TourStep,
   type TrajectoryDiffReport,
@@ -125,19 +128,133 @@ describe("ThoughtTour server", () => {
     expect((await fetch(app.url + "/api/state", { headers: { Origin: "https://remote.invalid" } })).status).toBe(403);
   });
 
-  it("accepts VS Code HTTP origins only with a loopback Host", async () => {
-    for (const origin of ["vscode-webview://test-panel", "vscode://workbench", "vscode-insiders://workbench"]) {
-      const local = await fetch(app.url + "/api/health", { headers: { Origin: origin } });
-      expect(local.status).toBe(200);
-      expect(local.headers.get("access-control-allow-origin")).toBe(origin);
+  it("checks exact local origins for HTTP and WS, including explicit Vite origins", async () => {
+    const devOrigin = "http://localhost:5173";
+    const envOrigin = "https://configured.example";
+    vi.stubEnv("THOUGHT_TOUR_ALLOWED_ORIGINS", " " + envOrigin + ",http://127.0.0.1:5199");
+    await app.close();
+    app = await startServer({ port: 0, configPath, dshHome, webDist, allowedOrigins: [devOrigin] });
+    const wsUrl = app.url.replace(/^http/, "ws") + "/ws";
 
-      const req = request(app.url + "/api/health", { headers: { Origin: origin, Host: "remote.invalid" } });
+    for (const origin of ["http://localhost:3000", "vscode-webview://test", "vscode://workbench", "vscode-insiders://workbench"]) {
+      const blocked = await fetch(app.url + "/api/health", { headers: { Origin: origin } });
+      expect(blocked.status).toBe(403);
+      expect(blocked.headers.has("access-control-allow-origin")).toBe(false);
+      const conn = new WebSocket(wsUrl, { origin });
+      clients.push(conn);
+      conn.on("error", () => undefined);
+      const [, rejected] = await once(conn, "unexpected-response");
+      rejected.resume();
+      expect(rejected.statusCode).toBe(403);
+      expect(rejected.headers["access-control-allow-origin"]).toBeUndefined();
+    }
+
+    for (const origin of [app.url, "http://localhost:" + app.port, "https://[::1]:" + app.port, devOrigin, envOrigin]) {
+      const allowed = await fetch(app.url + "/api/health", { headers: { Origin: origin } });
+      expect(allowed.status).toBe(200);
+      expect(allowed.headers.get("access-control-allow-origin")).toBe(origin);
+      const conn = new WebSocket(wsUrl, { origin });
+      clients.push(conn);
+      await once(conn, "open");
+    }
+
+    for (const [host, origin, status] of [
+      ["localhost:5173", devOrigin, 200],
+      ["localhost:3000", "http://localhost:3000", 403],
+      ["remote.invalid", devOrigin, 403]
+    ] as const) {
+      const req = request(app.url + "/api/health", { headers: { Origin: origin, Host: host } });
       const response = once(req, "response");
       req.end();
-      const [remote] = await response;
-      remote.resume();
-      expect(remote.statusCode).toBe(403);
+      const [result] = await response;
+      result.resume();
+      expect(result.statusCode).toBe(status);
     }
+  });
+
+  it("does not reuse manual keys or headers for another endpoint, API style, or role", async () => {
+    const received: Array<{ path?: string; auth?: string; header?: string | string[]; key?: string | string[] }> = [];
+    const remote = createServer((req, res) => {
+      received.push({
+        path: req.url, auth: req.headers.authorization, header: req.headers["x-provider-token"],
+        key: req.headers["x-api-key"]
+      });
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ data: [{ id: "fixture-model" }] }));
+    });
+    remote.listen(0, "127.0.0.1");
+    await once(remote, "listening");
+    try {
+      const address = remote.address();
+      if (!address || typeof address === "string") throw new Error("Missing fixture address");
+      const origin = "http://127.0.0.1:" + address.port;
+      const baseUrl = origin + "/original";
+      expect((await post("/api/config", { actor: {
+        source: "manual", baseUrl, apiKey: MANUAL_FIXTURE, model: "first",
+        headers: { "x-provider-token": HEADER_FIXTURE }
+      } })).status).toBe(200);
+      const probe = async (patch: Record<string, unknown>) => {
+        expect((await post("/api/providers/models", { source: "manual", role: "actor", baseUrl, ...patch })).status).toBe(200);
+        return received.at(-1);
+      };
+      expect(await probe({ baseUrl: baseUrl + "/" })).toMatchObject({
+        path: "/original/models", auth: "Bearer " + MANUAL_FIXTURE, header: HEADER_FIXTURE
+      });
+      for (const patch of [{ baseUrl: origin + "/new" }, { apiStyle: "openai-responses" }, { role: undefined }]) {
+        expect(await probe(patch)).toMatchObject({ auth: undefined, header: undefined, key: undefined });
+      }
+      expect(await probe({ baseUrl: origin + "/new", headers: { "x-provider-token": "explicit" }, apiKey: "new-key" }))
+        .toMatchObject({ auth: "Bearer new-key", header: "explicit" });
+
+      expect((await post("/api/config", { actor: { model: "second", baseUrl: baseUrl + "/" } })).status).toBe(200);
+      const savedActor = async () => JSON.parse(await readFile(configPath, "utf8")).actor;
+      expect(await savedActor()).toMatchObject({ model: "second", apiKey: MANUAL_FIXTURE, headers: { "x-provider-token": HEADER_FIXTURE } });
+      expect((await post("/api/config", { actor: { apiStyle: "openai-responses" } })).status).toBe(200);
+      expect(await savedActor()).toMatchObject({ apiKey: "" });
+      expect(await savedActor()).not.toHaveProperty("headers");
+      expect((await post("/api/config", { actor: { apiKey: MANUAL_FIXTURE, headers: { "x-provider-token": HEADER_FIXTURE } } })).status).toBe(200);
+      expect((await post("/api/config", { actor: { baseUrl: origin + "/new" } })).status).toBe(200);
+      const saved = await savedActor();
+      expect(saved).toMatchObject({ baseUrl: origin + "/new", apiKey: "" });
+      expect(saved).not.toHaveProperty("headers");
+    } finally {
+      remote.close();
+      remote.closeAllConnections();
+    }
+  });
+
+  it("blocks sensitive repository names and canonical roots under sensitive directories", async () => {
+    for (const path of [".claude", ".codex"]) await mkdir(join(repo, path));
+    const sensitiveFiles = [".claude/settings.json", ".codex/auth.json", "secrets.json"];
+    for (const path of sensitiveFiles) await writeFile(join(repo, path), "secret fixture");
+    expect((await post("/api/workspace/scan", { repoRoot: repo })).status).toBe(200);
+    for (const path of sensitiveFiles) {
+      expect((await get("/api/file?relPath=" + encodeURIComponent(path))).status).toBe(403);
+      await expect(readRepositoryText(repo, path)).rejects.toBeInstanceOf(RepositoryPathError);
+    }
+    const alias = join(repo, "config-alias");
+    await symlink(join(repo, ".claude"), alias, DIR_SYMLINK_TYPE);
+    await expect(readRepositoryText(alias, "settings.json")).rejects.toBeInstanceOf(RepositoryPathError);
+  });
+
+  it("redacts full attachment and pinned note values before applying character limits", async () => {
+    await post("/api/workspace/scan", { repoRoot: repo });
+    await post("/api/config", { actor: { apiKey: MANUAL_FIXTURE }, narrator: { enabled: false } });
+    await app.state.newSession({
+      title: "Redaction", task: "Redaction", repoRoot: repo, sourceKind: "local-guided", status: "completed"
+    }, testSteps(1));
+    const crossing = (limit: number) => "a".repeat(limit - 10) + MANUAL_FIXTURE;
+    const expected = (limit: number) => "a".repeat(limit - 10) + "[redacted]";
+    const chat = vi.spyOn(app.state.narrator, "chat").mockResolvedValue({ content: "Reply", source: "heuristic" });
+    expect((await post("/api/chat/narrator", {
+      message: "Inspect attachment",
+      attachments: [{ kind: "file", name: "sample.txt", textContent: crossing(60_000) }]
+    })).status).toBe(200);
+    expect(chat.mock.calls[0][0].attachments?.[0].textContent).toBe(expected(60_000));
+    const note = await post("/api/steps/0/notes", { content: crossing(12_000), question: crossing(1_000) });
+    expect(note.status).toBe(200);
+    const payload = await note.json() as { note: StepPinnedNote };
+    expect(payload.note).toMatchObject({ content: expected(12_000), question: expected(1_000) });
   });
 
   it("relays only valid editor focus events to both workbench clients", async () => {
@@ -329,6 +446,8 @@ describe("ThoughtTour server", () => {
   });
 
   it("uses both narration workers and chooses the active step and its successor before queued indices", async () => {
+    await app.close();
+    app = await startServer({ port: 0, configPath, dshHome, webDist, narrationConcurrency: 2 });
     await post("/api/workspace/scan", { repoRoot: repo });
     await post("/api/config", { narrator: {
       source: "manual", baseUrl: "http://127.0.0.1:8123/v1", model: "fixture", apiKey: MANUAL_FIXTURE, enabled: true
@@ -514,6 +633,7 @@ describe("ThoughtTour server", () => {
     const vscode = await socket("vscode");
     expect(web.events[0]?.type).toBe("session.state");
     await vi.waitFor(() => expect(vscode.events).toContainEqual({ type: "clients.status", clients: { web: 1, vscode: 1 } }));
+    const latestNavigation = (events: ServerWsEvent[]) => events.filter((event) => event.type === "step.active").at(-1);
     expect((await post("/api/tasks/run", { task: "Trace the load function", mode: "auto" })).status).toBe(202);
     await vi.waitFor(() => expect(web.events).toContainEqual({ type: "session.status", status: "completed" }), { timeout: 5000 });
     expect(web.events.filter((event) => event.type === "step.added")).toHaveLength(6);
@@ -529,20 +649,20 @@ describe("ThoughtTour server", () => {
     web.conn.send(JSON.stringify({ type: "nav.next" }));
     await vi.waitFor(() => {
       const next = { type: "step.active", activeStepIndex: 1, liveFollow: false };
-      expect(web.events.at(-1)).toEqual(next);
-      expect(vscode.events.at(-1)).toEqual(next);
+      expect(latestNavigation(web.events)).toEqual(next);
+      expect(latestNavigation(vscode.events)).toEqual(next);
     });
     vscode.conn.send(JSON.stringify({ type: "nav.prev" }));
     await vi.waitFor(() => {
       const previous = { type: "step.active", activeStepIndex: 0, liveFollow: false };
-      expect(web.events.at(-1)).toEqual(previous);
-      expect(vscode.events.at(-1)).toEqual(previous);
+      expect(latestNavigation(web.events)).toEqual(previous);
+      expect(latestNavigation(vscode.events)).toEqual(previous);
     });
     web.conn.send(JSON.stringify({ type: "nav.liveFollow", liveFollow: true }));
     await vi.waitFor(() => {
       const latest = { type: "step.active", activeStepIndex: 5, liveFollow: true };
-      expect(web.events.at(-1)).toEqual(latest);
-      expect(vscode.events.at(-1)).toEqual(latest);
+      expect(latestNavigation(web.events)).toEqual(latest);
+      expect(latestNavigation(vscode.events)).toEqual(latest);
     });
     expect((await post("/api/steps/1/narrate")).status).toBe(200);
   });
@@ -707,20 +827,25 @@ describe("ThoughtTour server", () => {
 
   it("responds with 409 while a workspace change or task start is pending", async () => {
     await post("/api/workspace/scan", { repoRoot: repo });
-    for (const path of ["/api/workspace/scan", "/api/tasks/run"]) {
-      const arrived = once(app.server, "request");
-      const pending = request(app.url + path, {
-        method: "POST", headers: { "Content-Type": "application/json", "Transfer-Encoding": "chunked" }
+    for (const [path, payload] of [
+      ["/api/workspace/scan", { repoRoot: repo }],
+      ["/api/tasks/run", { task: "Trace load", mode: "local-guided" }]
+    ] as const) {
+      let release!: () => void;
+      const wait = new Promise<void>((resolve) => { release = resolve; });
+      const refresh = app.state.refreshProviders.bind(app.state);
+      const paused = vi.spyOn(app.state, "refreshProviders").mockImplementationOnce(async (...args) => {
+        await wait;
+        return refresh(...args);
       });
-      const response = once(pending, "response");
-      pending.flushHeaders();
-      await arrived;
+      const pending = post(path, payload);
       try {
+        await vi.waitFor(() => expect(paused).toHaveBeenCalled());
         expect((await post("/api/session/clear")).status).toBe(409);
       } finally {
-        pending.end("{}");
-        const [result] = await response;
-        result.resume();
+        release();
+        await pending;
+        paused.mockRestore();
       }
     }
     expect((await post("/api/session/clear")).status).toBe(200);
@@ -762,6 +887,66 @@ describe("ThoughtTour server", () => {
     expect((await post("/api/session/clear")).status).toBe(200);
     expect(stop).toHaveBeenCalledOnce();
     expect(app.state.watcher).toBeUndefined();
+  });
+
+  it("syncs a live Codex question and its event-only reply with no added steps", async () => {
+    const codexHome = join(root, "codex");
+    const logs = join(codexHome, "sessions");
+    await mkdir(logs, { recursive: true });
+    const logPath = join(logs, "rollout-conversation.jsonl");
+    const line = (type: string, payload: object) => JSON.stringify({
+      type, payload, timestamp: new Date().toISOString()
+    }) + "\n";
+    await writeFile(logPath, line("session_meta", { id: "conversation", cwd: repo })
+      + line("event_msg", { type: "user_message", message: "现在能继续吗？" })
+      + line("response_item", { type: "message", role: "assistant", content: [{ type: "output_text", text: "初始回答。" }] }));
+    await app.close();
+    app = await startServer({ port: 0, configPath, dshHome, codexHome, webDist });
+    const ws = await socket("web");
+    const imported = await post("/api/agent/import", { logPath, liveWatch: true });
+    expect(imported.status).toBe(200);
+    const { session } = await imported.json() as { session: TourSession };
+    expect(session.steps).toHaveLength(1);
+
+    await appendFile(logPath, line("event_msg", { type: "user_message", message: "现在能继续吗？" }));
+    await vi.waitFor(() => {
+      expect(app.state.session?.turns?.at(-1)).toMatchObject({ turnIndex: 2, prompt: "现在能继续吗？" });
+      expect(app.state.session?.actorMessages?.at(-1)).toMatchObject({ role: "user", content: "现在能继续吗？" });
+      expect(ws.events.some((event) => event.type === "session.state" && event.session?.turns?.length === 2)).toBe(true);
+    }, { timeout: 4000 });
+
+    await appendFile(logPath, line("event_msg", { type: "agent_message", message: "可以，继续吧。" }));
+    await vi.waitFor(() => {
+      expect(app.state.session?.steps).toHaveLength(1);
+      expect(app.state.session?.actorMessages).toHaveLength(4);
+      expect(app.state.session?.actorMessages?.at(-1)).toMatchObject({
+        role: "assistant", turnIndex: 2, content: "可以，继续吧。"
+      });
+      expect(ws.events.some((event) => event.type === "chat.message" && event.message.content === "可以，继续吧。")).toBe(true);
+    }, { timeout: 4000 });
+    await app.state.flushSession();
+    const saved = JSON.parse(await readFile(join(root, "config", "sessions", session.id + ".json"), "utf8")) as TourSession;
+    expect(saved.turns).toHaveLength(2);
+    expect(saved.actorMessages?.at(-1)?.content).toBe("可以，继续吧。");
+  });
+
+  it("audits an LLM dossier before broadcasting and persisting its heuristic replacement", async () => {
+    await post("/api/config", { narrator: { enabled: false } });
+    const ws = await socket("web");
+    const session = await app.state.newSession({
+      title: "审计样例", task: "检查入口文件", repoRoot: repo, sourceKind: "local-guided", status: "completed"
+    }, testSteps(2));
+    const dossier = session.dossier!;
+    app.state.setDossier(session, { ...dossier, source: "llm", summary: "探索定位 · tests" });
+    expect(session.dossier?.source).toBe("heuristic");
+    await vi.waitFor(() => expect(ws.events.some((event) =>
+      event.type === "session.dossier" && event.dossier.source === "heuristic")).toBe(true));
+    expect(ws.events.some((event) => event.type === "session.dossier" && event.dossier.source === "llm")).toBe(false);
+    await app.state.flushSession();
+    const saved = JSON.parse(await readFile(join(root, "config", "sessions", session.id + ".json"), "utf8")) as TourSession;
+    expect(saved.dossier).toEqual(session.dossier);
+    const audited = await (await get("/api/session/audit")).json() as { audit: { passed: boolean; highCount: number } };
+    expect(audited.audit).toMatchObject({ passed: true, highCount: 0 });
   });
 
   it("publishes an imported heuristic dossier immediately and aborts stale synthesis when the session is cleared", async () => {
@@ -1141,6 +1326,7 @@ describe("ThoughtTour server", () => {
           skillId: "intent-dissector",
           generatedAt: "2026-12-04T00:00:00Z",
           stepCount: 1,
+          ruleVersion: DOSSIER_RULE_VERSION,
           goal: "Legacy LLM preserved goal",
           summary: "Only read shared types so far.",
           phases: [{ title: "Verify shared contract", startStep: 0, endStep: 0, summary: "Read types.ts" }],
@@ -1249,6 +1435,10 @@ describe("ThoughtTour server", () => {
     vi.spyOn(app.state.narrator, "narrateWithLlm").mockImplementation(async (note) => {
       narrateIndices.push(note.stepIndex);
       return { ...app.state.narrator.narrateInstant(note), source: "llm" };
+    });
+    vi.spyOn(app.state.narrator, "narrateBatchWithLlm").mockImplementation(async (inputs) => {
+      narrateIndices.push(...inputs.map((input) => input.stepIndex));
+      return new Map(inputs.map((input) => [input.stepIndex, app.state.narrator.narrateInstant(input)]));
     });
 
     const loaded = await post("/api/sessions/long-saved-18/load");

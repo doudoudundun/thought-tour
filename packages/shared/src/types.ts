@@ -685,6 +685,7 @@ export interface ChatMessage {
   timestamp: string;
   model?: string;
   skillId?: string;
+  turnIndex?: number;
   stepRange?: { from: number; to: number };
   contextStepIndex?: number;
   contextFile?: string;

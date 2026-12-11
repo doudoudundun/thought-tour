@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
 import { parseCli, USAGE, type CliOptions } from "./cli-options.js";
 import { startServer } from "./server.js";
 
@@ -28,7 +29,24 @@ async function main(): Promise<void> {
   const service = await startServer(options);
   console.log("ThoughtTour is running at " + service.url);
   if (options.browser) openBrowser(service.url);
-  const stop = () => void service.close().catch(() => { process.exitCode = 1; });
+  const input = process.env.THOUGHT_TOUR_EXIT_ON_STDIN_EOF === "1"
+    ? createInterface({ input: process.stdin, crlfDelay: Infinity })
+    : undefined;
+  let stopping = false;
+  const stop = async () => {
+    if (stopping) return;
+    stopping = true;
+    input?.close();
+    if (input) process.stdin.destroy();
+    try {
+      await service.close();
+    } catch {
+      process.exitCode = 1;
+    }
+  };
+  input?.on("line", (line) => { if (line.trim() === "shutdown") stop(); });
+  input?.once("close", stop);
+  if (input) process.stdin.once("close", stop);
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
 }

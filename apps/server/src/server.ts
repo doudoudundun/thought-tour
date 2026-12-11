@@ -16,6 +16,8 @@ import {
   classifyStepNoise,
   compactTurnPrompt,
   DEFAULT_WINDOW_ID,
+  hasSecretPathSegment,
+  isSecretPathSegment,
   pruneNoiseSteps,
   reorderStepsForReading,
   WINDOW_ID_PATTERN,
@@ -37,6 +39,7 @@ import {
   type WorkspaceGitDiffScope
 } from "@thought-tour/shared";
 import { SESSION_ID } from "./session-history.js";
+import { validHeaders } from "./config-store.js";
 import { validateGitDiffRef, WORKSPACE_GIT_DIFF_SCOPES } from "./session-net-diff.js";
 import {
   browseLocalDirectory,
@@ -82,6 +85,7 @@ const MIME: Record<string, string> = {
 
 export interface ServerOptions extends WindowManagerOptions {
   port?: number;
+  allowedOrigins?: readonly string[];
   repoRoot?: string;
   webDist?: string;
   pickDirectory?: (options: PickDirectoryOptions) => Promise<PickDirectoryResult>;
@@ -113,15 +117,16 @@ function wantsForceRefresh(url: URL): boolean {
   return value === "1" || value === "true";
 }
 
-function requestAllowed(req: IncomingMessage): boolean {
+function requestAllowed(req: IncomingMessage, port: number, allowedOrigins: ReadonlySet<string>): boolean {
   try {
     const host = req.headers.host;
     if (!host || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host)
       || !loopback(new URL("http://" + host).hostname)) return false;
-    if (!req.headers.origin) return true;
+    if (req.headers.origin === undefined) return true;
     const origin = new URL(req.headers.origin);
-    return (["http:", "https:"].includes(origin.protocol) && loopback(origin.hostname))
-      || ["vscode-webview:", "vscode:", "vscode-insiders:"].includes(origin.protocol);
+    if (origin.origin !== req.headers.origin || !["http:", "https:"].includes(origin.protocol)) return false;
+    const originPort = Number(origin.port || (origin.protocol === "https:" ? 443 : 80));
+    return allowedOrigins.has(origin.origin) || (loopback(origin.hostname) && originPort === port);
   } catch { return false; }
 }
 
@@ -163,15 +168,12 @@ function optionalInteger(value: unknown, field: string, min: number, max = Numbe
 
 function relativeRepositoryPath(value: unknown): string | undefined {
   if (typeof value !== "string" || !value.trim() || value.length > 4096 || /[\x00-\x1f\\:]/.test(value)) return;
-  const sensitive = /^(?:\.(?:git|dsh|claude|codex|gemini|ssh|aws|gnupg)|\.env(?:\..*)?|\.?credentials(?:\..*)?|\.?secrets?(?:\.ya?ml|\.json|\.toml)?|id_(?:rsa|ed25519|ecdsa|dsa)(?:\..*)?|.*\.(?:pem|key|p12|pfx))$/i;
-  if (value.split("/").some((part) => !part || part === "." || part === ".." || sensitive.test(part))) return;
+  if (value.split("/").some((part) => !part || part === "." || part === "..") || hasSecretPathSegment(value)) return;
   return value;
 }
 
 function sensitiveName(name: string): boolean {
-  const base = basename(name.trim());
-  const sensitive = /^(?:\.(?:git|dsh|claude|codex|gemini|ssh|aws|gnupg)|\.env(?:\..*)?|\.?credentials(?:\..*)?|\.?secrets?(?:\.ya?ml|\.json|\.toml)?|id_(?:rsa|ed25519|ecdsa|dsa)(?:\..*)?|.*\.(?:pem|key|p12|pfx))$/i;
-  return sensitive.test(base);
+  return isSecretPathSegment(basename(name.trim()));
 }
 
 async function parseChatAttachments(
@@ -273,8 +275,9 @@ async function parseChatAttachments(
       }
     }
 
-    const truncatedInput = rawText !== undefined && rawText.length > MAX_ATTACHMENT_TEXT_CHARS;
-    const redactedText = rawText !== undefined ? redact(rawText.slice(0, MAX_ATTACHMENT_TEXT_CHARS)) : undefined;
+    const redactedInput = rawText !== undefined ? redact(rawText) : undefined;
+    const truncatedInput = Math.max(rawText?.length ?? 0, redactedInput?.length ?? 0) > MAX_ATTACHMENT_TEXT_CHARS;
+    const redactedText = redactedInput?.slice(0, MAX_ATTACHMENT_TEXT_CHARS);
     const mimeType =
       typeof item.mimeType === "string" && item.mimeType.trim()
         ? item.mimeType.trim().slice(0, 120)
@@ -583,6 +586,12 @@ async function serveWeb(
 }
 
 export async function startServer(options: ServerOptions = {}): Promise<ThoughtTourServer> {
+  const allowedOrigins = new Set([
+    ...(options.allowedOrigins ?? []),
+    ...(process.env.THOUGHT_TOUR_ALLOWED_ORIGINS ?? "").split(",").map((value) => value.trim()).filter(Boolean)
+  ]);
+  const instanceId = process.env.THOUGHT_TOUR_INSTANCE_ID;
+  let boundPort = 0;
   const webDistDir = options.webDist ?? resolveDefaultWebDist();
   const manager = await WindowManager.create(options);
   const defaultState = manager.defaultState;
@@ -590,15 +599,18 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
   let activePickerAbort: AbortController | null = null;
   let closing = false;
 
+  function writeJson(res: ServerResponse, status: number, payload: unknown): void {
+    const body = Buffer.from(JSON.stringify(manager.hub.safe(payload)));
+    res.writeHead(status, {
+      "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff", "Content-Length": body.length
+    });
+    res.end(body);
+  }
+
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    function json(status: number, payload: unknown) {
-      res.writeHead(status, {
-        "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store",
-        "X-Content-Type-Options": "nosniff"
-      });
-      res.end(JSON.stringify(manager.hub.safe(payload)));
-    }
-    if (!requestAllowed(req)) return json(403, { error: "Only local requests are allowed" });
+    const json = (status: number, payload: unknown) => writeJson(res, status, payload);
+    if (!requestAllowed(req, boundPort, allowedOrigins)) return json(403, { error: "Only local requests are allowed" });
     if (req.headers.origin) {
       res.setHeader("Access-Control-Allow-Origin", req.headers.origin);
       res.setHeader("Vary", "Origin");
@@ -618,7 +630,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       if (await serveWeb(path, webDistDir, res, defaultState, method === "HEAD")) return;
       return json(404, { error: "Not found" });
     }
-    if (method === "GET" && path === "/api/health") return json(200, { ok: true });
+    if (method === "GET" && path === "/api/health") return json(200, { ok: true, instanceId });
     if (method === "GET" && path === "/api/windows") {
       return json(200, { windows: manager.listWindows(), maxWindows: manager.maxWindows });
     }
@@ -741,6 +753,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
           baseUrl,
           apiKey,
           apiStyle,
+          headers: body.headers === undefined ? undefined : validHeaders(body.headers) ?? null,
           role: roleRaw
         })
       );
@@ -1044,8 +1057,8 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
               }
             : {})
         }, readingImport.steps, userPrompts);
+        targetState.syncExternalActorMessages(session, session.steps, turns);
         if (session.steps.length) {
-          targetState.syncExternalActorMessages(session, session.steps, turns);
           targetState.refreshDossier(session);
         }
         if (liveWatch) {
@@ -1823,8 +1836,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       const payload = error instanceof InputError && error.details
         ? { error: message, ...error.details }
         : { error: message };
-      res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
-      res.end(JSON.stringify(manager.hub.safe(payload)));
+      writeJson(res, status, payload);
     });
   });
   server.requestTimeout = 120_000;
@@ -1841,9 +1853,8 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
     }
     const rawWin = wsUrl.searchParams.get("win")?.trim();
     const validWin = !rawWin || WINDOW_ID_PATTERN.test(rawWin);
-    if (closing || wsUrl.pathname !== "/ws" || !requestAllowed(req) || !validWin) {
-      socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
-      socket.destroy();
+    if (closing || wsUrl.pathname !== "/ws" || !requestAllowed(req, boundPort, allowedOrigins) || !validWin) {
+      socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
       return;
     }
     wss.handleUpgrade(req, socket, head, (client) => wss.emit("connection", client, req));
@@ -1961,6 +1972,9 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
       server.once("error", reject);
       server.listen(options.port ?? DEFAULT_PORT, "127.0.0.1", () => {
         server.removeListener("error", reject);
+        const address = server.address();
+        if (!address || typeof address === "string") return reject(new Error("Server has no TCP address"));
+        boundPort = address.port;
         accept();
       });
     });
@@ -1969,12 +1983,9 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
     await manager.closeAll();
     throw error;
   }
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("Server has no TCP address");
-  const port = address.port;
   let closed: Promise<void> | undefined;
   return {
-    server, state: defaultState, windows: manager, port, url: "http://127.0.0.1:" + port,
+    server, state: defaultState, windows: manager, port: boundPort, url: "http://127.0.0.1:" + boundPort,
     close() {
       if (closed) return closed;
       closing = true;
