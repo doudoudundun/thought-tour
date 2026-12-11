@@ -16,6 +16,7 @@
     "desktop": "pnpm build:desktop && pnpm --filter @thought-tour/desktop dev",
     "desktop:pack:win": "pnpm build:desktop && pnpm --filter @thought-tour/desktop package:win",
     "desktop:pack:mac": "pnpm build:desktop && pnpm --filter @thought-tour/desktop package:mac",
+    "version:sync": "node scripts/sync-version.mjs",
     "dev": "pnpm build:packages && pnpm --parallel --filter @thought-tour/server --filter @thought-tour/web dev",
     "start": "node apps/server/dist/cli.js open . --no-browser",
     "mcp": "pnpm build:packages && pnpm --filter @thought-tour/mcp-server build && node packages/mcp-server/dist/cli.js",

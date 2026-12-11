@@ -1,4 +1,4 @@
-import { copyFile, cp, mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, cp, mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
@@ -143,6 +143,9 @@ if (bundleNode) {
   tasks.push(copyFile(process.execPath, nodeDest).then(async () => {
     if ((await stat(nodeDest)).size !== (await stat(process.execPath)).size) {
       throw new Error("Bundled Node runtime is incomplete");
+    }
+    if (process.platform !== "win32") {
+      await chmod(nodeDest, 0o755);
     }
   }));
 } else {

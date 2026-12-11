@@ -1,0 +1,298 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create or update (e.g. v0.1.0 or v0.1.1)"
+        required: true
+        default: "v0.1.0"
+        type: string
+      bundle_node:
+        description: "Bundle standalone Node.js runtime into desktop installers (recommended)"
+        required: false
+        default: true
+        type: boolean
+      draft:
+        description: "Publish as draft release"
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: "Mark as pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: "22.18.0"
+
+jobs:
+  verify-and-vsix:
+    name: Verify & Build VS Code VSIX
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      release_version: ${{ steps.meta.outputs.release_version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          IS_PRE="${{ inputs.prerelease }}"
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] && [[ "$VERSION" == *-* ]]; then
+            IS_PRE="true"
+          fi
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release_version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRE:-false}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and typecheck workspace
+        run: |
+          pnpm build
+          pnpm typecheck
+
+      - name: Run test suites
+        run: |
+          pnpm exec vitest run --root packages/shared
+          pnpm --filter @thought-tour/code-graph test
+          pnpm --filter @thought-tour/narrator test
+          pnpm --filter @thought-tour/trace-ingest test
+          pnpm --filter @thought-tour/mcp-server test
+          pnpm --filter @thought-tour/server test
+          pnpm exec vitest run --root apps/web
+          pnpm exec vitest run --root apps/vscode-extension
+
+      - name: Package VS Code VSIX
+        run: |
+          pnpm --filter thought-tour-vscode package:vsix
+          mkdir -p release-assets
+          cp apps/vscode-extension/*.vsix release-assets/
+          ls -lh release-assets/
+
+      - name: Upload VSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-vsix
+          path: release-assets/*.vsix
+          if-no-files-found: error
+
+  build-desktop:
+    name: Build Desktop (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x64
+            os: windows-latest
+            bundle: nsis
+            asset_suffix: windows_x64-setup.exe
+            ext: exe
+          - label: macos-arm64
+            os: macos-latest
+            bundle: dmg
+            asset_suffix: macos_apple-silicon.dmg
+            ext: dmg
+          - label: macos-x64
+            os: macos-15-intel
+            bundle: dmg
+            asset_suffix: macos_intel.dmg
+            ext: dmg
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            BUNDLE_NODE="${{ inputs.bundle_node }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            BUNDLE_NODE="true"
+          fi
+          VERSION="${TAG#v}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [ "$BUNDLE_NODE" = "true" ]; then
+            echo "bundle_node=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "bundle_node=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build packages, web UI, and desktop resources
+        env:
+          THOUGHT_TOUR_BUNDLE_NODE: ${{ steps.ver.outputs.bundle_node }}
+        run: |
+          pnpm build:packages
+          pnpm --filter @thought-tour/web build
+          pnpm --filter @thought-tour/desktop build
+
+      - name: Run desktop unit & server smoke tests
+        run: |
+          pnpm --filter @thought-tour/desktop test
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      - name: Build Tauri installer (${{ matrix.bundle }})
+        shell: bash
+        env:
+          THOUGHT_TOUR_BUNDLE_NODE: ${{ steps.ver.outputs.bundle_node }}
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+          BUNDLE_KIND: ${{ matrix.bundle }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const v = process.env.RELEASE_VERSION || "";
+            const conf = JSON.parse(fs.readFileSync("apps/desktop/src-tauri/tauri.conf.json", "utf8"));
+            if (/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(v) && v !== conf.version) {
+              fs.writeFileSync("apps/desktop/src-tauri/tauri.release.override.json", JSON.stringify({ version: v }));
+            }
+          '
+          if [ -f apps/desktop/src-tauri/tauri.release.override.json ]; then
+            pnpm --filter @thought-tour/desktop exec tauri build --bundles "$BUNDLE_KIND" --config src-tauri/tauri.release.override.json
+            rm -f apps/desktop/src-tauri/tauri.release.override.json
+          else
+            pnpm --filter @thought-tour/desktop exec tauri build --bundles "$BUNDLE_KIND"
+          fi
+
+      - name: Stage release installer
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
+          BUNDLE_KIND: ${{ matrix.bundle }}
+          ASSET_SUFFIX: ${{ matrix.asset_suffix }}
+          ASSET_EXT: ${{ matrix.ext }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const bundleDir = path.join("apps/desktop/src-tauri/target/release/bundle", process.env.BUNDLE_KIND);
+            const ext = "." + process.env.ASSET_EXT;
+            const found = [];
+            function walk(dir) {
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) walk(full);
+                else if (entry.name.endsWith(ext)) found.push(full);
+              }
+            }
+            walk(bundleDir);
+            if (!found.length) {
+              console.error("No artifact ending with " + ext + " found in " + bundleDir);
+              process.exit(1);
+            }
+            fs.mkdirSync("release-assets", { recursive: true });
+            const dest = path.join("release-assets", `ThoughtTour_${process.env.RELEASE_VERSION}_${process.env.ASSET_SUFFIX}`);
+            fs.copyFileSync(found[0], dest);
+            const sizeMb = (fs.statSync(dest).size / 1024 / 1024).toFixed(2);
+            console.log(`Staged ${dest} (${sizeMb} MiB) from ${found[0]}`);
+          '
+
+      - name: Upload desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-${{ matrix.label }}
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [verify-and-vsix, build-desktop]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Select release notes
+        id: notes
+        shell: bash
+        run: |
+          TAG="${{ needs.verify-and-vsix.outputs.release_tag }}"
+          NOTE_FILE="docs/releases/${TAG}.md"
+          if [ -f "$NOTE_FILE" ]; then
+            echo "body_path=$NOTE_FILE" >> "$GITHUB_OUTPUT"
+            echo "generate_notes=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "body_path=" >> "$GITHUB_OUTPUT"
+            echo "generate_notes=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.verify-and-vsix.outputs.release_tag }}
+          name: ThoughtTour ${{ needs.verify-and-vsix.outputs.release_tag }}
+          body_path: ${{ steps.notes.outputs.body_path }}
+          generate_release_notes: ${{ steps.notes.outputs.generate_notes }}
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
+          prerelease: ${{ needs.verify-and-vsix.outputs.is_prerelease }}
+          make_latest: ${{ needs.verify-and-vsix.outputs.is_prerelease == 'true' && 'false' || 'true' }}
+          files: release-assets/*
