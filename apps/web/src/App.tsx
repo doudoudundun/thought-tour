@@ -11,6 +11,7 @@ import { NextStepDirectionBar, ToolResultPanel } from "./components/ToolResultPa
 import { DockWorkspace, type DockPaneDescriptor } from "./components/DockWorkspace.js";
 import { IntentPanel } from "./features/intent/IntentPanel.js";
 import { buildExplorationGraph, type ExplorationRevealScope } from "./lib/explorationGraph.js";
+import { useGraphSteps } from "./lib/graphSession.js";
 import { createCodeAttachment, mergeAttachments } from "./lib/chatAttachments.js";
 import { lazyWithReload } from "./lib/lazyWithReload.js";
 import {
@@ -300,9 +301,18 @@ export function App() {
     return set;
   }, [wb.graph?.nodes, wb.session?.steps, wb.workspaceFiles]);
 
+  const fileRoleSteps = useGraphSteps(wb.session, "trail");
+  const fileRoleSessionId = wb.session?.id;
+  const fileRoleRepoRoot = wb.session?.repoRoot;
+  const fileRoleActiveStep = wb.session?.activeStepIndex ?? -1;
+  const fileRolePhases = wb.session?.dossier?.phases;
+  const fileRolePivots = wb.session?.dossier?.structuredPivots;
   const discoveredRoles = useMemo(() => {
     const map = new Map<string, FileDiscoveryState>();
-    const { nodes } = buildExplorationGraph(wb.graph, wb.session, {
+    const { nodes } = buildExplorationGraph(wb.graph, fileRoleSessionId && fileRoleRepoRoot !== undefined && fileRoleSteps
+      ? { repoRoot: fileRoleRepoRoot, activeStepIndex: fileRoleActiveStep, steps: fileRoleSteps,
+        dossier: fileRolePhases ? { phases: fileRolePhases, structuredPivots: fileRolePivots } : undefined }
+      : null, {
       showBlast: false,
       showCandidates: true
     });
@@ -310,7 +320,7 @@ export function App() {
       map.set(node.file, node.active ? "active" : node.kind);
     }
     return map;
-  }, [wb.graph, wb.session]);
+  }, [wb.graph, fileRoleSessionId, fileRoleRepoRoot, fileRoleActiveStep, fileRoleSteps, fileRolePhases, fileRolePivots]);
 
   const hasChatActivity = Boolean(
     (wb.session?.actorMessages?.length ?? 0) > 0 ||

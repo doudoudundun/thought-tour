@@ -79,7 +79,9 @@ export interface BlueprintGraphResult {
 
 export function buildBlueprintGraph(
   graph: CodeGraph | null,
-  session: TourSession | null
+  session: (Pick<TourSession, "activeStepIndex" | "steps"> & {
+    dossier?: Pick<NonNullable<TourSession["dossier"]>, "coverageGaps" | "subGoals">
+  }) | null
 ): BlueprintGraphResult {
   const blueprint = graph?.blueprint;
   if (!graph || !blueprint || !blueprint.modules.length) {

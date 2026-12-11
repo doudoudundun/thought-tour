@@ -82,4 +82,24 @@ describe("FileContentCache", () => {
     expect(cache.has(buildFileCacheKey(bParts))).toBe(false);
     expect(cache.has(buildFileCacheKey(cParts))).toBe(true);
   });
+
+  it("keeps an older generation from repopulating the cache or removing a new in-flight request", async () => {
+    const cache = new FileContentCache();
+    const parts = { repoRoot: "/repo", scannedAt: "t1", relPath: "a.ts" };
+    const key = buildFileCacheKey(parts);
+    let resolveOld!: (file: FileContentResponse) => void;
+    let resolveNew!: (file: FileContentResponse) => void;
+    const oldRequest = cache.fetchOrGet(key, parts, () => new Promise((resolve) => { resolveOld = resolve; }));
+    cache.clear();
+    const newRequest = cache.fetchOrGet(key, parts, () => new Promise((resolve) => { resolveNew = resolve; }));
+    resolveOld(makeFile("a.ts", "old"));
+    await oldRequest;
+    expect(cache.has(key)).toBe(false);
+    expect(cache.fetchOrGet(key, parts, () => Promise.reject(new Error("unexpected fetch")))).toBe(newRequest);
+
+    const currentFile = makeFile("a.ts", "new");
+    resolveNew(currentFile);
+    await newRequest;
+    expect(cache.get(key)).toBe(currentFile);
+  });
 });

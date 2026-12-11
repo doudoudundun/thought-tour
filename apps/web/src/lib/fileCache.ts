@@ -31,6 +31,7 @@ export class FileContentCache {
   private readonly maxEntries: number;
   private readonly entries = new Map<string, CacheEntry>();
   private readonly pending = new Map<string, Promise<FileContentResponse>>();
+  private generation = 0;
 
   constructor(maxEntries = 36) {
     this.maxEntries = Math.max(1, maxEntries);
@@ -81,15 +82,14 @@ export class FileContentCache {
     const inFlight = this.pending.get(key);
     if (inFlight) return inFlight;
 
+    const generation = this.generation;
     const promise = loader()
       .then((res) => {
-        this.set(key, parts, res);
-        this.pending.delete(key);
+        if (generation === this.generation) this.set(key, parts, res);
         return res;
       })
-      .catch((err) => {
-        this.pending.delete(key);
-        throw err;
+      .finally(() => {
+        if (generation === this.generation) this.pending.delete(key);
       });
     this.pending.set(key, promise);
     return promise;
@@ -112,6 +112,7 @@ export class FileContentCache {
   }
 
   clear(): void {
+    this.generation++;
     this.entries.clear();
     this.pending.clear();
   }

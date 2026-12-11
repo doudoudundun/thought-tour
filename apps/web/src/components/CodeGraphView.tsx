@@ -23,6 +23,11 @@ import {
 import { TrailLayer } from "../features/graph/TrailLayer.js";
 import { buildBlueprintGraph } from "../lib/blueprintGraph.js";
 import { buildExplorationGraph, type ExplorationRevealScope } from "../lib/explorationGraph.js";
+import { useGraphSteps } from "../lib/graphSession.js";
+
+const EMPTY_TRAIL = { nodes: [], edges: [], domains: [], hiddenCandidates: [], excludedCandidates: [] };
+const EMPTY_BLUEPRINT = { modules: [], layers: [], flows: [], width: 0, height: 0 };
+const EMPTY_PHASES: NonNullable<TourSession["dossier"]>["phases"] = [];
 
 interface CodeGraphViewProps {
   graph: CodeGraph | null;
@@ -96,19 +101,36 @@ export const CodeGraphView = memo(function CodeGraphView({
     typeof window !== "undefined" &&
     window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
+  const hasBlueprint = Boolean(graph?.blueprint?.modules.length);
+  const isBlueprintLens = graphLens === "blueprint" && hasBlueprint;
+  const trailSteps = useGraphSteps(session, "trail", !isBlueprintLens);
+  const blueprintSteps = useGraphSteps(session, "blueprint", isBlueprintLens);
+  const sessionId = session?.id;
+  const repoRoot = session?.repoRoot;
+  const activeStepIndex = session?.activeStepIndex ?? -1;
+  const phases = session?.dossier?.phases ?? EMPTY_PHASES;
+  const structuredPivots = session?.dossier?.structuredPivots;
+  const coverageGaps = session?.dossier?.coverageGaps;
+  const subGoals = session?.dossier?.subGoals;
   const { nodes, edges, domains, hiddenCandidates, excludedCandidates } = useMemo(
-    () =>
-      buildExplorationGraph(graph, session, {
+    () => isBlueprintLens ? EMPTY_TRAIL : buildExplorationGraph(graph,
+      sessionId && repoRoot !== undefined && trailSteps
+        ? { repoRoot, activeStepIndex, steps: trailSteps, dossier: { phases, structuredPivots } }
+        : null, {
         showBlast,
         showCandidates,
         showExcluded,
         revealScope: effectiveRevealScope
       }),
-    [effectiveRevealScope, graph, session, showBlast, showCandidates, showExcluded]
+    [activeStepIndex, effectiveRevealScope, graph, isBlueprintLens, phases, repoRoot, sessionId,
+      showBlast, showCandidates, showExcluded, structuredPivots, trailSteps]
   );
-  const blueprintGraph = useMemo(() => buildBlueprintGraph(graph, session), [graph, session]);
-  const hasBlueprint = blueprintGraph.modules.length > 0;
-  const isBlueprintLens = graphLens === "blueprint" && hasBlueprint;
+  const blueprintGraph = useMemo(
+    () => isBlueprintLens ? buildBlueprintGraph(graph, sessionId && blueprintSteps
+      ? { activeStepIndex, steps: blueprintSteps, dossier: { coverageGaps, subGoals } }
+      : null) : EMPTY_BLUEPRINT,
+    [activeStepIndex, blueprintSteps, coverageGaps, graph, isBlueprintLens, sessionId, subGoals]
+  );
   const activeLensHasItems = isBlueprintLens ? blueprintGraph.modules.length > 0 : nodes.length > 0;
 
   const byFile = useMemo(() => new Map(nodes.map((node) => [node.file, node])), [nodes]);

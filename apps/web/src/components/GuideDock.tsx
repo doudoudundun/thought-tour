@@ -33,6 +33,7 @@ import type {
 } from "@thought-tour/shared";
 import { GuidePopovers, type GuidePopover } from "../features/guide/GuidePopovers.js";
 import { GuideStepBody } from "../features/guide/GuideStepBody.js";
+import { isStepNavigationKey } from "../lib/workbenchNavigation.js";
 import {
   buildStageModel,
   cleanStepTitle,
@@ -294,11 +295,11 @@ export const GuideDock = memo(function GuideDock({
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing) {
+      if (isStepNavigationKey(e)) {
+        setAutoPlaying(false);
         return;
       }
-      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
-        setAutoPlaying(false);
+      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing) {
         return;
       }
       if (e.code === "Space" && steps.length > 1) {

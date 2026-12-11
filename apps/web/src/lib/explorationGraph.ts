@@ -558,7 +558,9 @@ function selectStepDetail(
 
 export function buildExplorationGraph(
   graph: CodeGraph | null,
-  session: TourSession | null,
+  session: (Pick<TourSession, "repoRoot" | "activeStepIndex" | "steps"> & {
+    dossier?: Pick<NonNullable<TourSession["dossier"]>, "phases" | "structuredPivots">
+  }) | null,
   options: boolean | BuildExplorationOptions = false
 ): ExplorationGraphResult {
   const showBlast = typeof options === "boolean" ? options : Boolean(options.showBlast);

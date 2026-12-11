@@ -36,6 +36,8 @@ import type {
 } from "@thought-tour/shared";
 import { ApiError, apiFetch } from "../lib/apiFetch.js";
 import { buildFileCacheKey, FileContentCache } from "../lib/fileCache.js";
+import { captureSessionRequest } from "../lib/sessionRequest.js";
+import { isStepNavigationKey } from "../lib/workbenchNavigation.js";
 import { tokenizeDocumentCached } from "../lib/syntaxHighlight.js";
 import {
   buildReadingOrder,
@@ -277,7 +279,18 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
   const inspectionScopeRef = useRef("");
   const windowIdRef = useRef(windowId);
   const windowEpochRef = useRef(0);
+  const sessionIdRef = useRef(session?.id);
   windowIdRef.current = windowId;
+  sessionIdRef.current = session?.id;
+
+  const replaceSession = useCallback((next: TourSession | null, merge?: (prev: TourSession | null) => TourSession | null) => {
+    if (sessionIdRef.current !== next?.id) {
+      setHandingOffConversation(false);
+      setAnalyzingDossier(false);
+    }
+    sessionIdRef.current = next?.id;
+    setSession(merge ?? next);
+  }, []);
 
   useEffect(() => {
     setActiveWindowId(windowId, { syncUrl: true, isVsCodeEmbed });
@@ -307,7 +320,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
       windowEpochRef.current += 1;
       receivedWsState.current = false;
       setGraph(null);
-      setSession(null);
+      replaceSession(null);
       setInspection(null);
       setFileResult(null);
       fileCacheRef.current?.clear();
@@ -319,13 +332,14 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
       setSendingNarrator(false);
       setPendingNarratorQuestion(null);
       setAnalyzingDossier(false);
+      setHandingOffConversation(false);
       setForking(false);
       setLoadingDiff(false);
       setError(null);
       setWindowId(normalized);
       if (notice) setWindowNotice(notice);
     },
-    [isVsCodeEmbed]
+    [isVsCodeEmbed, replaceSession]
   );
 
   const focusOrSwitchWindow = useCallback(
@@ -362,7 +376,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
       if (windowEpochRef.current !== reqEpoch) return;
       if (!receivedWsState.current) {
         setGraph(state.graph);
-        setSession(state.session);
+        replaceSession(state.session);
         setClients(state.clients);
       }
       if (state.windows) {
@@ -382,7 +396,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
       }
       setError(err instanceof Error ? err.message : "加载工作台状态失败");
     }
-  }, [switchWindow]);
+  }, [replaceSession, switchWindow]);
 
   useEffect(() => {
     void refreshState();
@@ -422,7 +436,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
           case "session.state":
             receivedWsState.current = true;
             setGraph(parsed.graph);
-            setSession(parsed.session);
+            replaceSession(parsed.session);
             setClients(parsed.clients);
             break;
           case "graph.ready":
@@ -683,7 +697,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
       wsRef.current = null;
       active?.close();
     };
-  }, [windowId, switchWindow]);
+  }, [replaceSession, windowId, switchWindow]);
 
   const activeStep: TourStep | null = useMemo(() => {
     if (!session || session.activeStepIndex < 0 || (graph && session.repoRoot !== graph.repoRoot)) return null;
@@ -919,17 +933,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
   // Global Left / Right keyboard navigation
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
-      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing) return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
+      if (e.defaultPrevented || !isStepNavigationKey(e)) return;
       if (e.key === "ArrowLeft") {
         e.preventDefault();
         prevStep();
@@ -1023,7 +1027,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
           body: JSON.stringify({ task, mode, ...(maxSteps !== undefined ? { maxSteps } : {}) })
         });
         if (windowEpochRef.current !== reqEpoch) return;
-        setSession((current) => current?.id === res.session.id ? current : res.session);
+        replaceSession(res.session, (current) => current?.id === res.session.id ? current : res.session);
       } catch (err) {
         if (windowEpochRef.current !== reqEpoch) return;
         setError(err instanceof Error ? err.message : "执行任务失败");
@@ -1031,7 +1035,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
         if (windowEpochRef.current === reqEpoch) setRunningTask(false);
       }
     },
-    []
+    [replaceSession]
   );
 
   const stopTask = useCallback(async () => {
@@ -1057,10 +1061,10 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
     } catch {
       // Allow local clearing if endpoint is temporarily unavailable
     }
-    setSession(null);
+    replaceSession(null);
     setInspection(null);
     setTrajectoryDiff(null);
-  }, []);
+  }, [replaceSession]);
 
   const sendActorMessage = useCallback(
     async (
@@ -1089,7 +1093,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
             ...(attachments?.length ? { attachments } : {})
           })
         });
-        setSession((prev) => mergeSessionFromHttp(prev, res.session));
+        replaceSession(res.session, (prev) => mergeSessionFromHttp(prev, res.session));
       } catch (err) {
         setError(err instanceof Error ? err.message : "发送干活消息失败");
         setRunningTask(false);
@@ -1097,7 +1101,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
         setSendingActor(false);
       }
     },
-    []
+    [replaceSession]
   );
 
   const sendNarratorMessage = useCallback(
@@ -1157,7 +1161,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
             ...(attachments?.length ? { attachments } : {})
           })
         });
-        setSession((prev) => {
+        replaceSession(res.session, (prev) => {
           const base = res.session;
           if (!prev || prev.id !== base.id) return base;
           const clean = (prev.narratorMessages ?? []).filter((m) => m.id !== optimisticId);
@@ -1186,7 +1190,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
         setPendingNarratorQuestion(null);
       }
     },
-    []
+    [replaceSession]
   );
 
   const analyzeSession = useCallback(async (skillId?: string, forceLlm = true) => {
@@ -1313,7 +1317,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
         );
         if (windowEpochRef.current !== reqEpoch) return;
         setGraph(res.graph);
-        setSession(res.session);
+        replaceSession(res.session);
         setInspection(null);
       } catch (err) {
         if (windowEpochRef.current !== reqEpoch) return;
@@ -1329,7 +1333,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
         throw err;
       }
     },
-    [focusOrSwitchWindow]
+    [focusOrSwitchWindow, replaceSession]
   );
 
   const deleteSavedSession = useCallback(async (sessionId: string) => {
@@ -1397,7 +1401,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
           })
         });
         if (windowEpochRef.current !== reqEpoch) return;
-        setSession(res.session);
+        replaceSession(res.session);
         setInspection(null);
         void fetchSavedSessions().catch(() => undefined);
       } catch (err) {
@@ -1409,7 +1413,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
         if (windowEpochRef.current === reqEpoch) setForking(false);
       }
     },
-    [fetchSavedSessions]
+    [fetchSavedSessions, replaceSession]
   );
 
   useEffect(() => {
@@ -1463,7 +1467,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
         }
         if (windowEpochRef.current !== reqEpoch) return;
         setGraph(res.graph);
-        setSession((current) => (current?.id === res.session.id ? current : res.session));
+        replaceSession(res.session, (current) => current?.id === res.session.id ? current : res.session);
       } catch (err) {
         if (windowEpochRef.current !== reqEpoch) return;
         if (err instanceof ApiError && err.code === "SESSION_ALREADY_OPEN" && err.windowId) {
@@ -1477,7 +1481,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
         throw err;
       }
     },
-    [focusOrSwitchWindow, switchWindow]
+    [focusOrSwitchWindow, replaceSession, switchWindow]
   );
 
   const reorderSessionForReading = useCallback(async () => {
@@ -1495,7 +1499,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
         body: "{}"
       });
       if (windowEpochRef.current !== reqEpoch) return;
-      if (res.session) setSession(res.session);
+      if (res.session) replaceSession(res.session);
       setStepOrderMode("reading");
     } catch (err) {
       if (windowEpochRef.current !== reqEpoch) return;
@@ -1503,7 +1507,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
     } finally {
       if (windowEpochRef.current === reqEpoch) setReorderingReading(false);
     }
-  }, [setStepOrderMode]);
+  }, [replaceSession, setStepOrderMode]);
 
   const updateConfig = useCallback(async (payload: ConfigUpdatePayload) => {
     setError(null);
@@ -1568,6 +1572,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
   }, []);
 
   const syncSession = useCallback(async (action: "sync" | "watch" | "pause" = "watch") => {
+    const request = captureSessionRequest(windowEpochRef, sessionIdRef);
     setError(null);
     try {
       const res = await apiFetch<{
@@ -1578,8 +1583,10 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
         method: "POST",
         body: JSON.stringify({ action })
       });
-      setSession((prev) => mergeSessionFromHttp(prev, res.session));
+      if (!request.isCurrent() || res.session.id !== request.sessionId) return;
+      setSession((prev) => prev?.id === request.sessionId ? mergeSessionFromHttp(prev, res.session) : prev);
     } catch (err) {
+      if (!request.isCurrent()) return;
       setError(err instanceof Error ? err.message : "同步会话失败");
     }
   }, []);
@@ -1595,6 +1602,8 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
     persistAsDefault?: boolean;
     continueCurrentSession?: boolean;
   }) => {
+    const request = captureSessionRequest(windowEpochRef, sessionIdRef);
+    let transitionedSessionId: string | undefined;
     setHandingOffConversation(true);
     setRunningTask(true);
     setError(null);
@@ -1609,40 +1618,48 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
         method: "POST",
         body: JSON.stringify(payload)
       });
-      setSession((prev) => mergeSessionFromHttp(prev, res.session));
+      transitionedSessionId = res.session.id;
+      if (!request.isCurrent(transitionedSessionId)) return;
+      replaceSession(res.session, (prev) =>
+        prev?.id === request.sessionId || prev?.id === res.session.id ? mergeSessionFromHttp(prev, res.session) : prev);
       if (payload.persistAsDefault) {
         const cfg = await apiFetch<{
           config: DualModelConfigSummary;
           dshProviders: DshProviderPreset[];
           acpAgents?: AcpAgentPreset[];
         }>("/api/config");
+        if (!request.isCurrent(transitionedSessionId)) return;
         setConfig(cfg.config);
         setDshProviders(cfg.dshProviders ?? []);
         if (cfg.acpAgents) setAcpAgents(cfg.acpAgents);
       }
     } catch (err) {
+      if (!request.isCurrent(transitionedSessionId)) return;
       setError(err instanceof Error ? err.message : "派发对话任务失败");
       setRunningTask(false);
       throw err;
     } finally {
-      setHandingOffConversation(false);
+      if (request.isCurrent(transitionedSessionId)) setHandingOffConversation(false);
     }
-  }, []);
+  }, [replaceSession]);
 
   const renarrateStep = useCallback(async (stepIndex: number) => {
+    const request = captureSessionRequest(windowEpochRef, sessionIdRef);
     setError(null);
     try {
       const res = await apiFetch<{ stepIndex: number; narrator: TourStep["narrator"] }>(
         `/api/steps/${stepIndex}/narrate`, { method: "POST" }
       );
-      setSession((prev) => prev && prev.id === session?.id ? {
+      if (!request.isCurrent()) return;
+      setSession((prev) => prev && prev.id === request.sessionId ? {
         ...prev,
         steps: prev.steps.map((step, index) => index === res.stepIndex ? { ...step, narrator: res.narrator } : step)
       } : prev);
     } catch (err) {
+      if (!request.isCurrent()) return;
       setError(err instanceof Error ? err.message : "重新精讲失败");
     }
-  }, [session?.id]);
+  }, []);
 
   const narrateBatch = useCallback(async (payload: {
     stepIndices?: number[];
@@ -1650,15 +1667,17 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
     endStep?: number;
     allMissing?: boolean;
   }) => {
+    const request = captureSessionRequest(windowEpochRef, sessionIdRef);
     setError(null);
     try {
       const res = await apiFetch<{ queued: number[]; totalQueued: number }>(
         "/api/steps/narrate-batch",
         { method: "POST", body: JSON.stringify(payload) }
       );
+      if (!request.isCurrent()) return;
       const queued = new Set(res.queued);
       setSession((prev) =>
-        prev
+        prev && prev.id === request.sessionId
           ? {
               ...prev,
               steps: prev.steps.map((step, index) =>
@@ -1671,6 +1690,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
       );
       return res;
     } catch (err) {
+      if (!request.isCurrent()) return;
       setError(err instanceof Error ? err.message : "批量精讲失败");
       throw err;
     }
@@ -1680,6 +1700,7 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
     stepIndex: number,
     payload: { content: string; question?: string; sourceMessageId?: string }
   ) => {
+    const request = captureSessionRequest(windowEpochRef, sessionIdRef);
     setError(null);
     try {
       const res = await apiFetch<{
@@ -1690,8 +1711,9 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
         method: "POST",
         body: JSON.stringify(payload)
       });
+      if (!request.isCurrent()) return;
       setSession((prev) =>
-        prev
+        prev && prev.id === request.sessionId
           ? {
               ...prev,
               steps: prev.steps.map((step, index) =>
@@ -1702,20 +1724,23 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
       );
       return res.note;
     } catch (err) {
+      if (!request.isCurrent()) return;
       setError(err instanceof Error ? err.message : "钉选笔记失败");
       throw err;
     }
   }, []);
 
   const unpinStepNote = useCallback(async (stepIndex: number, noteId: string) => {
+    const request = captureSessionRequest(windowEpochRef, sessionIdRef);
     setError(null);
     try {
       const res = await apiFetch<{ stepIndex: number; pinnedNotes: StepPinnedNote[] }>(
         `/api/steps/${stepIndex}/notes/${encodeURIComponent(noteId)}`,
         { method: "DELETE" }
       );
+      if (!request.isCurrent()) return;
       setSession((prev) =>
-        prev
+        prev && prev.id === request.sessionId
           ? {
               ...prev,
               steps: prev.steps.map((step, index) =>
@@ -1725,25 +1750,29 @@ export function useWorkbench(options: { isVsCodeEmbed?: boolean } = {}) {
           : prev
       );
     } catch (err) {
+      if (!request.isCurrent()) return;
       setError(err instanceof Error ? err.message : "取消钉选失败");
       throw err;
     }
   }, []);
 
   const refreshDossier = useCallback(async () => {
+    const request = captureSessionRequest(windowEpochRef, sessionIdRef);
     setAnalyzingDossier(true);
     setError(null);
     try {
       const res = await apiFetch<{ dossier: SessionDossier }>("/api/dossier/refresh", {
         method: "POST"
       });
-      setSession((prev) => (prev ? { ...prev, dossier: res.dossier } : prev));
+      if (!request.isCurrent()) return;
+      setSession((prev) => prev && prev.id === request.sessionId ? { ...prev, dossier: res.dossier } : prev);
       return res.dossier;
     } catch (err) {
+      if (!request.isCurrent()) return;
       setError(err instanceof Error ? err.message : "AI 提炼阶段失败");
       throw err;
     } finally {
-      setAnalyzingDossier(false);
+      if (request.isCurrent()) setAnalyzingDossier(false);
     }
   }, []);
 
