@@ -281,10 +281,12 @@ export function packGraphContext(
       tokenIdf.set(tok, Math.log(1 + nodes.length / (1 + df)));
     }
 
+    // Keep explicit focus anchors scale-invariant against O(log N) lexical IDF growth as repo size increases.
+    const anchorIdfScale = Math.max(1, Math.log(1 + nodes.length) / 4.2);
     for (const node of nodes) {
       let weight = 0;
       if (focusFileSet.has(node.id)) {
-        weight += 6.0;
+        weight += 7.5 * anchorIdfScale;
         addReason(node.id, "focus-file");
       }
 
@@ -293,7 +295,7 @@ export function packGraphContext(
         const symLower = sym.name.toLowerCase();
         if (focusSymbolSet.has(symLower) && !matchedFocusSyms.has(symLower)) {
           matchedFocusSyms.add(symLower);
-          weight += 4.5;
+          weight += 4.5 * anchorIdfScale;
           addReason(node.id, `focus-symbol:${sym.name}`);
         }
       }
@@ -534,7 +536,7 @@ export function packGraphContext(
     for (const node of nodes) {
       const pprNorm = maxRank > 0 ? (ranks.get(node.id) ?? 0) / maxRank : 0;
       const seedNorm = explicitSeedMass > 0 && maxSeed > 0 ? (p.get(node.id) ?? 0) / maxSeed : 0;
-      const focusBonus = focusFileSet.has(node.id) ? 0.35 : 0;
+      const focusBonus = focusFileSet.has(node.id) ? 0.42 : 0;
       let penalty = 1.0;
       if (!focusFileSet.has(node.id)) {
         if (barrelSet.has(node.id)) penalty *= 0.35;

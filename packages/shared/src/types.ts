@@ -3,6 +3,7 @@ export type LanguageKind =
   | "javascript"
   | "python"
   | "go"
+  | "rust"
   | "kotlin"
   | "java"
   | "c"
@@ -63,6 +64,33 @@ export interface SymbolReferenceEdge {
   targetSymbol: string;
   kind: "call" | "type" | "reference";
   line: number;
+}
+
+export interface SymbolCallNode {
+  file: string;
+  symbol: string;
+  symbolKind?: SymbolKind;
+  line: number;
+  endLine?: number;
+  signature?: string;
+  edgeKind?: SymbolReferenceEdge["kind"];
+  children?: SymbolCallNode[];
+}
+
+export interface SymbolCallHierarchy {
+  target: {
+    file: string;
+    symbol: string;
+    symbolKind?: SymbolKind;
+    startLine?: number;
+    endLine?: number;
+    signature?: string;
+  };
+  incoming: SymbolCallNode[];
+  outgoing: SymbolCallNode[];
+  totalIncoming: number;
+  totalOutgoing: number;
+  truncated?: boolean;
 }
 
 export type ArchitectureLayerId =
@@ -599,6 +627,21 @@ export interface StepPinnedNote {
   sourceMessageId?: string;
 }
 
+export type ReviewAnnotationKind = "bug" | "risk" | "question" | "suggestion";
+
+export interface ReviewAnnotation {
+  id: string;
+  file: string;
+  startLine: number;
+  endLine: number;
+  kind: ReviewAnnotationKind;
+  comment: string;
+  codeSnippet?: string;
+  stepIndex?: number;
+  resolved?: boolean;
+  createdAt: string;
+}
+
 export interface TourStep {
   id: string;
   index: number;
@@ -647,7 +690,8 @@ export type TourSourceKind =
   | "agent-live"
   | "open-cot-api"
   | "local-guided"
-  | "acp-agent";
+  | "acp-agent"
+  | "git-diff";
 
 export type TourSessionStatus =
   | "idle"
@@ -904,6 +948,37 @@ export interface TourSession {
   filteredNoiseCount?: number;
   filteredNoiseBreakdown?: Partial<Record<StepNoiseReason, number>>;
   filteredNoiseSteps?: FilteredNoiseStepRecord[];
+  /** Inline code review annotations attached to file line ranges, ready to compile into a Fix Prompt. */
+  reviewAnnotations?: ReviewAnnotation[];
+}
+
+export interface SessionSearchMatch {
+  field: "title" | "task" | "file" | "symbol" | "note" | "review" | "turn" | "step";
+  snippet: string;
+  file?: string;
+  stepIndex?: number;
+}
+
+export interface SessionSearchHit {
+  session: SavedSessionSummary;
+  score: number;
+  matches: SessionSearchMatch[];
+}
+
+export interface SessionSearchResponse {
+  query: string;
+  total: number;
+  hits: SessionSearchHit[];
+}
+
+export interface ReleaseCheckResponse {
+  currentVersion: string;
+  latestVersion?: string;
+  hasUpdate: boolean;
+  releaseUrl?: string;
+  publishedAt?: string;
+  checkedAt: string;
+  error?: string;
 }
 
 export interface SavedSessionSummary {
@@ -1209,6 +1284,10 @@ export type ServerWsEvent =
       type: "step.notes";
       stepIndex: number;
       pinnedNotes: StepPinnedNote[];
+    }
+  | {
+      type: "session.reviews";
+      reviewAnnotations: ReviewAnnotation[];
     }
   | {
       type: "step.active";

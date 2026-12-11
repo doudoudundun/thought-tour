@@ -1,16 +1,19 @@
 import { realpath } from "node:fs/promises";
 import { basename, isAbsolute, join, posix, relative, sep } from "node:path";
 import ts from "typescript";
-import type {
-  BlastRadiusResult,
-  CodeEdge,
-  CodeGraph,
-  CodeGraphCacheStats,
-  CodeModule,
-  CodeNode,
-  SymbolInfo,
-  SymbolReferenceEdge
+import {
+  computeCallHierarchy,
+  type BlastRadiusResult,
+  type CodeEdge,
+  type CodeGraph,
+  type CodeGraphCacheStats,
+  type CodeModule,
+  type CodeNode,
+  type SymbolCallHierarchy,
+  type SymbolInfo,
+  type SymbolReferenceEdge
 } from "@thought-tour/shared";
+export { computeCallHierarchy };
 import { buildRepoBlueprint } from "./blueprint.js";
 import { extractFileMetadata, type FileMetadata } from "./extractors.js";
 import {
@@ -236,6 +239,84 @@ function resolveImportTarget(
   }
 
   return workspacePkgMap.get(specifier) ?? null;
+}
+
+function resolveRustImport(
+  fromRelPath: string,
+  specifier: string,
+  fileSet: ReadonlySet<string>,
+  rustCrates: ReadonlyMap<string, string>
+): string | null {
+  const segments = specifier.replace(/^::/, "").split("::").filter(Boolean);
+  if (!segments.length) return null;
+
+  const findNearestSrcRoot = (relPath: string): string => {
+    const parts = relPath.split("/");
+    for (let i = parts.length - 2; i >= 0; i--) {
+      if (parts[i] === "src") {
+        return parts.slice(0, i + 1).join("/");
+      }
+    }
+    return posix.dirname(relPath) === "." ? "" : posix.dirname(relPath);
+  };
+
+  let baseDir: string;
+  let rest: string[];
+  const head = segments[0];
+
+  if (head === "crate") {
+    baseDir = findNearestSrcRoot(fromRelPath);
+    rest = segments.slice(1);
+  } else if (head === "self") {
+    const dir = posix.dirname(fromRelPath);
+    const stem = basename(fromRelPath, ".rs");
+    baseDir = stem === "mod" || stem === "lib" || stem === "main"
+      ? (dir === "." ? "" : dir)
+      : (dir === "." ? stem : posix.join(dir, stem));
+    rest = segments.slice(1);
+  } else if (head === "super") {
+    let dir = posix.dirname(fromRelPath);
+    let idx = 0;
+    while (segments[idx] === "super") {
+      if (dir && dir !== ".") dir = posix.dirname(dir);
+      idx++;
+    }
+    baseDir = dir === "." ? "" : dir;
+    rest = segments.slice(idx);
+  } else if (rustCrates.has(head)) {
+    baseDir = rustCrates.get(head)!;
+    rest = segments.slice(1);
+  } else {
+    return null;
+  }
+
+  const tryResolve = (dir: string, mods: readonly string[]): string | null => {
+    if (mods.length === 0) {
+      for (const rootFile of ["lib.rs", "mod.rs", "main.rs"]) {
+        const candidate = dir ? posix.join(dir, rootFile) : rootFile;
+        if (candidate !== fromRelPath && fileSet.has(candidate)) return candidate;
+      }
+      return null;
+    }
+    const joined = dir ? posix.join(dir, ...mods) : mods.join("/");
+    for (const candidate of [`${joined}.rs`, posix.join(joined, "mod.rs")]) {
+      if (candidate !== fromRelPath && fileSet.has(candidate)) return candidate;
+    }
+    return null;
+  };
+
+  // Try full path first, then progressively peel off trailing symbol/item segments to reach the defining module file.
+  for (let len = rest.length; len >= 0; len--) {
+    const hit = tryResolve(baseDir, rest.slice(0, len));
+    if (hit) return hit;
+  }
+  // For sibling `mod foo;` declared inside a non-mod file (e.g. `src/lib.rs` or `src/server.rs`), also check same dir.
+  if (head === "self" && rest.length > 0) {
+    const sameDir = posix.dirname(fromRelPath);
+    const hit = tryResolve(sameDir === "." ? "" : sameDir, rest);
+    if (hit) return hit;
+  }
+  return null;
 }
 
 function resolveCCppInclude(
@@ -563,6 +644,21 @@ async function scanCodeGraphWithCache(
     const module = /^\s*module\s+(?:"([^"]+)"|([^\s]+))/m.exec(file.content);
     return module ? [{ prefix: module[1] ?? module[2], directory: posix.dirname(file.relPath) }] : [];
   }).sort((a, b) => b.prefix.length - a.prefix.length);
+  const rustCrates = new Map<string, string>();
+  for (const manifest of scan.manifests) {
+    if (basename(manifest.relPath) !== "Cargo.toml") continue;
+    const pkgBlock = /\[package\][\s\S]*?(?=\n\[|$)/.exec(manifest.content)?.[0] ?? manifest.content;
+    const nameMatch = /^\s*name\s*=\s*"([^"]+)"/m.exec(pkgBlock);
+    if (!nameMatch) continue;
+    const crateIdent = nameMatch[1].trim().replace(/-/g, "_");
+    const cargoDir = posix.dirname(manifest.relPath);
+    const srcRoot = cargoDir === "." ? "src" : posix.join(cargoDir, "src");
+    rustCrates.set(crateIdent, srcRoot);
+    const libNameMatch = /\[lib\][\s\S]*?^\s*name\s*=\s*"([^"]+)"/m.exec(manifest.content);
+    if (libNameMatch) {
+      rustCrates.set(libNameMatch[1].trim().replace(/-/g, "_"), srcRoot);
+    }
+  }
   const goPackages = new Map<string, string[]>();
   for (const file of targetFiles) {
     if (file.language !== "go" || file.relPath.endsWith("_test.go")) continue;
@@ -706,6 +802,11 @@ async function scanCodeGraphWithCache(
           ? posix.join(module.directory, imp.specifier.slice(module.prefix.length).replace(/^\//, ""))
           : imp.specifier.startsWith(".") ? posix.join(posix.dirname(file.relPath), imp.specifier) : "";
         targets = goPackages.get(directory) ?? [];
+      } else if (file.language === "rust") {
+        const resolved =
+          (imp.fallback ? resolveRustImport(file.relPath, imp.fallback, fileSet, rustCrates) : null) ??
+          resolveRustImport(file.relPath, imp.specifier, fileSet, rustCrates);
+        targets = resolved ? [resolved] : [];
       } else if (file.language === "c" || file.language === "cpp") {
         const resolved = resolveCCppInclude(file.relPath, imp.specifier, fileSet, cppFiles, declaredModules);
         targets = resolved ? [resolved] : [];
@@ -889,7 +990,7 @@ async function scanCodeGraphWithCache(
     const rank = pageRanks.get(file.relPath) ?? 0;
     const lowerName = basename(file.relPath).toLowerCase();
     const looksLikeEntry =
-      /^(index|main|cli|server|app|extension|program|startup)\./.test(lowerName) ||
+      /^(index|main|lib|cli|server|app|extension|program|startup)\./.test(lowerName) ||
       /(?:^|\/)(?:MainActivity|Application)\.(?:kt|java)$/i.test(file.relPath) ||
       /(?:^|\/)main\.(?:c|cc|cpp|cxx)$/i.test(file.relPath) ||
       (inDeg === 0 && outDeg > 0);

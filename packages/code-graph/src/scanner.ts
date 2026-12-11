@@ -73,7 +73,7 @@ const BINARY_EXTENSIONS = new Set([
 ]);
 const SCANNER_SKIPPED_EXTENSIONS = new Set([".svg", ".map", ".lock"]);
 const MANIFEST =
-  /(?:^|\/)(?:package\.json|go\.mod|[tj]sconfig[^/]*\.json|settings\.gradle(?:\.kts)?|build\.gradle(?:\.kts)?|CMakeLists\.txt|Android\.mk|Application\.mk|[^/]+\.csproj|[^/]+\.sln)$/i;
+  /(?:^|\/)(?:package\.json|go\.mod|Cargo\.toml|[tj]sconfig[^/]*\.json|settings\.gradle(?:\.kts)?|build\.gradle(?:\.kts)?|CMakeLists\.txt|Android\.mk|Application\.mk|[^/]+\.csproj|[^/]+\.sln)$/i;
 const GRAPH_CONFIG = /^(?:settings\.gradle.*|build\.gradle.*|Cargo\.toml|pyproject\.toml)$/i;
 const GRADLE_MANIFEST_RE = /(?:^|\/)(?:settings|build)\.gradle(?:\.kts)?$/i;
 const AUXILIARY_PATH_RE =
@@ -136,6 +136,8 @@ export function detectLanguage(relPath: string): LanguageKind {
       return "python";
     case ".go":
       return "go";
+    case ".rs":
+      return "rust";
     case ".kt":
     case ".kts":
       return "kotlin";
@@ -245,6 +247,7 @@ function isSourceLanguage(language: LanguageKind): boolean {
     language === "javascript" ||
     language === "python" ||
     language === "go" ||
+    language === "rust" ||
     language === "kotlin" ||
     language === "java" ||
     language === "c" ||
@@ -349,7 +352,7 @@ function scorePriority(
   else if (language === "markdown") score += 10;
 
   const lower = relPath.toLowerCase();
-  if (/(^|\/)(index|main|cli|server|app|extension|router|routes)\.[a-z]+$/.test(lower)) {
+  if (/(^|\/)(index|main|lib|cli|server|app|extension|router|routes)\.[a-z]+$/.test(lower)) {
     score += 40;
   }
   if (

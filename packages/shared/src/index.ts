@@ -6,3 +6,4 @@ export * from "./hygiene-rules.js";
 export * from "./diff-utils.js";
 export * from "./command-verification.js";
 export * from "./reading-order.js";
+export * from "./call-hierarchy.js";
