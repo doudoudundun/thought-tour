@@ -1,0 +1,108 @@
+name: PR Topological Walkthrough
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      diff_ref:
+        description: "Optional Git diff ref (e.g. HEAD~1..HEAD)"
+        required: false
+        default: "HEAD~1..HEAD"
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  walkthrough:
+    name: Export Offline Interactive PR Walkthrough
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install & build ThoughtTour CLI
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build:packages
+          pnpm --filter @thought-tour/server build
+
+      - name: Generate headless interactive HTML walkthrough
+        id: export
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          INPUT_REF: ${{ github.event.inputs.diff_ref }}
+        run: |
+          if [ -n "$BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
+            DIFF_REF="${BASE_SHA}..${HEAD_SHA}"
+          else
+            DIFF_REF="${INPUT_REF:-HEAD~1..HEAD}"
+          fi
+          node apps/server/dist/cli.js export \
+            --diff "$DIFF_REF" \
+            --repo . \
+            -o pr-walkthrough.html \
+            --json > pr-walkthrough-meta.json
+          cat pr-walkthrough-meta.json
+
+      - name: Upload offline interactive HTML artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: thought-tour-pr-walkthrough
+          path: pr-walkthrough.html
+          retention-days: 14
+
+      - name: Post or update PR walkthrough summary comment
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+            const meta = JSON.parse(fs.readFileSync("pr-walkthrough-meta.json", "utf8"));
+            const marker = "<!-- thought-tour-pr-walkthrough -->";
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = [
+              marker,
+              `## 🧭 ThoughtTour PR 拓扑导览`,
+              "",
+              `- **导览标题**：${meta.title}`,
+              `- **覆盖改动**：共 **${meta.fileCount}** 个核心文件，生成 **${meta.stepCount}** 步依赖拓扑导览（离线单文件 ${(meta.bytes / 1024).toFixed(1)} KB）`,
+              `- **离线审阅包**：前往本次 [Workflow Run Artifacts](${runUrl}) 下载 \`thought-tour-pr-walkthrough\`（双击即可离线交互阅读、添加行内批注，保存后拖回 ThoughtTour 桌面端/Web 自动合并修复）`
+            ].join("\n");
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body
+              });
+            }

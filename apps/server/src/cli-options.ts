@@ -2,16 +2,19 @@ import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { validateGitDiffRef, type WorkspaceGitDiffScope } from "@thought-tour/shared";
+import { parsePrIdentifier } from "./pr-walkthrough.js";
 
 export const USAGE = [
   "Usage:",
   "  thought-tour [open] [repoPath] [--port 4318] [--home <dir>] [--dev] [--no-browser] [--no-scan]",
   "  thought-tour diff [ref] [repoPath] [--scope worktree|staged|unstaged|head|ref] [--ref <ref>] [--title <text>] [--max-steps <n>] [--port 4318] [--no-browser]",
-  "  thought-tour export [--diff [ref]] [--scope worktree|staged|unstaged|head|ref] [--session <id|latest>] [--repo <dir>] [-o <file.html>] [--theme dark|light] [--title <text>] [--max-steps <n>] [--json]",
+  "  thought-tour pr <num|url> [repoPath] [--title <text>] [--max-steps <n>] [--port 4318] [--no-browser]",
+  "  thought-tour onboard [repoPath] [--title <text>] [--max-steps <n>] [--port 4318] [--no-browser]",
+  "  thought-tour export [--diff [ref] | --pr <num|url> | --onboard | --session <id|latest>] [--scope worktree|staged|unstaged|head|ref] [--repo <dir>] [-o <file.html>] [--theme dark|light] [--title <text>] [--max-steps <n>] [--narrate] [--json]",
   "  thought-tour import <tour.html> [repoPath] [--repo <dir>] [--port 4318] [--home <dir>] [--no-browser]"
 ].join("\n");
 
-export type CliCommand = "open" | "diff" | "export" | "import";
+export type CliCommand = "open" | "diff" | "export" | "import" | "onboard" | "pr";
 
 const VALID_DIFF_SCOPES = new Set<WorkspaceGitDiffScope>(["worktree", "staged", "unstaged", "head", "ref"]);
 
@@ -27,12 +30,15 @@ export interface CliOptions {
   diffScope?: WorkspaceGitDiffScope;
   diffScopeExplicit?: boolean;
   diffRef?: string;
+  prRef?: string;
+  onboard?: boolean;
   sessionId?: string;
   outputPath?: string;
   importHtmlPath?: string;
   theme?: "dark" | "light";
   title?: string;
   maxSteps?: number;
+  narrate?: boolean;
   jsonOutput?: boolean;
 }
 
@@ -72,7 +78,14 @@ function looksLikeDirectoryArg(raw: string): boolean {
 export function parseCli(args: string[], env: NodeJS.ProcessEnv = process.env): CliOptions {
   let command: CliCommand = "open";
   let rest = args;
-  if (args[0] === "open" || args[0] === "diff" || args[0] === "export" || args[0] === "import") {
+  if (
+    args[0] === "open" ||
+    args[0] === "diff" ||
+    args[0] === "export" ||
+    args[0] === "import" ||
+    args[0] === "onboard" ||
+    args[0] === "pr"
+  ) {
     command = args[0];
     rest = args.slice(1);
   }
@@ -88,12 +101,15 @@ export function parseCli(args: string[], env: NodeJS.ProcessEnv = process.env): 
   let diffScope: WorkspaceGitDiffScope | undefined;
   let diffScopeExplicit = false;
   let diffRef: string | undefined;
+  let prRef: string | undefined;
+  let onboard = false;
   let sessionId: string | undefined;
   let outputPath: string | undefined;
   let importHtmlPath: string | undefined;
   let theme: "dark" | "light" | undefined;
   let title: string | undefined;
   let maxSteps: number | undefined;
+  let narrate = false;
   let jsonOutput = false;
 
   const positionals: string[] = [];
@@ -104,6 +120,14 @@ export function parseCli(args: string[], env: NodeJS.ProcessEnv = process.env): 
     else if (arg === "--no-scan") noScan = true;
     else if (arg === "--dev") devFlag = true;
     else if (arg === "--json") jsonOutput = true;
+    else if (arg === "--narrate" || arg === "--llm") narrate = true;
+    else if (arg === "--onboard") onboard = true;
+    else if (arg === "--pr" || arg.startsWith("--pr=")) {
+      const { value, nextIndex } = readFlagValue(rest, index, "--pr");
+      index = nextIndex;
+      if (!parsePrIdentifier(value)) throw new Error("Invalid --pr value");
+      prRef = value.trim();
+    }
     else if (arg === "--staged") {
       diffScope = "staged";
       diffScopeExplicit = true;
@@ -240,13 +264,44 @@ export function parseCli(args: string[], env: NodeJS.ProcessEnv = process.env): 
       throw new Error("Unexpected argument");
     }
     if (positionals[0]) repoPath = positionals[0];
-    if (sessionId && (diffRef || diffScopeExplicit)) {
-      throw new Error("Cannot combine --session with --diff/--scope/--ref");
+    const exportModes = [
+      Boolean(sessionId),
+      Boolean(onboard),
+      Boolean(prRef),
+      Boolean(diffRef || diffScopeExplicit)
+    ].filter(Boolean).length;
+    if (exportModes > 1) {
+      throw new Error("Cannot combine multiple export sources (--session, --onboard, --pr, --diff/--scope/--ref)");
     }
-    if (!sessionId && !diffScope) {
+    if (!sessionId && !onboard && !prRef && !diffScope) {
       diffScope = "worktree";
     }
     if (diffScope === "ref" && !diffRef) throw new Error("Missing --ref for ref scope");
+  } else if (command === "onboard") {
+    if (positionals.length > 1 || (positionals.length === 1 && repoPath)) {
+      throw new Error("Unexpected argument");
+    }
+    if (positionals[0]) repoPath = positionals[0];
+    onboard = true;
+  } else if (command === "pr") {
+    if (prRef) {
+      if (positionals.length > 1 || (positionals.length === 1 && repoPath)) {
+        throw new Error("Unexpected argument");
+      }
+      if (positionals[0]) repoPath = positionals[0];
+    } else {
+      if (positionals.length < 1 || positionals.length > 2) {
+        throw new Error("Expected <pr-number|pr-url>");
+      }
+      if (!parsePrIdentifier(positionals[0])) {
+        throw new Error("Invalid GitHub PR number or URL");
+      }
+      prRef = positionals[0].trim();
+      if (positionals[1]) {
+        if (repoPath) throw new Error("Unexpected argument");
+        repoPath = positionals[1];
+      }
+    }
   } else if (command === "import") {
     if (positionals.length < 1 || positionals.length > 2) {
       throw new Error("Expected <tour.html> path");
@@ -296,12 +351,15 @@ export function parseCli(args: string[], env: NodeJS.ProcessEnv = process.env): 
     ...(diffScope ? { diffScope } : {}),
     ...(diffScopeExplicit ? { diffScopeExplicit } : {}),
     ...(diffRef ? { diffRef } : {}),
+    ...(prRef ? { prRef } : {}),
+    ...(onboard ? { onboard } : {}),
     ...(sessionId ? { sessionId } : {}),
     ...(outputPath ? { outputPath } : {}),
     ...(importHtmlPath ? { importHtmlPath } : {}),
     ...(theme ? { theme } : {}),
     ...(title ? { title } : {}),
     ...(maxSteps !== undefined ? { maxSteps } : {}),
+    ...(narrate ? { narrate } : {}),
     ...(jsonOutput ? { jsonOutput } : {})
   };
 }

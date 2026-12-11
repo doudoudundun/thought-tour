@@ -800,6 +800,10 @@ export function App() {
                   onSelectStep={handleSelectStepVoid}
                   onNextStep={wb.nextStep}
                   onQuickTask={handleQuickTaskVoid}
+                  onStartOnboardingTour={() => {
+                    void wb.createOnboardingTour().catch(() => undefined);
+                  }}
+                  creatingOnboardingTour={wb.creatingOnboardingTour}
                   onClearSession={handleClearSessionVoid}
                 />
               </Suspense>

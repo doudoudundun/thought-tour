@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { CodeGraph, StepFileEditDiff, WorkspaceGitDiffResponse } from "@thought-tour/shared";
+import { auditNarratorNote, type CodeGraph, type StepFileEditDiff, type WorkspaceGitDiffResponse } from "@thought-tour/shared";
 import { buildGitWalkthroughPlan, sortDiffFilesTopologically } from "./git-walkthrough.js";
 
 function makeDiff(filePath: string, additions = 5, deletions = 2): StepFileEditDiff {
@@ -87,6 +87,53 @@ describe("git-walkthrough topological ordering", () => {
     // Core has 3 direct downstream callers (service.ts, a.ts, b.ts) -> triggers hub risk pitfall
     expect(plan.steps[1].narrator.pitfalls?.some((p) => p.includes("高扇入枢纽文件"))).toBe(true);
     expect(plan.steps[1].focusRange?.symbolName).toBe("computeScore");
+    expect(plan.steps[1].narrator.socraticQuestion).toContain("3 个下游调用方");
     expect(plan.steps[4].primaryFile).toBe("apps/server/src/service.test.ts");
+    for (const step of plan.steps) {
+      const issues = auditNarratorNote(step.narrator, step);
+      expect(issues.filter((i) => i.severity === "high")).toEqual([]);
+    }
+  });
+
+  it("extracts semantic definitions, routes, events, and security guards from diff hunks", () => {
+    const richFile: StepFileEditDiff = {
+      filePath: "apps/server/src/routes/tour-routes.ts",
+      changeKind: "create",
+      additions: 12,
+      deletions: 0,
+      hunks: [
+        {
+          oldStart: 0,
+          oldLines: 0,
+          newStart: 1,
+          newLines: 12,
+          lines: [
+            { kind: "add", newLine: 1, text: 'import { buildRepoOnboardingPlan } from "../onboarding-tour.js";' },
+            { kind: "add", newLine: 2, text: "export async function handleTourRoutes(ctx) {" },
+            { kind: "add", newLine: 3, text: '  if (path === "/api/tour/onboarding") {' },
+            { kind: "add", newLine: 4, text: '    if (hasSecretPathSegment(file)) throw new InputError("blocked", 403);' },
+            { kind: "add", newLine: 5, text: '    broadcast({ type: "file.changed", relPath: file });' },
+            { kind: "add", newLine: 6, text: "  }" },
+            { kind: "add", newLine: 7, text: "}" }
+          ]
+        }
+      ]
+    };
+    const plan = buildGitWalkthroughPlan(null, {
+      repoRoot: "/repo/demo",
+      available: true,
+      scope: "worktree",
+      diff: { files: [richFile], totalAdditions: 12, totalDeletions: 0 }
+    });
+
+    const note = plan.steps[0].narrator;
+    expect(note.whatFound).toContain("handleTourRoutes");
+    expect(note.whatFound).toContain("/api/tour/onboarding");
+    expect(note.whatFound).toContain("file.changed");
+    expect(note.codeExplanation?.[0]).toContain("handleTourRoutes");
+    expect(note.codeExplanation?.[0]).toContain("/api/tour/onboarding");
+    expect(note.pitfalls?.some((p) => p.includes("HTTP 接口"))).toBe(true);
+    expect(note.socraticQuestion).toContain("/api/tour/onboarding");
+    expect(auditNarratorNote(note, plan.steps[0]).filter((i) => i.severity === "high")).toEqual([]);
   });
 });

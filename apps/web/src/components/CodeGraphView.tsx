@@ -43,6 +43,8 @@ interface CodeGraphViewProps {
   onSelectStep?: (stepIndex: number) => void;
   onNextStep?: () => void;
   onQuickTask?: (task: string) => void;
+  onStartOnboardingTour?: () => void;
+  creatingOnboardingTour?: boolean;
   onClearSession?: () => void;
 }
 
@@ -59,6 +61,8 @@ export const CodeGraphView = memo(function CodeGraphView({
   onSelectStep,
   onNextStep,
   onQuickTask,
+  onStartOnboardingTour,
+  creatingOnboardingTour = false,
   onClearSession
 }: CodeGraphViewProps) {
   const markerPrefix = useId();
@@ -563,8 +567,19 @@ export const CodeGraphView = memo(function CodeGraphView({
               </button>
             )}
 
-            {graph && !hasSteps && !streaming && (onQuickTask || hasBlueprint) && (
+            {graph && !hasSteps && !streaming && (onQuickTask || onStartOnboardingTour || hasBlueprint) && (
               <div className="starter-chips" aria-label="快捷示例任务">
+                {onStartOnboardingTour && (
+                  <button
+                    type="button"
+                    className="starter-chip is-blueprint"
+                    disabled={creatingOnboardingTour}
+                    onClick={onStartOnboardingTour}
+                    title="无需 API Key，按入口 → 契约 → 核心主干 → 界面集成一键生成全景架构导览"
+                  >
+                    {creatingOnboardingTour ? "正在生成入门导览…" : "一键生成仓库入门导览"}
+                  </button>
+                )}
                 {hasBlueprint && (
                   <button
                     type="button"

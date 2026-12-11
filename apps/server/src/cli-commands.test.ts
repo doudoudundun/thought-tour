@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { parseInteractiveTourHtml } from "@thought-tour/shared";
+import { buildInteractiveTourHtml, parseInteractiveTourHtml } from "@thought-tour/shared";
 import { prepareCliStartupSession, runHeadlessExport } from "./cli-commands.js";
 import { parseCli } from "./cli-options.js";
 import { startServer, type ThoughtTourServer } from "./server.js";
@@ -20,14 +21,16 @@ afterEach(async () => {
 });
 
 async function createGitFixture(): Promise<string> {
-  const root = await mkdtemp(join(import.meta.dirname, ".cli-fixture-"));
+  const root = await mkdtemp(join(tmpdir(), "tt-cli-fixture-"));
   roots.push(root);
   const runGit = (args: string[]) =>
-    execFileSync("git", args, {
+    execFileSync("git", ["-c", "core.fsmonitor=false", "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false", ...args], {
       cwd: root,
       stdio: "pipe",
       env: {
         ...process.env,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
         GIT_AUTHOR_NAME: "Tester",
         GIT_AUTHOR_EMAIL: "test@example.com",
         GIT_COMMITTER_NAME: "Tester",
@@ -97,13 +100,41 @@ describe("CLI options & one-step diff / headless export / dynamic HTML import wo
       browser: false
     });
 
+    expect(parseCli(["onboard", ".", "--max-steps", "8", "--no-browser"], {})).toMatchObject({
+      command: "onboard",
+      onboard: true,
+      maxSteps: 8,
+      browser: false
+    });
+
+    expect(parseCli(["pr", "https://github.com/acme/demo/pull/42", ".", "--no-browser"], {})).toMatchObject({
+      command: "pr",
+      prRef: "https://github.com/acme/demo/pull/42",
+      browser: false
+    });
+
+    expect(parseCli(["export", "--onboard", "--narrate", "-o", "onboard.html", "--json"], {})).toMatchObject({
+      command: "export",
+      onboard: true,
+      narrate: true,
+      jsonOutput: true
+    });
+
+    expect(parseCli(["export", "--pr", "#99", "-o", "pr99.html"], {})).toMatchObject({
+      command: "export",
+      prRef: "#99"
+    });
+
     expect(() => parseCli(["diff", "--ref", "--exec=evil"], {})).toThrow();
+    expect(() => parseCli(["pr", "--flag"], {})).toThrow();
+    expect(() => parseCli(["export", "--pr", "not-a-pr"], {})).toThrow();
     expect(() => parseCli(["export", "--session", "latest", "--diff", "HEAD~1..HEAD"], {})).toThrow();
+    expect(() => parseCli(["export", "--onboard", "--pr", "12"], {})).toThrow();
   });
 
   it("exports an offline interactive HTML headlessly from Git diff and round-trips it into a live dynamic session", async () => {
     const repo = await createGitFixture();
-    const externalDir = await mkdtemp(join(import.meta.dirname, ".cli-out-"));
+    const externalDir = await mkdtemp(join(tmpdir(), "tt-cli-out-"));
     roots.push(externalDir);
     const outHtml = join(externalDir, "review-output.html");
     const homeDir = join(externalDir, ".tt-home");
@@ -154,17 +185,20 @@ describe("CLI options & one-step diff / headless export / dynamic HTML import wo
 
   it("imports static HTML via HTTP POST /api/session/import-html, falls back to embedded snapshot when local file is absent, and redacts secrets", async () => {
     const repo = await createGitFixture();
-    const outHtml = join(repo, "shareable.html");
-    const emptyHome = join(repo, ".empty-agent-home");
+    const externalDir = await mkdtemp(join(tmpdir(), "tt-cli-share-"));
+    roots.push(externalDir);
+    const outHtml = join(externalDir, "shareable.html");
+    const homeDir = join(externalDir, ".tt-empty");
+    const emptyHome = join(externalDir, ".empty-agent-home");
     await runHeadlessExport(
-      parseCli(["export", "--diff", "HEAD~1..HEAD", "--repo", repo, "-o", outHtml], {})
+      parseCli(["export", "--diff", "HEAD~1..HEAD", "--repo", repo, "-o", outHtml, "--home", homeDir], {})
     );
     const html = await readFile(outHtml, "utf8");
 
     // Start a server WITHOUT scanning `repo` so local files don't exist in workspace
     const emptyServer = await startServer({
       port: 0,
-      configPath: join(repo, ".tt-empty", "config.json"),
+      configPath: join(homeDir, "config.json"),
       dshHome: emptyHome,
       claudeHome: emptyHome,
       codexHome: emptyHome,
@@ -199,7 +233,7 @@ describe("CLI options & one-step diff / headless export / dynamic HTML import wo
   }, 20_000);
 
   it("saves exported HTML via POST /api/export/save-html using user-confirmed save path", async () => {
-    const root = await mkdtemp(join(import.meta.dirname, ".save-html-fixture-"));
+    const root = await mkdtemp(join(tmpdir(), "tt-save-html-"));
     roots.push(root);
     const chosen = join(root, "picked-tour.html");
 
@@ -221,4 +255,67 @@ describe("CLI options & one-step diff / headless export / dynamic HTML import wo
     expect(payload.savedPath).toBe(chosen);
     expect(await readFile(chosen, "utf8")).toBe("<!DOCTYPE html><html></html>");
   });
+
+  it("supports headless export --onboard, live onboard startup, and incremental review merge on matching sessionId", async () => {
+    const repo = await createGitFixture();
+    const externalDir = await mkdtemp(join(tmpdir(), "tt-cli-onboard-"));
+    roots.push(externalDir);
+    const outHtml = join(externalDir, "onboarding.html");
+    const homeDir = join(externalDir, ".tt-home");
+    const emptyHome = join(externalDir, ".empty-agent-home");
+
+    const exported = await runHeadlessExport(
+      parseCli(["export", "--onboard", "--repo", repo, "-o", outHtml, "--home", homeDir], {})
+    );
+    expect(exported.mode).toBe("onboarding");
+    expect(exported.stepCount).toBeGreaterThanOrEqual(2);
+
+    const parsed = parseInteractiveTourHtml(await readFile(outHtml, "utf8"));
+    expect(parsed.sourceSessionId).toBeTruthy();
+
+    const onboardOpts = parseCli(["onboard", repo, "--port", "0", "--no-browser", "--home", homeDir], {});
+    const service = await startServer({
+      ...onboardOpts,
+      dshHome: emptyHome,
+      claudeHome: emptyHome,
+      codexHome: emptyHome,
+      geminiHome: emptyHome
+    });
+    servers.push(service);
+
+    const startup = await prepareCliStartupSession(service, onboardOpts);
+    expect(startup?.summary).toContain("仓库入门导览");
+    expect(service.state.session?.sourceKind).toBe("onboarding-tour");
+    const activeSession = service.state.session!;
+
+    // Export current live session, simulate an offline reviewer adding an annotation, and re-import to verify incremental merge
+    const reviewedSession = {
+      ...activeSession,
+      reviewAnnotations: [
+        {
+          id: "offline-rev-1",
+          file: "src/engine.ts",
+          startLine: 2,
+          endLine: 2,
+          kind: "risk" as const,
+          comment: "建议对负数超时做兜底保护",
+          author: "reviewer-alice",
+          resolved: false,
+          createdAt: "2026-12-11T10:00:00.000Z"
+        }
+      ]
+    };
+    const reviewedHtml = buildInteractiveTourHtml(reviewedSession, {
+      graph: service.state.graph
+    });
+
+    const mergeResult = await service.state.importInteractiveHtml(reviewedHtml, {
+      filename: "reviewed.html"
+    });
+    expect(mergeResult.mergeMode).toBe("merged");
+    expect(mergeResult.addedReviewsCount).toBe(1);
+    expect(mergeResult.session.id).toBe(activeSession.id);
+    expect(service.state.session?.reviewAnnotations).toHaveLength(1);
+    expect(service.state.session?.reviewAnnotations?.[0].author).toBe("reviewer-alice");
+  }, 20_000);
 });
