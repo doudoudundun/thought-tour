@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { WebSocket } from "ws";
 import {
   computeBlastRadius,
@@ -108,6 +108,7 @@ import { InputError, sameManualEndpoint, usableManualKey, validEndpointUrl } fro
 import { buildNarratorInput, NarrationScheduler } from "./narration-scheduler.js";
 import { SecretVault } from "./secrets.js";
 import { ActiveFileWatcher } from "./state-file-watcher.js";
+import { buildSyntheticPatchGraph } from "./patch-walkthrough.js";
 import { mergeImportedReviewsIntoSession, prepareImportedHtmlTour } from "./state-html-import.js";
 import { compactSubagentRuns, hasSessionContent, SESSION_ID, SessionHistory } from "./session-history.js";
 import { buildSessionNetDiff, buildWorkspaceGitDiff, type SessionNetDiff } from "./session-net-diff.js";
@@ -590,12 +591,132 @@ export class WorkbenchState {
     }
   }
 
-  private async replaceGraph(graph: CodeGraph | null): Promise<void> {
+  private sameRepoPath(a?: string | null, b?: string | null): boolean {
+    if (!a || !b) return false;
+    const ra = resolve(a);
+    const rb = resolve(b);
+    return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+  }
+
+  private buildInstantSessionGraph(session: TourSession): CodeGraph {
+    const fileMap = new Map<string, { additions: number; deletions: number; hunks: [] }>();
+    const addFile = (raw?: string | null) => {
+      if (!raw) return;
+      const clean = raw.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+      if (!clean || clean.includes("..")) return;
+      if (!fileMap.has(clean)) {
+        fileMap.set(clean, { additions: 1, deletions: 0, hunks: [] });
+      }
+    };
+    for (const step of session.steps ?? []) {
+      addFile(step.primaryFile);
+      for (const f of step.targetFiles ?? []) addFile(f);
+      for (const f of step.editDiff?.files ?? []) addFile(f.filePath);
+    }
+    const syntheticFiles = Array.from(fileMap.entries()).map(([filePath, meta]) => ({
+      filePath,
+      changeKind: "modify" as const,
+      additions: meta.additions,
+      deletions: meta.deletions,
+      hunks: meta.hunks
+    }));
+    const repoRoot = resolve(session.repoRoot);
+    return buildSyntheticPatchGraph(syntheticFiles, {
+      repoRoot,
+      repoName: basename(repoRoot) || session.title
+    });
+  }
+
+  private scheduleBackgroundGraphUpgrade(
+    expectedRepoRoot: string,
+    scanPromise: Promise<CodeGraph | null>
+  ): void {
+    void scanPromise.then(async (fullGraph) => {
+      if (!fullGraph || this.closing) return;
+      if (!this.sameRepoPath(this.graph?.repoRoot, expectedRepoRoot)) return;
+      if (this.graph === fullGraph) return;
+      await this.transition(async () => {
+        if (this.closing || !this.sameRepoPath(this.graph?.repoRoot, expectedRepoRoot)) return;
+        await this.replaceGraph(fullGraph, { cacheGraph: true });
+      }).catch(() => undefined);
+    });
+  }
+
+  /**
+   * Resolves a repository CodeGraph with zero-wait reuse from the active window or
+   * process-wide LRU cache. On a cold cache miss for large repositories, races
+   * the full scan against a short UI budget so the user opens the session immediately
+   * while full AST/blueprint hydration finishes seamlessly in the background.
+   */
+  async resolveGraphFast(
+    repoRoot: string,
+    options: {
+      scanner?: (root: string) => Promise<CodeGraph>;
+      fallbackGraph?: () => CodeGraph;
+      budgetMs?: number;
+    } = {}
+  ): Promise<{ graph: CodeGraph | null; reused: boolean; provisional: boolean }> {
+    const resolvedRoot = resolve(repoRoot);
+    const scanner = options.scanner ?? scanCodeGraph;
+
+    const dirOk = await stat(resolvedRoot)
+      .then((st) => st.isDirectory())
+      .catch(() => false);
+    if (!dirOk) {
+      this.hub.evictCachedGraph(resolvedRoot);
+      return { graph: null, reused: false, provisional: false };
+    }
+
+    if (this.graph && this.sameRepoPath(this.graph.repoRoot, resolvedRoot)) {
+      return { graph: this.graph, reused: true, provisional: false };
+    }
+
+    const cached = this.hub.getCachedGraph(resolvedRoot);
+    if (cached) {
+      if (cached.ageMs > 120_000) {
+        const refreshPromise = this.hub.getOrScanGraph(resolvedRoot, scanner).catch(() => null);
+        this.scheduleBackgroundGraphUpgrade(resolvedRoot, refreshPromise);
+      }
+      return { graph: cached.graph, reused: false, provisional: false };
+    }
+
+    const scanPromise = this.hub.getOrScanGraph(resolvedRoot, scanner).catch(() => null);
+    const budgetMs = options.budgetMs ?? 180;
+    if (budgetMs <= 0 || !options.fallbackGraph) {
+      return { graph: await scanPromise, reused: false, provisional: false };
+    }
+
+    const TIMEOUT_SENTINEL = Symbol("graph-scan-budget-expired");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const outcome = await Promise.race([
+      scanPromise,
+      new Promise<typeof TIMEOUT_SENTINEL>((resolveTimeout) => {
+        timer = setTimeout(() => resolveTimeout(TIMEOUT_SENTINEL), budgetMs);
+      })
+    ]);
+    if (timer) clearTimeout(timer);
+
+    if (outcome !== TIMEOUT_SENTINEL) {
+      return { graph: outcome, reused: false, provisional: false };
+    }
+
+    const provisionalGraph = options.fallbackGraph();
+    this.scheduleBackgroundGraphUpgrade(resolvedRoot, scanPromise);
+    return { graph: provisionalGraph, reused: false, provisional: true };
+  }
+
+  private async replaceGraph(
+    graph: CodeGraph | null,
+    options: { cacheGraph?: boolean } = {}
+  ): Promise<void> {
     this.clearGraphRefresh();
     this.stopActiveFileWatch();
     this.graph = graph;
     this.fileList = undefined;
     this.repoMemories = [];
+    if (graph && graph.repoRoot && options.cacheGraph !== false) {
+      this.hub.putCachedGraph(graph);
+    }
     await this.refreshSkills();
     if (graph && this.graph === graph) {
       this.broadcast({ type: "graph.ready", graph });
@@ -716,7 +837,7 @@ export class WorkbenchState {
     }
   }
 
-  setGraph(graph: CodeGraph | null): Promise<void> {
+  setGraph(graph: CodeGraph | null, options: { cacheGraph?: boolean } = {}): Promise<void> {
     return this.transition(async () => {
       if (this.session && this.session.repoRoot !== graph?.repoRoot) {
         if (graph && this.session.status === "idle" && !this.session.repoRoot) {
@@ -728,7 +849,7 @@ export class WorkbenchState {
           this.deletedSessionId = undefined;
         }
       }
-      await this.replaceGraph(graph);
+      await this.replaceGraph(graph, options);
       this.broadcast(this.sessionEvent());
       this.windowHooks?.onSummaryChanged();
     });
@@ -836,7 +957,14 @@ export class WorkbenchState {
       if (current) await this.flushSession();
       let session = await this.sessionHistory.load(id);
       if (!session) throw new InputError("Saved session not found", 404);
-      const graph = isAbsolute(session.repoRoot) ? await scanCodeGraph(session.repoRoot).catch(() => null) : null;
+      const initialSession = session;
+      const resolvedGraph = isAbsolute(initialSession.repoRoot)
+        ? await this.resolveGraphFast(initialSession.repoRoot, {
+            fallbackGraph: () => this.buildInstantSessionGraph(initialSession),
+            budgetMs: 180
+          })
+        : { graph: null, reused: false, provisional: false };
+      const graph = resolvedGraph.graph;
       await this.archiveSession();
       if (current && this.session && this.session.updatedAt !== session.updatedAt) {
         session = { ...this.safe(this.session), id };
@@ -928,7 +1056,9 @@ export class WorkbenchState {
       this.deletedSessionId = undefined;
       this.lastDossierStepCount =
         !sessionMutated && session.dossier?.source === "llm" ? session.dossier.stepCount : 0;
-      await this.replaceGraph(graph);
+      if (!resolvedGraph.reused) {
+        await this.replaceGraph(graph, { cacheGraph: !resolvedGraph.provisional });
+      }
       if (session.steps.length > 0) {
         const normalizedIndices = new Set<number>();
         for (const step of session.steps) {

@@ -12,6 +12,7 @@ import {
 } from "@thought-tour/trace-ingest";
 import type {
   AcpAgentPreset,
+  CodeGraph,
   DshProviderPreset,
   DualModelConfig,
   DualModelConfigSummary
@@ -64,6 +65,63 @@ export class SharedWorkbenchHub {
   private providersRefreshedAt = -Infinity;
   private providerRefresh?: Promise<void>;
   private readonly configListeners = new Set<(payload: ConfigResponsePayload) => void>();
+  private readonly graphCache = new Map<string, { graph: CodeGraph; cachedAt: number }>();
+  private readonly inflightGraphScans = new Map<string, Promise<CodeGraph>>();
+  private static readonly MAX_CACHED_GRAPHS = 8;
+
+  private normalizeGraphKey(repoRoot: string): string {
+    const resolved = resolve(repoRoot);
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  }
+
+  getCachedGraph(repoRoot: string): { graph: CodeGraph; ageMs: number } | undefined {
+    if (!repoRoot) return undefined;
+    const key = this.normalizeGraphKey(repoRoot);
+    const hit = this.graphCache.get(key);
+    if (!hit) return undefined;
+    // Touch LRU order
+    this.graphCache.delete(key);
+    this.graphCache.set(key, hit);
+    return { graph: hit.graph, ageMs: Math.max(0, Date.now() - hit.cachedAt) };
+  }
+
+  putCachedGraph(graph: CodeGraph): void {
+    if (!graph.repoRoot) return;
+    const key = this.normalizeGraphKey(graph.repoRoot);
+    this.graphCache.delete(key);
+    this.graphCache.set(key, { graph, cachedAt: Date.now() });
+    while (this.graphCache.size > SharedWorkbenchHub.MAX_CACHED_GRAPHS) {
+      const oldestKey = this.graphCache.keys().next().value;
+      if (!oldestKey) break;
+      this.graphCache.delete(oldestKey);
+    }
+  }
+
+  evictCachedGraph(repoRoot: string): void {
+    if (!repoRoot) return;
+    this.graphCache.delete(this.normalizeGraphKey(repoRoot));
+  }
+
+  getOrScanGraph(
+    repoRoot: string,
+    scanner: (root: string) => Promise<CodeGraph>
+  ): Promise<CodeGraph> {
+    const key = this.normalizeGraphKey(repoRoot);
+    const existing = this.inflightGraphScans.get(key);
+    if (existing) return existing;
+    const scanPromise = scanner(repoRoot)
+      .then((graph) => {
+        this.putCachedGraph(graph);
+        return graph;
+      })
+      .finally(() => {
+        if (this.inflightGraphScans.get(key) === scanPromise) {
+          this.inflightGraphScans.delete(key);
+        }
+      });
+    this.inflightGraphScans.set(key, scanPromise);
+    return scanPromise;
+  }
 
   private constructor(
     readonly configPath: string,

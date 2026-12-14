@@ -854,6 +854,7 @@ export async function startServer(options: ServerOptions = {}): Promise<ThoughtT
         state,
         chatBodyLimit: CHAT_BODY_LIMIT,
         isClosing: () => closing,
+        scanWorkspace: workspace,
         pickSaveFile: options.pickSaveFile,
         getActivePickerAbort: () => activePickerAbort,
         setActivePickerAbort: (controller) => {

@@ -1,9 +1,11 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { writeFile } from "node:fs/promises";
-import { basename } from "node:path";
+import { basename, resolve } from "node:path";
 import {
   computeCallHierarchy,
+  hasSecretPathSegment,
   reconcileReviewAnnotationsWithDiff,
+  type CodeGraph,
   type ReviewAnnotationKind,
   type WorkspaceGitDiffScope
 } from "@thought-tour/shared";
@@ -15,6 +17,11 @@ import {
 } from "../directory-picker.js";
 import { buildGitWalkthroughPlan } from "../git-walkthrough.js";
 import { buildRepoOnboardingPlan } from "../onboarding-tour.js";
+import {
+  buildExternalPatchWalkthrough,
+  buildSyntheticPatchGraph,
+  parseExternalPatchDiff
+} from "../patch-walkthrough.js";
 import { parsePrIdentifier, submitGitHubPendingReview } from "../pr-walkthrough.js";
 import { validateGitDiffRef, WORKSPACE_GIT_DIFF_SCOPES } from "../session-net-diff.js";
 import { InputError, type WorkbenchState } from "../state.js";
@@ -30,6 +37,7 @@ export interface TourRouteContext {
   state: WorkbenchState;
   chatBodyLimit: number;
   isClosing: () => boolean;
+  scanWorkspace?: (repoRoot: string) => Promise<CodeGraph>;
   pickSaveFile?: (options: PickSaveFileOptions) => Promise<PickDirectoryResult>;
   getActivePickerAbort: () => AbortController | null;
   setActivePickerAbort: (controller: AbortController | null) => void;
@@ -58,6 +66,7 @@ export async function handleTourRoutes(ctx: TourRouteContext): Promise<boolean> 
     state,
     chatBodyLimit,
     isClosing,
+    scanWorkspace,
     pickSaveFile,
     getActivePickerAbort,
     setActivePickerAbort,
@@ -134,6 +143,136 @@ export async function handleTourRoutes(ctx: TourRouteContext): Promise<boolean> 
       );
       state.refreshDossier(session);
       json(200, { session, summary: plan.summary });
+      return true;
+    } finally {
+      slot.workspaceBusy = false;
+    }
+  }
+
+  if (method === "POST" && path === "/api/tour/patch") {
+    if (slot.workspaceBusy || slot.startingTask || state.session?.status === "running") {
+      throw new InputError("An operation is already running", 409);
+    }
+    slot.workspaceBusy = true;
+    try {
+      const body = await readJson(req, chatBodyLimit);
+      const unifiedDiff = requiredText(body.unifiedDiff, "unifiedDiff", chatBodyLimit);
+      const title = optionalText(body.title, "title", 180);
+      const repoRootInput = optionalText(body.repoRoot, "repoRoot", 4096);
+      const repoName = optionalText(body.repoName, "repoName", 160);
+      const refLabel = optionalText(body.refLabel, "refLabel", 160);
+      const branch = optionalText(body.branch, "branch", 160);
+      const context = optionalText(body.context, "context", 16_000);
+      const maxSteps = optionalInteger(body.maxSteps, "maxSteps", 1, 40);
+
+      const diffResp = parseExternalPatchDiff(unifiedDiff, state.redact, { branch, refLabel });
+      if (!diffResp.available || !diffResp.diff?.files.length) {
+        throw new InputError(diffResp.reason || "传入的 Patch 中没有可用的代码改动", 400);
+      }
+
+      let effectiveGraph: CodeGraph | null = null;
+      let usedLocalRepo = false;
+      if (repoRootInput && scanWorkspace) {
+        const resolvedRoot = resolve(repoRootInput);
+        const fast = await state.resolveGraphFast(resolvedRoot, {
+          scanner: scanWorkspace,
+          fallbackGraph: () =>
+            buildSyntheticPatchGraph(diffResp.diff!.files, {
+              repoRoot: resolvedRoot,
+              repoName: repoName || basename(resolvedRoot) || title
+            }),
+          budgetMs: 180
+        });
+        if (fast.graph) {
+          if (!fast.reused) {
+            await state.setGraph(fast.graph, { cacheGraph: !fast.provisional });
+          }
+          effectiveGraph = fast.graph;
+          usedLocalRepo = true;
+        }
+      }
+
+      if (!effectiveGraph) {
+        const synthetic = buildSyntheticPatchGraph(diffResp.diff.files, {
+          repoRoot: "",
+          repoName: repoName || title
+        });
+        await state.setGraph(synthetic);
+        effectiveGraph = synthetic;
+      }
+
+      const plan = buildExternalPatchWalkthrough(
+        effectiveGraph,
+        diffResp,
+        { title, context, maxSteps },
+        state.redact
+      );
+      const session = await state.newSession(
+        {
+          title: plan.title,
+          task: plan.task,
+          repoRoot: effectiveGraph.repoRoot,
+          sourceKind: "git-diff",
+          status: "completed"
+        },
+        plan.steps
+      );
+
+      let importedAnnotationCount = 0;
+      const rawAnnotations = Array.isArray(body.annotations) ? body.annotations.slice(0, 60) : [];
+      const validKinds = new Set<ReviewAnnotationKind>(["bug", "risk", "question", "suggestion"]);
+      const stepByFile = new Map<string, number>();
+      for (const step of session.steps) {
+        if (step.primaryFile && !stepByFile.has(step.primaryFile)) {
+          stepByFile.set(step.primaryFile, step.index);
+        }
+      }
+
+      for (const rawItem of rawAnnotations) {
+        if (!rawItem || typeof rawItem !== "object") continue;
+        const item = rawItem as Record<string, unknown>;
+        const rawFile = typeof item.file === "string" ? item.file.trim().replace(/\\/g, "/").replace(/^\/+/, "") : "";
+        const rawComment = typeof item.comment === "string" ? item.comment.trim() : "";
+        if (!rawFile || !rawComment || rawFile.includes("..") || hasSecretPathSegment(rawFile)) {
+          continue;
+        }
+        const startLine = Number.isFinite(Number(item.startLine)) && Number(item.startLine) >= 1
+          ? Math.floor(Number(item.startLine))
+          : 1;
+        const endLine = Number.isFinite(Number(item.endLine)) && Number(item.endLine) >= startLine
+          ? Math.floor(Number(item.endLine))
+          : startLine;
+        const rawKind = typeof item.kind === "string" ? item.kind : "question";
+        const kind: ReviewAnnotationKind = validKinds.has(rawKind as ReviewAnnotationKind)
+          ? (rawKind as ReviewAnnotationKind)
+          : "question";
+        const author = typeof item.author === "string" && item.author.trim()
+          ? item.author.trim().slice(0, 64)
+          : undefined;
+        try {
+          state.addReviewAnnotation(session, {
+            file: rawFile,
+            startLine,
+            endLine,
+            kind,
+            comment: rawComment,
+            stepIndex: stepByFile.get(rawFile),
+            ...(author ? { author } : {})
+          });
+          importedAnnotationCount += 1;
+        } catch {
+          // Skip invalid annotation entries without failing patch import.
+        }
+      }
+
+      state.refreshDossier(session);
+      json(200, {
+        session,
+        summary: plan.summary,
+        usedLocalRepo,
+        repoRoot: effectiveGraph.repoRoot,
+        importedAnnotationCount
+      });
       return true;
     } finally {
       slot.workspaceBusy = false;
