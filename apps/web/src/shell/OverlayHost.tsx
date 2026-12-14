@@ -1,4 +1,4 @@
-import { Suspense } from "react";
+import { Suspense, type CSSProperties } from "react";
 import { Columns2, Terminal, X } from "lucide-react";
 import type { ChatAttachment, ChatChannel, SessionPhase } from "@thought-tour/shared";
 import type { ChatLayoutMode } from "../components/ChatPanel.js";
@@ -187,6 +187,7 @@ export function OverlayHost({
       {activeDrawer === "intent" && (
         <div
           className="drawer-panel is-overlay-sheet"
+          style={{ viewTransitionName: "tt-pane-intent" } as CSSProperties}
           role="dialog"
           aria-modal="true"
           aria-label="阶段与意图总览"
@@ -224,6 +225,7 @@ export function OverlayHost({
       {activeDrawer === "chat" && (
         <div
           className="drawer-panel is-chat-overlay"
+          style={{ viewTransitionName: "tt-pane-chat" } as CSSProperties}
           role="dialog"
           aria-modal="true"
           aria-label="双模型工作台对话"
@@ -281,6 +283,7 @@ export function OverlayHost({
       {activeDrawer === "tool" && (
         <div
           className="drawer-panel is-overlay-sheet"
+          style={{ viewTransitionName: "tt-pane-tool" } as CSSProperties}
           role="dialog"
           aria-modal="true"
           aria-label="工具执行结果"

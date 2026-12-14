@@ -20,6 +20,12 @@ import {
   type CodeHoverTarget
 } from "./lib/stepPresentation.js";
 import { hasPane, type WorkbenchPaneId } from "./lib/workbenchLayout.js";
+import {
+  desktopSyncWindowTheme,
+  isDesktopApp,
+  resolveDesktopPlatform
+} from "./lib/desktopBridge.js";
+import { runSharedTransition } from "./lib/sharedTransitions.js";
 import { OverlayHost } from "./shell/OverlayHost.js";
 import { useOverlayManager } from "./shell/useOverlayManager.js";
 import { type AskSelectionPayload, useVsCodeBridge } from "./shell/useVsCodeBridge.js";
@@ -52,13 +58,6 @@ const LazyReviewQueueDrawer = lazyWithReload(() =>
 
 const MAX_STEPS_STORAGE_KEY = "thought-tour:actor-max-steps";
 
-declare global {
-  interface Window {
-    __THOUGHT_TOUR_SURFACE__?: string;
-    __THOUGHT_TOUR_DESKTOP__?: boolean;
-  }
-}
-
 function loadActorMaxSteps(): number {
   try {
     const raw = Number(window.localStorage.getItem(MAX_STEPS_STORAGE_KEY));
@@ -79,6 +78,7 @@ export function App() {
       (surfaceParam === "liquid-glass" ||
         window.__THOUGHT_TOUR_SURFACE__ === "liquid-glass" ||
         document.documentElement.dataset.surface === "liquid-glass");
+    const platform = resolveDesktopPlatform(window.location.search);
     const themeParam = params.get("theme");
     const initialTheme: "dark" | "light" =
       themeParam === "light" || themeParam === "dark"
@@ -88,7 +88,7 @@ export function App() {
             window.matchMedia("(prefers-color-scheme: light)").matches
           ? "light"
           : "dark";
-    return { isVsCodeEmbed, isLiquidGlass, initialTheme };
+    return { isVsCodeEmbed, isLiquidGlass, platform, initialTheme };
   }, []);
 
   const wb = useWorkbench({ isVsCodeEmbed: embedParams.isVsCodeEmbed });
@@ -211,15 +211,22 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
+    void desktopSyncWindowTheme(theme);
   }, [theme]);
 
   useEffect(() => {
     if (embedParams.isLiquidGlass) {
       document.documentElement.setAttribute("data-surface", "liquid-glass");
+      if (embedParams.platform !== "other") {
+        document.documentElement.setAttribute("data-platform", embedParams.platform);
+      } else {
+        document.documentElement.removeAttribute("data-platform");
+      }
     } else {
       document.documentElement.removeAttribute("data-surface");
+      document.documentElement.removeAttribute("data-platform");
     }
-  }, [embedParams.isLiquidGlass]);
+  }, [embedParams.isLiquidGlass, embedParams.platform]);
 
   const openChat = useCallback(
     (tab: ChatChannel) => {
@@ -521,8 +528,13 @@ export function App() {
 
   const handleDockFromDrawer = useCallback(
     (pane: WorkbenchPaneId) => {
-      overlays.closeDrawer();
-      layoutCtrl.ensurePaneDocked(pane);
+      runSharedTransition(
+        () => {
+          overlays.closeDrawer();
+          layoutCtrl.ensurePaneDocked(pane);
+        },
+        { kind: "layout" }
+      );
     },
     [layoutCtrl, overlays]
   );
@@ -533,7 +545,12 @@ export function App() {
   }, []);
 
   const handleToggleTheme = useCallback(() => {
-    setTheme((t) => (t === "dark" ? "light" : "dark"));
+    runSharedTransition(
+      () => {
+        setTheme((t) => (t === "dark" ? "light" : "dark"));
+      },
+      { kind: "theme" }
+    );
   }, []);
 
   const handleOpenQuickJump = useCallback(() => {
@@ -575,6 +592,41 @@ export function App() {
       window.removeEventListener("thought-tour:import-html-prompt", onImportHtmlPrompt);
     };
   }, [wb.graph?.repoRoot]);
+
+  useEffect(() => {
+    if (!isDesktopApp() || embedParams.platform !== "windows") return;
+    const onDesktopShortcut = (event: KeyboardEvent) => {
+      if (!event.ctrlKey || event.altKey || event.metaKey) return;
+      const target = event.target as HTMLElement | null;
+      const isEditable = Boolean(
+        target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.isContentEditable)
+      );
+      if (isEditable) return;
+      const key = event.key.toLowerCase();
+      if (key === "o" && !event.shiftKey) {
+        event.preventDefault();
+        void wb.pickRepo(wb.graph?.repoRoot).then((picked) => {
+          if (picked.path) {
+            void wb.scanRepo(picked.path);
+          } else if (picked.fallbackRequired) {
+            setFolderBrowser({ initialDir: wb.graph?.repoRoot, notice: picked.reason });
+          }
+        });
+      } else if (key === "o" && event.shiftKey) {
+        event.preventDefault();
+        htmlImportInputRef.current?.click();
+      } else if (key === "n" && event.shiftKey) {
+        event.preventDefault();
+        void wb.createWindow({ openMode: "popup" });
+      }
+    };
+    window.addEventListener("keydown", onDesktopShortcut);
+    return () => window.removeEventListener("keydown", onDesktopShortcut);
+  }, [embedParams.platform, wb.createWindow, wb.graph?.repoRoot, wb.pickRepo, wb.scanRepo]);
 
   const isHtmlFileDrag = useCallback((dt: DataTransfer | null): boolean => {
     if (!dt || !dt.types.includes("Files")) return false;

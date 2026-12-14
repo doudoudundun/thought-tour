@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { GripVertical, Maximize2, Minimize2, X } from "lucide-react";
+import { useSharedPill } from "../lib/sharedTransitions.js";
 import {
   getLeafPanes,
   leaf,
@@ -89,6 +90,86 @@ function hitTestDockPane(
     return { target, zone };
   }
   return null;
+}
+
+function DockTabStrip({
+  panes,
+  activePane,
+  visibleCount,
+  draggingSource,
+  onStartDrag,
+  onActivateTab,
+  onRemovePane
+}: {
+  panes: WorkbenchPaneId[];
+  activePane: WorkbenchPaneId;
+  visibleCount: number;
+  draggingSource: WorkbenchPaneId | null;
+  onStartDrag: (event: React.PointerEvent, source: WorkbenchPaneId, group: WorkbenchPaneId[]) => void;
+  onActivateTab: (pane: WorkbenchPaneId) => void;
+  onRemovePane: (pane: WorkbenchPaneId) => void;
+}) {
+  const tabPill = useSharedPill<HTMLDivElement>(activePane, [panes.join(",")]);
+
+  return (
+    <div
+      className="dock-tab-strip lg-shared-track"
+      role="tablist"
+      aria-label="停靠模块标签"
+      ref={tabPill.containerRef}
+    >
+      <span
+        className={`${tabPill.indicatorClassName} lg-shared-pill-dock`}
+        style={tabPill.indicatorStyle}
+        aria-hidden="true"
+      />
+      {panes.map((tabPane) => {
+        const selected = tabPane === activePane;
+        const tabTitle = WORKBENCH_PANE_LABELS[tabPane];
+        const isTabDragging = draggingSource === tabPane;
+        return (
+          <div
+            key={tabPane}
+            role="tab"
+            tabIndex={selected ? 0 : -1}
+            aria-selected={selected}
+            data-dock-tab={tabPane}
+            data-shared-pill-active={selected ? "true" : undefined}
+            className={`dock-tab${selected ? " is-active" : ""}${
+              isTabDragging ? " is-drag-source" : ""
+            }`}
+            title="点击切换标签，按住拖拽至其他区域可拆分为独立分屏"
+            onPointerDown={(event) => onStartDrag(event, tabPane, panes)}
+            onClick={() => onActivateTab(tabPane)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                onActivateTab(tabPane);
+              }
+            }}
+          >
+            <GripVertical size={10} className="dock-grip-icon" aria-hidden="true" />
+            <span className="dock-tab-label">{tabTitle}</span>
+            {visibleCount > 1 && (
+              <button
+                type="button"
+                className="dock-tab-close"
+                onPointerDown={(event) => event.stopPropagation()}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onRemovePane(tabPane);
+                }}
+                title={`隐藏 ${tabTitle}`}
+                aria-label={`关闭 ${tabTitle}`}
+              >
+                <X size={10} />
+              </button>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 export function DockWorkspace({
@@ -224,58 +305,22 @@ export function DockWorkspace({
         className={`dock-pane${isSource ? " is-drag-source" : ""}${
           previewZone ? " is-drop-target" : ""
         }${isMaximized ? " is-maximized" : ""}`}
+        style={isSource ? undefined : ({ viewTransitionName: `tt-pane-${activePane}` } as CSSProperties)}
         data-dock-pane={activePane}
         data-dock-leaf-id={node.id}
         aria-label={title}
       >
         <header className="dock-pane-bar">
           {isTabbed ? (
-            <div className="dock-tab-strip" role="tablist" aria-label="停靠模块标签">
-              {panes.map((tabPane) => {
-                const selected = tabPane === activePane;
-                const tabTitle = WORKBENCH_PANE_LABELS[tabPane];
-                const isTabDragging = Boolean(dragState?.active && dragState.source === tabPane);
-                return (
-                  <div
-                    key={tabPane}
-                    role="tab"
-                    tabIndex={selected ? 0 : -1}
-                    aria-selected={selected}
-                    data-dock-tab={tabPane}
-                    className={`dock-tab${selected ? " is-active" : ""}${
-                      isTabDragging ? " is-drag-source" : ""
-                    }`}
-                    title="点击切换标签，按住拖拽至其他区域可拆分为独立分屏"
-                    onPointerDown={(event) => startPaneDrag(event, tabPane, panes)}
-                    onClick={() => onActivateTab(tabPane)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" || event.key === " ") {
-                        event.preventDefault();
-                        onActivateTab(tabPane);
-                      }
-                    }}
-                  >
-                    <GripVertical size={10} className="dock-grip-icon" aria-hidden="true" />
-                    <span className="dock-tab-label">{tabTitle}</span>
-                    {visibleCount > 1 && (
-                      <button
-                        type="button"
-                        className="dock-tab-close"
-                        onPointerDown={(event) => event.stopPropagation()}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          onRemovePane(tabPane);
-                        }}
-                        title={`隐藏 ${tabTitle}`}
-                        aria-label={`关闭 ${tabTitle}`}
-                      >
-                        <X size={10} />
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+            <DockTabStrip
+              panes={panes}
+              activePane={activePane}
+              visibleCount={visibleCount}
+              draggingSource={dragState?.active ? dragState.source : null}
+              onStartDrag={startPaneDrag}
+              onActivateTab={onActivateTab}
+              onRemovePane={onRemovePane}
+            />
           ) : (
             <div
               className="dock-pane-drag"

@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import type {
   ChatChannel,
+  FileContentResponse,
   SessionChangeSummary,
   StepEditDiff,
   StepFileEditDiff,
@@ -251,7 +252,16 @@ export function ChangesOverviewModal({
           {expanded && (
             <>
               {file.truncated && <p className="code-diff-empty">文件改动较大，仅展示部分 Diff 行。</p>}
-              <UnifiedDiff file={file} layout={layout} />
+              <UnifiedDiff
+                file={file}
+                layout={layout}
+                onLoadSource={async () => {
+                  const res = await apiFetch<FileContentResponse>(
+                    `/api/file?relPath=${encodeURIComponent(file.filePath)}`
+                  );
+                  return res.content ? res.content.split(/\r?\n/) : null;
+                }}
+              />
             </>
           )}
         </div>

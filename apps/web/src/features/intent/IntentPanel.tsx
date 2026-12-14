@@ -219,10 +219,7 @@ export function IntentPanel({
             <button
               type="button"
               className="btn btn-sm"
-              onClick={() => {
-                onDockAsPane();
-                onClose?.();
-              }}
+              onClick={onDockAsPane}
               title="将意图与阶段视图停靠为可拖拽分屏面板"
             >
               <Columns2 size={11} />

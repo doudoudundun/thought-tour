@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type MouseEvent as ReactMouseEvent
 } from "react";
 import {
@@ -73,6 +74,7 @@ import {
 import { REVIEW_KIND_LABELS } from "../lib/reviewPrompt.js";
 import { tokenizeDocumentCached } from "../lib/syntaxHighlight.js";
 import { findMatchesInDiff, type DiffLayout } from "../lib/diffPresentation.js";
+import { useSharedPill } from "../lib/sharedTransitions.js";
 import {
   ChangeKindTag,
   DiffCounts,
@@ -125,10 +127,34 @@ interface CodeViewerProps {
   onOpenReviewQueue?: () => void;
 }
 
-const LINE_HEIGHT = 23;
+const DEFAULT_CODE_FONT_SIZE = 13;
+const MIN_CODE_FONT_SIZE = 11;
+const MAX_CODE_FONT_SIZE = 20;
+const CODE_FONT_SIZE_STORAGE_KEY = "thought-tour:code-font-size";
 const CODE_TOP_PAD = 14;
 const VIRTUAL_THRESHOLD = 400;
 const VIRTUAL_OVERSCAN = 30;
+
+function clampCodeFontSize(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_CODE_FONT_SIZE;
+  return Math.min(MAX_CODE_FONT_SIZE, Math.max(MIN_CODE_FONT_SIZE, Math.round(value)));
+}
+
+function loadSavedCodeFontSize(): number {
+  try {
+    const raw = Number(window.localStorage.getItem(CODE_FONT_SIZE_STORAGE_KEY));
+    if (Number.isFinite(raw) && raw >= MIN_CODE_FONT_SIZE && raw <= MAX_CODE_FONT_SIZE) {
+      return Math.round(raw);
+    }
+  } catch {
+    // Ignore storage access errors.
+  }
+  return DEFAULT_CODE_FONT_SIZE;
+}
+
+function computeCodeLineHeight(fontSize: number): number {
+  return Math.max(18, Math.round(fontSize * 1.75));
+}
 
 const SYMBOL_KIND_SHORT: Record<SymbolKind, string> = {
   function: "fn",
@@ -178,6 +204,36 @@ export const CodeViewer = memo(function CodeViewer({
   onOpenReviewQueue
 }: CodeViewerProps) {
   const [focusMode, setFocusMode] = useState(true);
+  const [codeFontSize, setCodeFontSize] = useState<number>(loadSavedCodeFontSize);
+  const LINE_HEIGHT = useMemo(() => computeCodeLineHeight(codeFontSize), [codeFontSize]);
+  const adjustCodeFontSize = useCallback((delta: number) => {
+    setCodeFontSize((prev) => clampCodeFontSize(prev + delta));
+  }, []);
+  const resetCodeFontSize = useCallback(() => {
+    setCodeFontSize(DEFAULT_CODE_FONT_SIZE);
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(CODE_FONT_SIZE_STORAGE_KEY, String(codeFontSize));
+    } catch {
+      // Ignore storage access errors.
+    }
+  }, [codeFontSize]);
+
+  useEffect(() => {
+    const el = viewerRef.current;
+    if (!el) return;
+    const onWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey && !event.metaKey) return;
+      const target = event.target as HTMLElement | null;
+      if (!target?.closest(".code-scroll, .code-diff-scroll")) return;
+      event.preventDefault();
+      adjustCodeFontSize(event.deltaY < 0 ? 1 : -1);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [adjustCodeFontSize]);
   const [focusSweep, setFocusSweep] = useState<{
     id: number;
     startLine: number;
@@ -278,6 +334,10 @@ export const CodeViewer = memo(function CodeViewer({
   const hasActiveFileDiff = Boolean(activeFileDiff);
   const showDiff = hasActiveFileDiff &&
     (viewModeOverride?.step !== stepKey || viewModeOverride.mode === "diff");
+  const diffModePill = useSharedPill<HTMLDivElement>(
+    hasActiveFileDiff ? (showDiff ? "diff" : "source") : null,
+    [diffModeLabel, activeFileDiff?.additions, activeFileDiff?.deletions]
+  );
 
   useEffect(() => {
     setViewModeOverride((current) => current?.step === stepKey ? current : null);
@@ -1664,7 +1724,17 @@ export const CodeViewer = memo(function CodeViewer({
   }
 
   return (
-    <section className={`code-viewer${activeFileDiff ? " has-diff" : ""}`} ref={viewerRef} aria-label="代码文件查看器">
+    <section
+      className={`code-viewer${activeFileDiff ? " has-diff" : ""}`}
+      style={
+        {
+          "--code-font-size": `${codeFontSize}px`,
+          "--code-line-height": `${LINE_HEIGHT}px`
+        } as CSSProperties
+      }
+      ref={viewerRef}
+      aria-label="代码文件查看器"
+    >
       <div className="pane-header code-viewer-header">
         <div className="file-picker" ref={picker}>
           <button
@@ -1756,11 +1826,33 @@ export const CodeViewer = memo(function CodeViewer({
 
         <div className="code-viewer-actions">
           {activeFileDiff && (
-            <div className="code-diff-mode" role="group" aria-label="源码与改动视图">
-              <button type="button" aria-pressed={showDiff} onClick={() => setViewModeOverride({ step: stepKey, mode: "diff" })}>
+            <div
+              ref={diffModePill.containerRef}
+              className="code-diff-mode lg-shared-track"
+              role="group"
+              aria-label="源码与改动视图"
+            >
+              <span
+                className={diffModePill.indicatorClassName}
+                style={diffModePill.indicatorStyle}
+                aria-hidden="true"
+              />
+              <button
+                type="button"
+                aria-pressed={showDiff}
+                data-shared-pill-active={showDiff ? "true" : undefined}
+                onClick={() => setViewModeOverride({ step: stepKey, mode: "diff" })}
+              >
                 {diffModeLabel} (+{activeFileDiff.additions} / -{activeFileDiff.deletions})
               </button>
-              <button type="button" aria-pressed={!showDiff} onClick={showCurrentSource}>当前源码</button>
+              <button
+                type="button"
+                aria-pressed={!showDiff}
+                data-shared-pill-active={!showDiff ? "true" : undefined}
+                onClick={showCurrentSource}
+              >
+                当前源码
+              </button>
             </div>
           )}
           {!showDiff && isWideFocus && quickBridgeBookmark && displayedFile && (
@@ -1801,6 +1893,35 @@ export const CodeViewer = memo(function CodeViewer({
               </button>
             </div>
           )}
+          <div className="code-font-control" role="group" aria-label="代码字体大小调节">
+            <button
+              type="button"
+              disabled={codeFontSize <= MIN_CODE_FONT_SIZE}
+              onClick={() => adjustCodeFontSize(-1)}
+              title="缩小代码字号 (Ctrl+滚轮)"
+              aria-label="缩小代码字号"
+            >
+              A-
+            </button>
+            <button
+              type="button"
+              className={`code-font-size-val${codeFontSize !== DEFAULT_CODE_FONT_SIZE ? " is-custom" : ""}`}
+              onClick={resetCodeFontSize}
+              title={`当前代码字号 ${codeFontSize}px，点击恢复默认 ${DEFAULT_CODE_FONT_SIZE}px`}
+              aria-label={`当前字号 ${codeFontSize}px，点击恢复默认`}
+            >
+              {codeFontSize}
+            </button>
+            <button
+              type="button"
+              disabled={codeFontSize >= MAX_CODE_FONT_SIZE}
+              onClick={() => adjustCodeFontSize(1)}
+              title="放大代码字号 (Ctrl+滚轮)"
+              aria-label="放大代码字号"
+            >
+              A+
+            </button>
+          </div>
           {canFind && (
             <button
               type="button"
@@ -2164,6 +2285,20 @@ export const CodeViewer = memo(function CodeViewer({
               matches={findMatches}
               activeMatch={activeFindMatch}
               selectionBoxesByCell={diffSelectionBoxesByCell}
+              sourceLines={
+                fileContent &&
+                (fileContent.relPath === activeFileDiff.filePath ||
+                  fileContent.relPath === activeFileDiff.oldFilePath)
+                  ? rawFileLines
+                  : null
+              }
+              sourceTokens={
+                fileContent &&
+                (fileContent.relPath === activeFileDiff.filePath ||
+                  fileContent.relPath === activeFileDiff.oldFilePath)
+                  ? tokenizedLines
+                  : null
+              }
             />
           </div>
         </>

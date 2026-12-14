@@ -23,6 +23,9 @@ export interface OverlayManager {
 
 /**
  * Owns single-active floating overlay drawer state and coordinates global Escape priority.
+ * Plain drawer open/close transitions rely on GPU-composited CSS animations instead of
+ * full-viewport ViewTransition root snapshots to prevent backdrop-filter flashing on
+ * both macOS (Safari/Chrome/WKWebView) and Windows (WebView2 Acrylic).
  */
 export function useOverlayManager({
   maximizedPane,

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { runSharedTransition } from "../lib/sharedTransitions.js";
 import {
   activateTab,
   dockPane,
@@ -74,13 +75,18 @@ export function useWorkbenchLayout({
   }, []);
 
   const handleUndoLayout = useCallback(() => {
-    setLayoutHistory((hist) => {
-      if (!hist.length) return hist;
-      const previous = hist[hist.length - 1];
-      setMaximizedPane(null);
-      setLayout(previous);
-      return hist.slice(0, -1);
-    });
+    runSharedTransition(
+      () => {
+        setLayoutHistory((hist) => {
+          if (!hist.length) return hist;
+          const previous = hist[hist.length - 1];
+          setMaximizedPane(null);
+          setLayout(previous);
+          return hist.slice(0, -1);
+        });
+      },
+      { kind: "layout" }
+    );
   }, []);
 
   const handleSaveCustomPreset = useCallback(
@@ -104,45 +110,50 @@ export function useWorkbenchLayout({
 
   const ensurePaneDocked = useCallback(
     (pane: WorkbenchPaneId) => {
-      commitLayout((prev) => {
-        if (hasPane(prev, pane)) return activateTab(prev, pane);
-        if (pane === "chat") {
-          const dockSide =
-            typeof window !== "undefined" &&
-            (isVsCodeEmbed ? window.innerWidth >= 860 : window.innerWidth >= 780);
-          return dockPane(
-            prev,
-            "chat",
-            undefined,
-            dockSide ? "right" : "bottom",
-            dockSide ? 0.34 : 0.42
-          );
-        }
-        if (pane === "tool") {
-          const anchor = hasPane(prev, "code")
-            ? "code"
-            : hasPane(prev, "graph")
-              ? "graph"
-              : undefined;
-          return dockPane(prev, "tool", anchor, "bottom", 0.36);
-        }
-        if (pane === "intent") {
-          const anchor = hasPane(prev, "guide") ? "guide" : undefined;
-          const dockLeft =
-            !isVsCodeEmbed && typeof window !== "undefined" && window.innerWidth >= 1024;
-          return dockPane(prev, "intent", anchor, dockLeft ? "left" : "top", dockLeft ? 0.34 : 0.3);
-        }
-        if (pane === "code") {
-          return dockPane(prev, "code", undefined, "left", 0.45);
-        }
-        if (pane === "guide") {
-          const anchor = hasPane(prev, "graph") ? "graph" : undefined;
-          return dockPane(prev, "guide", anchor, "top", 0.36);
-        }
-        const anchor = hasPane(prev, "guide") ? "guide" : undefined;
-        return dockPane(prev, "graph", anchor, "bottom", 0.62);
-      });
-      onPaneDockedRef.current?.(pane);
+      runSharedTransition(
+        () => {
+          commitLayout((prev) => {
+            if (hasPane(prev, pane)) return activateTab(prev, pane);
+            if (pane === "chat") {
+              const dockSide =
+                typeof window !== "undefined" &&
+                (isVsCodeEmbed ? window.innerWidth >= 860 : window.innerWidth >= 780);
+              return dockPane(
+                prev,
+                "chat",
+                undefined,
+                dockSide ? "right" : "bottom",
+                dockSide ? 0.34 : 0.42
+              );
+            }
+            if (pane === "tool") {
+              const anchor = hasPane(prev, "code")
+                ? "code"
+                : hasPane(prev, "graph")
+                  ? "graph"
+                  : undefined;
+              return dockPane(prev, "tool", anchor, "bottom", 0.36);
+            }
+            if (pane === "intent") {
+              const anchor = hasPane(prev, "guide") ? "guide" : undefined;
+              const dockLeft =
+                !isVsCodeEmbed && typeof window !== "undefined" && window.innerWidth >= 1024;
+              return dockPane(prev, "intent", anchor, dockLeft ? "left" : "top", dockLeft ? 0.34 : 0.3);
+            }
+            if (pane === "code") {
+              return dockPane(prev, "code", undefined, "left", 0.45);
+            }
+            if (pane === "guide") {
+              const anchor = hasPane(prev, "graph") ? "graph" : undefined;
+              return dockPane(prev, "guide", anchor, "top", 0.36);
+            }
+            const anchor = hasPane(prev, "guide") ? "guide" : undefined;
+            return dockPane(prev, "graph", anchor, "bottom", 0.62);
+          });
+          onPaneDockedRef.current?.(pane);
+        },
+        { kind: "layout" }
+      );
     },
     [commitLayout, isVsCodeEmbed]
   );
@@ -150,8 +161,13 @@ export function useWorkbenchLayout({
   const removeDockedPane = useCallback(
     (pane: WorkbenchPaneId) => {
       if (visiblePanes.length <= 1) return;
-      if (maximizedPane === pane) setMaximizedPane(null);
-      commitLayout((prev) => removePane(prev, pane));
+      runSharedTransition(
+        () => {
+          if (maximizedPane === pane) setMaximizedPane(null);
+          commitLayout((prev) => removePane(prev, pane));
+        },
+        { kind: "layout" }
+      );
     },
     [commitLayout, maximizedPane, visiblePanes.length]
   );
@@ -177,46 +193,73 @@ export function useWorkbenchLayout({
 
   const handleMovePane = useCallback(
     (source: WorkbenchPaneId, target: WorkbenchPaneId, zone: DockDropZone) => {
-      commitLayout((prev) => moveOrDockPane(prev, source, target, zone));
+      runSharedTransition(
+        () => {
+          commitLayout((prev) => moveOrDockPane(prev, source, target, zone));
+        },
+        { kind: "layout" }
+      );
     },
     [commitLayout]
   );
 
   const handleApplyPreset = useCallback(
     (preset: WorkbenchLayoutPreset) => {
-      setMaximizedPane(null);
-      commitLayout(() => preset.layout);
-      for (const p of listVisiblePanes(preset.layout)) {
-        onPaneDockedRef.current?.(p);
-      }
+      runSharedTransition(
+        () => {
+          setMaximizedPane(null);
+          commitLayout(() => preset.layout);
+          for (const p of listVisiblePanes(preset.layout)) {
+            onPaneDockedRef.current?.(p);
+          }
+        },
+        { kind: "layout" }
+      );
     },
     [commitLayout]
   );
 
   const handleApplyCustomPreset = useCallback(
     (preset: CustomLayoutPreset) => {
-      setMaximizedPane(null);
-      commitLayout(() => preset.layout);
-      for (const p of listVisiblePanes(preset.layout)) {
-        onPaneDockedRef.current?.(p);
-      }
+      runSharedTransition(
+        () => {
+          setMaximizedPane(null);
+          commitLayout(() => preset.layout);
+          for (const p of listVisiblePanes(preset.layout)) {
+            onPaneDockedRef.current?.(p);
+          }
+        },
+        { kind: "layout" }
+      );
     },
     [commitLayout]
   );
 
   const handleResetLayout = useCallback(() => {
     const def = getDefaultLayout(isVsCodeEmbed);
-    setMaximizedPane(null);
-    commitLayout(() => def);
-    for (const p of listVisiblePanes(def)) {
-      onPaneDockedRef.current?.(p);
-    }
+    runSharedTransition(
+      () => {
+        setMaximizedPane(null);
+        commitLayout(() => def);
+        for (const p of listVisiblePanes(def)) {
+          onPaneDockedRef.current?.(p);
+        }
+      },
+      { kind: "layout" }
+    );
   }, [commitLayout, isVsCodeEmbed]);
 
-  const clearMaximized = useCallback(() => setMaximizedPane(null), []);
+  const clearMaximized = useCallback(() => {
+    runSharedTransition(() => setMaximizedPane(null), { kind: "layout" });
+  }, []);
 
   const toggleMaximize = useCallback((pane: WorkbenchPaneId) => {
-    setMaximizedPane((cur) => (cur === pane ? null : pane));
+    runSharedTransition(
+      () => {
+        setMaximizedPane((cur) => (cur === pane ? null : pane));
+      },
+      { kind: "layout" }
+    );
   }, []);
 
   useEffect(() => {
@@ -249,8 +292,13 @@ export function useWorkbenchLayout({
       }
       if (event.code === "KeyM") {
         event.preventDefault();
-        setMaximizedPane((cur) =>
-          cur ? null : hasPane(layout, "graph") ? "graph" : (visiblePanes[0] ?? null)
+        runSharedTransition(
+          () => {
+            setMaximizedPane((cur) =>
+              cur ? null : hasPane(layout, "graph") ? "graph" : (visiblePanes[0] ?? null)
+            );
+          },
+          { kind: "layout" }
         );
       }
     }

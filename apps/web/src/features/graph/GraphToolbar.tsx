@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Download, FilterX, FoldVertical, Image as ImageIcon, Layers, RotateCcw, SlidersHorizontal, UnfoldVertical } from "lucide-react";
+import { runSharedTransition, useSharedPill } from "../../lib/sharedTransitions.js";
 import type {
   ExplorationExcludedCandidate,
   ExplorationRevealScope
@@ -80,6 +81,8 @@ export function GraphToolbar({
   const [optionsOpen, setOptionsOpen] = useState(false);
   const optionsWrapRef = useRef<HTMLDivElement | null>(null);
   const optionsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const lensPill = useSharedPill<HTMLDivElement>(isBlueprintLens ? "blueprint" : "trail", [hasBlueprint]);
+  const scopePill = useSharedPill<HTMLDivElement>(effectiveRevealScope, [optionsOpen, hasMultiplePhases, isBlueprintLens]);
 
   useEffect(() => {
     if (!optionsOpen) return;
@@ -136,12 +139,18 @@ export function GraphToolbar({
     <div className="exploration-toolbar" role="toolbar" aria-label="探索图控制">
       <div className="exploration-hud-left">
         {hasBlueprint && (
-          <div className="exploration-scope-toggle" role="group" aria-label="图谱视角切换">
+          <div className="exploration-scope-toggle lg-shared-track" role="group" aria-label="图谱视角切换" ref={lensPill.containerRef}>
+            <span
+              className={lensPill.indicatorClassName}
+              style={lensPill.indicatorStyle}
+              aria-hidden="true"
+            />
             <button
               type="button"
               className={!isBlueprintLens ? "active" : ""}
               aria-pressed={!isBlueprintLens}
-              onClick={() => onChangeLens("trail")}
+              data-shared-pill-active={!isBlueprintLens ? "true" : undefined}
+              onClick={() => runSharedTransition(() => onChangeLens("trail"), { kind: "lens" })}
               title="查看模型探索足迹与读取轨迹"
             >
               探索链路
@@ -150,7 +159,8 @@ export function GraphToolbar({
               type="button"
               className={isBlueprintLens ? "active" : ""}
               aria-pressed={isBlueprintLens}
-              onClick={() => onChangeLens("blueprint")}
+              data-shared-pill-active={isBlueprintLens ? "true" : undefined}
+              onClick={() => runSharedTransition(() => onChangeLens("blueprint"), { kind: "lens" })}
               title="查看仓库分层架构蓝图与模型覆盖范围"
             >
               项目蓝图
@@ -236,11 +246,17 @@ export function GraphToolbar({
                 {!isBlueprintLens && (nodeCount > 0 || revealScope !== "built") && (
                   <div className="graph-options-section">
                     <span className="graph-options-label">链路显影范围</span>
-                    <div className="exploration-scope-toggle" role="group" aria-label="链路显影范围">
+                    <div className="exploration-scope-toggle lg-shared-track" role="group" aria-label="链路显影范围" ref={scopePill.containerRef}>
+                      <span
+                        className={scopePill.indicatorClassName}
+                        style={scopePill.indicatorStyle}
+                        aria-hidden="true"
+                      />
                       <button
                         type="button"
                         className={effectiveRevealScope === "built" ? "active" : ""}
                         aria-pressed={effectiveRevealScope === "built"}
+                        data-shared-pill-active={effectiveRevealScope === "built" ? "true" : undefined}
                         onClick={() => onChangeRevealScope("built")}
                         title="随模型思考实时搭建完整链路，点击步骤高亮聚焦"
                       >
@@ -251,6 +267,7 @@ export function GraphToolbar({
                           type="button"
                           className={effectiveRevealScope === "phase" ? "active" : ""}
                           aria-pressed={effectiveRevealScope === "phase"}
+                          data-shared-pill-active={effectiveRevealScope === "phase" ? "true" : undefined}
                           onClick={() => onChangeRevealScope("phase")}
                           title="仅显影当前阶段探索到的节点与连接"
                         >
@@ -261,6 +278,7 @@ export function GraphToolbar({
                         type="button"
                         className={effectiveRevealScope === "active" ? "active" : ""}
                         aria-pressed={effectiveRevealScope === "active"}
+                        data-shared-pill-active={effectiveRevealScope === "active" ? "true" : undefined}
                         onClick={() => onChangeRevealScope("active")}
                         title="仅显影至当前步骤，隐藏后续未读节点"
                       >

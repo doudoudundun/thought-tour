@@ -56,6 +56,7 @@ import {
   readBrowserFilesAsAttachments
 } from "../lib/chatAttachments.js";
 import { useSmartAutoScroll } from "../lib/chatAutoScroll.js";
+import { useSharedPill } from "../lib/sharedTransitions.js";
 import { ChatMarkdownBody } from "./ChatMarkdownBody.js";
 import { downloadTourMarkdown } from "../lib/exportTour.js";
 
@@ -668,6 +669,8 @@ export const ChatPanel = memo(function ChatPanel({
     }
   }, [session?.activeSkillId]);
 
+  const chatTabPill = useSharedPill<HTMLDivElement>(activeTab, [mode, open]);
+
   if (!open) return null;
 
   const isRunning =
@@ -682,11 +685,17 @@ export const ChatPanel = memo(function ChatPanel({
     <aside className={`chat-panel${docked ? " is-docked" : ""}`} aria-label="双模型工作台对话">
       <div className="pane-header chat-panel-header">
         {mode === "tabs" ? (
-          <div className="chat-tabs" role="tablist" aria-label="对话频道切换">
+          <div className="chat-tabs lg-shared-track" role="tablist" aria-label="对话频道切换" ref={chatTabPill.containerRef}>
+            <span
+              className={chatTabPill.indicatorClassName}
+              style={chatTabPill.indicatorStyle}
+              aria-hidden="true"
+            />
             <button
               type="button"
               role="tab"
               aria-selected={activeTab === "actor"}
+              data-shared-pill-active={activeTab === "actor" ? "true" : undefined}
               className={`chat-tab-btn${activeTab === "actor" ? " active" : ""}`}
               onClick={() => onChangeTab("actor")}
             >
@@ -698,6 +707,7 @@ export const ChatPanel = memo(function ChatPanel({
               type="button"
               role="tab"
               aria-selected={activeTab === "narrator"}
+              data-shared-pill-active={activeTab === "narrator" ? "true" : undefined}
               className={`chat-tab-btn${activeTab === "narrator" ? " active" : ""}`}
               onClick={() => onChangeTab("narrator")}
             >

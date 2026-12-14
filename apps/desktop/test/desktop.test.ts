@@ -87,6 +87,20 @@ describe("ThoughtTour Tauri Desktop helpers", () => {
     expect(config.bundle.resources["resources/runtime/"]).toBe("runtime/");
     const windows = JSON.parse(await readFile(join(desktopRoot, "src-tauri", "tauri.windows.conf.json"), "utf8"));
     expect(windows.bundle.resources["resources/windows-loader/"]).toBe(".");
+    const dragCap = JSON.parse(
+      await readFile(join(desktopRoot, "src-tauri", "capabilities", "local-window-drag.json"), "utf8")
+    );
+    expect(dragCap.platforms).toEqual(expect.arrayContaining(["macOS", "windows"]));
+    expect(dragCap.permissions).toEqual(
+      expect.arrayContaining([
+        "core:window:allow-start-dragging",
+        "core:window:allow-minimize",
+        "core:window:allow-toggle-maximize",
+        "core:window:allow-close",
+        "core:window:allow-is-maximized",
+        "core:window:allow-set-theme"
+      ])
+    );
     const runtime = join(resourcesDir, "runtime");
     const placeholder = await stat(join(runtime, "README.txt")).catch(() => undefined);
     if (placeholder?.isFile()) {

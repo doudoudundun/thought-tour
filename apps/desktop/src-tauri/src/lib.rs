@@ -7,12 +7,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(not(target_os = "windows"))]
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 #[cfg(not(target_os = "macos"))]
-use tauri::webview::Color;
+use tauri::window::Color;
 use tauri::webview::NewWindowResponse;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use tauri::window::{Effect, EffectsBuilder};
 #[cfg(target_os = "macos")]
-use tauri::window::{Effect, EffectState, EffectsBuilder};
+use tauri::window::EffectState;
 #[cfg(target_os = "macos")]
 use tauri::{LogicalPosition, TitleBarStyle};
 use tauri::{
@@ -22,11 +25,13 @@ use tauri::{
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
+#[cfg(not(target_os = "windows"))]
+use crate::config::is_valid_window_id;
 use crate::config::{
     build_window_url, extract_html_arg, extract_repo_arg, extract_window_id,
     hydrate_mac_login_shell_path, is_allowed_local_navigation, is_html_tour_file,
-    is_safe_external_url, is_valid_window_id, normalize_fs_path, resolve_runtime_paths,
-    window_id_from_label, window_label_for_id, DEFAULT_WINDOW_ID,
+    is_safe_external_url, normalize_fs_path, resolve_runtime_paths, window_id_from_label,
+    window_label_for_id, DEFAULT_WINDOW_ID,
 };
 use crate::server::{http_request, http_request_with_options, EmbeddedServer};
 use crate::window_state::{
@@ -38,7 +43,9 @@ const MAX_DROPPED_HTML_BYTES: u64 = 16 * 1024 * 1024;
 
 struct AppServerState {
     port: u16,
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     origin: String,
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
     origin_url: Url,
     window_state_path: PathBuf,
     saved_window_state: Arc<Mutex<Option<SavedWindowState>>>,
@@ -50,6 +57,7 @@ fn focus_window(win: &WebviewWindow) {
     let _ = win.set_focus();
 }
 
+#[cfg(not(target_os = "windows"))]
 fn focused_or_main_window(app: &AppHandle) -> Option<WebviewWindow> {
     app.webview_windows()
         .into_values()
@@ -250,7 +258,24 @@ fn open_or_focus_window(
             NewWindowResponse::Deny
         });
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder
+            .transparent(true)
+            .decorations(false)
+            .shadow(true)
+            .effects(
+                EffectsBuilder::new()
+                    .effects([Effect::Acrylic])
+                    .color(Color(14, 20, 26, 28))
+                    .build(),
+            )
+            .initialization_script(
+                "(function(){window.__THOUGHT_TOUR_DESKTOP__=true;window.__THOUGHT_TOUR_PLATFORM__='windows';window.__THOUGHT_TOUR_SURFACE__='liquid-glass';var apply=function(){if(!document.documentElement)return;document.documentElement.setAttribute('data-surface','liquid-glass');document.documentElement.setAttribute('data-platform','windows');};if(document.documentElement){apply();}else{document.addEventListener('DOMContentLoaded',apply,{once:true});}})();",
+            );
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         builder = builder
             .background_color(Color(12, 20, 20, 255))
@@ -272,7 +297,7 @@ fn open_or_focus_window(
                     .build(),
             )
             .initialization_script(
-                "(function(){window.__THOUGHT_TOUR_DESKTOP__=true;window.__THOUGHT_TOUR_SURFACE__='liquid-glass';if(document.documentElement){document.documentElement.setAttribute('data-surface','liquid-glass');}else{document.addEventListener('DOMContentLoaded',function(){document.documentElement&&document.documentElement.setAttribute('data-surface','liquid-glass');},{once:true});}})();",
+                "(function(){window.__THOUGHT_TOUR_DESKTOP__=true;window.__THOUGHT_TOUR_PLATFORM__='macos';window.__THOUGHT_TOUR_SURFACE__='liquid-glass';var apply=function(){if(!document.documentElement)return;document.documentElement.setAttribute('data-surface','liquid-glass');document.documentElement.setAttribute('data-platform','macos');};if(document.documentElement){apply();}else{document.addEventListener('DOMContentLoaded',apply,{once:true});}})();",
             );
     }
 
@@ -322,6 +347,7 @@ fn open_or_focus_window(
     Ok(win)
 }
 
+#[cfg(not(target_os = "windows"))]
 fn create_new_project_window(app: &AppHandle, port: u16, origin_url: Url) -> Result<(), String> {
     let (status, body) = http_request(port, "POST", "/api/windows", Some("{}"))?;
     if status != 200 {
@@ -342,6 +368,7 @@ fn create_new_project_window(app: &AppHandle, port: u16, origin_url: Url) -> Res
     .map_err(|e| e.to_string())
 }
 
+#[cfg(not(target_os = "windows"))]
 fn trigger_open_repo_dialog(app: &AppHandle, port: u16) {
     let target_win = focused_or_main_window(app);
     let label = target_win
@@ -397,6 +424,7 @@ fn trigger_open_repo_dialog(app: &AppHandle, port: u16) {
     });
 }
 
+#[cfg(not(target_os = "windows"))]
 fn setup_menu(app: &AppHandle) -> tauri::Result<()> {
     let open_repo_item = MenuItemBuilder::with_id("open_repo", "打开本地仓库…")
         .accelerator("CmdOrCtrl+O")
@@ -573,7 +601,10 @@ pub fn run() {
                 saved_window_state: Arc::new(Mutex::new(initial_window_state)),
             });
 
-            let _ = setup_menu(app.handle());
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = setup_menu(app.handle());
+            }
 
             let main_url = build_window_url(&origin, DEFAULT_WINDOW_ID)
                 .map_err(std::io::Error::other)?;

@@ -3,6 +3,7 @@ import {
   AppWindow,
   ChevronDown,
   Compass,
+  Copy,
   ExternalLink,
   FileDiff,
   FileUp,
@@ -13,6 +14,7 @@ import {
   History,
   LayoutGrid,
   MessageSquare,
+  Minus,
   Moon,
   Play,
   Plus,
@@ -25,6 +27,14 @@ import {
   Undo2,
   X
 } from "lucide-react";
+import {
+  desktopCloseWindow,
+  desktopIsWindowMaximized,
+  desktopMinimizeWindow,
+  desktopToggleMaximizeWindow,
+  shouldShowWindowsWindowControls
+} from "../lib/desktopBridge.js";
+import { useSharedPill } from "../lib/sharedTransitions.js";
 import type {
   ChatChannel,
   ClientsStatus,
@@ -176,6 +186,9 @@ export const TopBar = memo(function TopBar({
   const [repoInput, setRepoInput] = useState(graph?.repoRoot ?? "");
   const [taskInput, setTaskInput] = useState("");
   const [promptTarget, setPromptTarget] = useState<ChatChannel>("actor");
+  const [windowMaximized, setWindowMaximized] = useState(false);
+  const showWindowsControls = !isVsCodeEmbed && shouldShowWindowsWindowControls();
+  const targetPill = useSharedPill<HTMLDivElement>(promptTarget);
   const repoWrapRef = useRef<HTMLDivElement | null>(null);
   const repoTrigger = useRef<HTMLButtonElement>(null);
   const windowsWrapRef = useRef<HTMLDivElement | null>(null);
@@ -186,6 +199,31 @@ export const TopBar = memo(function TopBar({
   useEffect(() => {
     setRepoInput(graph?.repoRoot ?? "");
   }, [graph?.repoRoot, windowId]);
+
+  useEffect(() => {
+    if (!showWindowsControls) return;
+    let alive = true;
+    const syncMaximized = () => {
+      void desktopIsWindowMaximized().then((maximized) => {
+        if (!alive) return;
+        setWindowMaximized(maximized);
+        if (maximized) {
+          document.documentElement.setAttribute("data-window-maximized", "true");
+        } else {
+          document.documentElement.removeAttribute("data-window-maximized");
+        }
+      });
+    };
+    syncMaximized();
+    window.addEventListener("resize", syncMaximized);
+    window.addEventListener("focus", syncMaximized);
+    return () => {
+      alive = false;
+      window.removeEventListener("resize", syncMaximized);
+      window.removeEventListener("focus", syncMaximized);
+      document.documentElement.removeAttribute("data-window-maximized");
+    };
+  }, [showWindowsControls]);
 
   useEffect(() => {
     if (!repoOpen || pickingRepo) return;
@@ -591,10 +629,21 @@ export const TopBar = memo(function TopBar({
       </div>
 
       <form className="header-pill task-pill" onSubmit={handleTaskSubmit} data-tauri-drag-region="false">
-        <div className="prompt-target-switch" role="group" aria-label="输入目标模型">
+        <div
+          className="prompt-target-switch lg-shared-track"
+          role="group"
+          aria-label="输入目标模型"
+          ref={targetPill.containerRef}
+        >
+          <span
+            className={targetPill.indicatorClassName}
+            style={targetPill.indicatorStyle}
+            aria-hidden="true"
+          />
           <button
             type="button"
             className={promptTarget === "actor" ? "active" : ""}
+            data-shared-pill-active={promptTarget === "actor" ? "true" : undefined}
             onClick={() => setPromptTarget("actor")}
             title="发送给干活模型执行或继续探索"
           >
@@ -603,6 +652,7 @@ export const TopBar = memo(function TopBar({
           <button
             type="button"
             className={promptTarget === "narrator" ? "active" : ""}
+            data-shared-pill-active={promptTarget === "narrator" ? "true" : undefined}
             onClick={() => setPromptTarget("narrator")}
             title="直接向拆解对话模型提问"
           >
@@ -1032,6 +1082,48 @@ export const TopBar = memo(function TopBar({
           </button>
         )}
         </div>
+        {showWindowsControls && (
+          <div className="topbar-win-controls" role="group" aria-label="窗口控制" data-tauri-drag-region="false">
+            <button
+              type="button"
+              className="win-ctrl-btn"
+              onClick={() => void desktopMinimizeWindow()}
+              aria-label="最小化窗口"
+              title="最小化"
+            >
+              <Minus size={13} strokeWidth={1.8} />
+            </button>
+            <button
+              type="button"
+              className="win-ctrl-btn"
+              onClick={() => {
+                void desktopToggleMaximizeWindow().then(() =>
+                  desktopIsWindowMaximized().then((maximized) => {
+                    setWindowMaximized(maximized);
+                    if (maximized) {
+                      document.documentElement.setAttribute("data-window-maximized", "true");
+                    } else {
+                      document.documentElement.removeAttribute("data-window-maximized");
+                    }
+                  })
+                );
+              }}
+              aria-label={windowMaximized ? "还原窗口" : "最大化窗口"}
+              title={windowMaximized ? "向下还原" : "最大化"}
+            >
+              {windowMaximized ? <Copy size={11} strokeWidth={1.8} /> : <Square size={11} strokeWidth={1.8} />}
+            </button>
+            <button
+              type="button"
+              className="win-ctrl-btn is-close"
+              onClick={() => void desktopCloseWindow()}
+              aria-label="关闭窗口"
+              title="关闭"
+            >
+              <X size={13} strokeWidth={1.9} />
+            </button>
+          </div>
+        )}
       </div>
     </header>
   );
